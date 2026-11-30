@@ -1,0 +1,44 @@
+# Windows and input
+
+## Event loop
+
+- The host owns the loop; the runtime never blocks. See
+  [dev/design/runner.md](../../dev/design/runner.md).
+- Wait for events or the runtime's next deadline. Never spin or poll.
+- Coalesce resizes and pointer motion to one update per frame. Never coalesce or drop keys.
+
+## Keyboard
+
+- Translate to tui-lipan events and keep everything the platform reports: logical and physical key,
+  side of modifiers, press, repeat, release. Never encode to ANSI here; the terminal pane encodes
+  for its own child's modes.
+- Shortcuts are tui-lipan's decision. Do not reserve keys, except what a platform mandates (macOS
+  Cmd+Q through the app menu).
+- Text and keys are separate. Committed text comes from the platform; do not reconstruct it from
+  key codes.
+
+## IME
+
+- Preedit is shown by the focused widget and never reaches a PTY. Only committed text does.
+- Report the caret rectangle after every frame that moves it.
+
+## Pointer
+
+- Report the cell plus the sub-cell position, so panes with pixel mouse modes stay exact.
+- Keep pixel-precise scroll deltas until tui-lipan accumulates them.
+
+## Host services
+
+- Clipboard, primary selection, title, pointer shape, notifications, drag and drop, opening URLs
+  and color scheme go through tui-lipan's host services. Add a missing one there.
+- A service the host cannot offer is reported as unsupported, never silently ignored.
+
+## Lifecycle
+
+- Closing a window is a request the application answers. Closing a rozi window detaches it.
+- Handle launch without a terminal: no stdout, minimal environment, `/` as working directory.
+- Handle scale changes, moves between displays, occlusion, suspend and resume, and session logout.
+
+## Accessibility
+
+- Build the AccessKit tree from tui-lipan's `SemanticTree`. Never infer roles from cells.

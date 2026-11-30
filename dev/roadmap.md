@@ -1,0 +1,137 @@
+# Roadmap
+
+The goal: tui-lipan applications run natively with everything they do in a terminal, plus what only
+a native host can do, from one widget implementation. rozi is the proof. Milestones are ordered by
+dependency. Each one ends finished, tested where tests earn their place, and documented.
+
+Architecture: [`.agents/instructions/architecture.md`](../.agents/instructions/architecture.md).
+Designs: [presentation](design/presentation.md), [runner](design/runner.md),
+[evaluation](design/evaluation.md).
+
+## Status
+
+Update this table in the commit that starts or finishes an item. List what is still open under the
+milestone.
+
+| Milestone | Repository | Status | User docs |
+| --- | --- | --- | --- |
+| 1. Text and renderer | here | Not started | `docs/fonts.md` |
+| **Gate A: text quality** | | | |
+| 2. Presentation contract | tui-lipan | Not started | tui-lipan docs |
+| 3. Host-neutral runner | tui-lipan | Not started | tui-lipan docs |
+| 4. Desktop frontend | here | Not started | `docs/getting-started.md`, `docs/input.md` |
+| **Gate B: real-path performance** | | | |
+| 5. Images | both | Not started | `docs/graphics.md` |
+| 6. Keyboard and IME | both | Not started | `docs/input.md` |
+| 7. rozi desktop | rozi | Not started | rozi docs |
+| 8. Accessibility | both | Not started | `docs/accessibility.md` |
+| 9. Platforms and packaging | here, rozi | Not started | `docs/platforms.md` |
+| 10. Native motion | both | Not started | `docs/graphics.md` |
+
+2 and 3 may proceed in parallel after gate A. 5, 6 and 8 are independent of each other after gate B.
+7 needs 5 and 6.
+
+## 1. Text and renderer
+
+The final `text` and `render` crates, fed by captured frames until the contract exists.
+
+- Cell metrics at any scale factor; font discovery, fallback, bold and italic faces.
+- Shaping on cells, emoji, Nerd Font fitting, all underline styles, strikethrough.
+- Built-in box drawing, blocks, braille, legacy computing and powerline glyphs.
+- Bounded atlas; scene types; cell, glyph, decoration and cursor passes; damage.
+- Offscreen rendering to PNG, with reference scenes in CI on a software adapter.
+- Window example: a tui-lipan demo driven by `TestBackend`, live and interactive. Then rozi on a
+  throwaway branch, mounting `AppRoot` in `TestBackend`. The example goes away in milestone 4.
+- Side-by-side captures with Ghostty for gate A.
+
+## 2. Presentation contract
+
+[presentation.md](design/presentation.md), with one surface.
+
+- Crate-owned cell access with the sparse side table; underline styles survive a UI frame.
+- Damage in the frame; acknowledged presentation.
+- The image scene owned by the frame; Kitty rules moved to the terminal presenter.
+- The terminal frontend presents through the contract, byte-identical.
+
+## 3. Host-neutral runner
+
+[runner.md](design/runner.md), steps 1 to 8.
+
+## 4. Desktop frontend
+
+- `tui-lipan-desktop` API: run a mounted app in a window.
+- Event loop, waker, deadlines; window lifecycle, scale, multi-display moves, color scheme, palette.
+- Keyboard, pointer with sub-cell positions, pixel scroll, clipboard and primary selection, drag and
+  drop, title, pointer shape, URLs, notifications.
+- Damage-aware presenting; lost device and outdated surface recovery; offscreen capture of a running
+  window for the capture skill.
+- tui-lipan's examples run unchanged, as the gallery for gate B.
+
+## 5. Images
+
+Textures from the frame's scene: terminal images, the image widget, transparency, z order, occlusion,
+animation, video-rate updates, bounded memory. Image effects that today rewrite pixels for the host
+become shader work where they measure better.
+
+## 6. Keyboard and IME
+
+- tui-lipan's `KeyEvent` gains press, repeat and release, physical key and modifier sides, and panes
+  forward what their child's Kitty keyboard mode asks for. Breaking, in tui-lipan.
+- Preedit in tui-lipan's text widgets; caret rectangle reporting; commits into panes.
+- Dead keys, AltGr, non-Latin layouts, recorded as fixtures per platform.
+
+## 7. rozi desktop
+
+- A `rozi-desktop` binary: the same client, sessions, config and control API in a native window.
+- Attach, detach on close, reattach; second-instance and file-open behavior; login environment when
+  started without a shell.
+- Replacements for terminal handoffs and for settings that assume a host terminal (theme, colors,
+  doctor).
+- Images and pixel mouse into panes; remote sessions with no extra native privilege.
+
+## 8. Accessibility
+
+AccessKit from `SemanticTree`: roles, names, values, focus, actions, live regions. Panes expose text,
+cursor and selection. Gaps in semantics are fixed in tui-lipan. AccessKit's Linux adapter brings
+zbus crates that carry unmaintained advisories; re-check them before adding it.
+
+## 9. Platforms and packaging
+
+Linux (Wayland, X11), macOS, Windows: IME, scaling, GPU fallback, menus where the platform expects
+them, signing and notarization, installers, updates through rozi's existing release path.
+
+## 10. Native motion
+
+- Surface splitting in tui-lipan, overlays first, then animated panes.
+- Pane motion and resize as surface motion; pixel scrolling in scroll views and panes.
+- Multiple windows; translucency; rounded clips and shadows where they carry meaning.
+
+## Not planned
+
+- A pixel layout engine or a second set of widgets.
+- A generic host for arbitrary TUI programs, or a new terminal parser.
+- Per-pane zoom: it needs a cell size per surface, its own PTY grid and rules for shared sessions.
+
+## Open decisions
+
+| Decision | Default until decided |
+| --- | --- |
+| Name | `tui-lipan-desktop`, a working name |
+| License | MPL-2.0, like tui-lipan and rozi; `COMMERCIAL.md` not copied |
+| Remote and publishing | None; `publish = false` |
+| Where `rozi-desktop` lives | rozi's repository, as its own package, so server and SSH installs stay free of GPU dependencies |
+| winit version | 0.30 until 0.31 is stable and AccessKit's adapter supports it |
+| Text stack | cosmic-text with our own atlas and passes; revisit at gate A |
+| Minimum GPU | wgpu's downlevel limits; a software fallback is decided in milestone 9 |
+| Default font | None bundled; system monospace, then the platform default |
+
+## Risks
+
+| Risk | Response |
+| --- | --- |
+| Text looks worse than Ghostty | Gate A comes before any upstream change |
+| Runner refactor breaks the terminal frontend | Behavior-preserving steps, byte-identical output, benches |
+| Backdrop effects resist surface splitting | One surface stays valid; split only what nothing above reads |
+| Side table drifts from its cells | One owner for cell moves; partial repaint must equal full |
+| Nobody wants it | Gate B asks for a reason to switch, with real users, before 5 to 10 |
+| Three platforms, one maintainer | Linux first; a platform ships only when its checklist passes |

@@ -1,0 +1,39 @@
+# Rendering
+
+The frame contract is [dev/design/presentation.md](../../dev/design/presentation.md).
+
+## Cells
+
+- tui-lipan decides every cell: its grapheme, width, style and color. The renderer decides pixels.
+- A wide grapheme covers exactly the cells tui-lipan gave it, whatever the font's advance is.
+- Cells are opaque input. Never infer widgets, borders or panes from their content.
+
+## Text
+
+- Cell size comes from the primary font's metrics, rounded to whole physical pixels. Every cell
+  edge lands on a pixel edge, at every scale factor.
+- Box drawing, blocks, braille, legacy computing and powerline glyphs are drawn by us, not by the
+  font, so they join across cells. `tui-lipan`'s `src/capture/png/boxdraw.rs` is prior art.
+- Nerd Font icons and emoji are scaled and centered into their cells, never clipped.
+- Shape runs, then place each cluster on its cells. Ligatures are off unless the user enables them.
+- The atlas is bounded, evicts by least recent use, and can be dropped and rebuilt at any frame.
+- Synthesize bold or italic only when no face exists.
+
+## Composition
+
+- Paint order within a surface: background, images below text, glyphs and decorations, images
+  above text, cursor.
+- Pixel content obeys clips and occlusion from the frame. Nothing drawn in pixels may cover a
+  surface above it.
+- Blend in one documented color space. Match Ghostty's default unless a comparison says otherwise.
+- Animation timing comes from tui-lipan's clock through the frame, never from the renderer.
+
+## Damage
+
+- Redraw only on new damage, resize, scale change or expose. No continuous redraw.
+- Partial and full redraws of the same frame are pixel-identical.
+
+## Images
+
+- Image bytes arrive decoded and validated by tui-lipan. Cap texture memory, evict what no placed
+  image uses, and reject sizes the device cannot hold.

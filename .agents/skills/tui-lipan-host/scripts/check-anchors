@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Fail when a source location the tui-lipan-host skill names no longer matches.
+set -euo pipefail
+cd "$(dirname "$0")/../../../.."
+lipan=${TUI_LIPAN_DIR:-../tui-lipan}
+rozi=${ROZI_DIR:-../rozi}
+failed=0
+
+anchor() { # <repo> <file> <extended regex>
+    if ! grep -Eq -- "$3" "$1/$2" 2>/dev/null; then
+        echo "anchor: $1/$2 does not match: $3" >&2
+        failed=1
+    fi
+}
+
+anchor "$lipan" src/app/runner/mod.rs '^    pub fn run\(mut self\)'
+anchor "$lipan" src/app/runner/mod.rs '^    Terminal\(CEvent\),'
+anchor "$lipan" src/app/runner/mod.rs '^struct CommandWakeHook'
+anchor "$lipan" src/app/runner/mod.rs '^struct PlatformInputCoordinator'
+anchor "$lipan" src/app/runner/input_coordinator.rs 'struct TerminaInputCoordinator'
+anchor "$lipan" src/app/runner/render_service/row_damage.rs 'enum DamageRejection'
+anchor "$lipan" src/callback.rs 'fn set_hook'
+anchor "$lipan" src/core/event.rs '^pub struct KeyEvent'
+anchor "$lipan" src/style/geometry.rs 'pub x: i16'
+anchor "$lipan" src/backend/ratatui_backend/native_terminal.rs 'struct HostBackend'
+anchor "$lipan" src/backend/ratatui_backend/native_terminal.rs 'struct HostFrame'
+anchor "$lipan" src/backend/ratatui_backend/render/mod.rs 'fn render\(f: &mut ratatui::Frame'
+anchor "$lipan" src/backend/ratatui_backend/render/mod.rs 'fn render_regions'
+anchor "$lipan" src/backend/ratatui_backend/capture_render.rs 'then_some\(UnderlineStyle::Single\)'
+anchor "$lipan" src/backend/ratatui_backend/renderers/image/native_scene.rs 'struct DesiredScene'
+anchor "$lipan" src/backend/ratatui_backend/renderers/image/native_scene.rs 'struct HostGraphicsScene'
+anchor "$lipan" src/widgets/terminal/presentation.rs 'struct PresentedTerminal'
+anchor "$lipan" src/widgets/terminal/screen/engine/mod.rs 'trait TerminalEngine'
+anchor "$lipan" src/automation/semantic.rs 'enum SemanticRole'
+anchor "$lipan" src/backend/ratatui_backend/terminal_handoff.rs 'fn suspend_for_external_process'
+anchor "$lipan" src/test_backend.rs 'ClockMode::Controlled'
+for f in new_with_app_and_viewport send_key send_key_repeat send_mouse send_paste set_viewport pump advance render capture_frame; do
+    anchor "$lipan" src/test_backend.rs "^    pub fn $f\("
+done
+anchor "$lipan" src/capture/png/boxdraw.rs '.'
+anchor "$lipan" src/capture/png/font.rs '.'
+anchor "$rozi" src/app/entry.rs 'AppRoot::new\('
+
+((failed == 0)) && echo "anchors: all match"
+exit "$failed"
