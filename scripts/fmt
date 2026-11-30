@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Format the workspace: `ui!` macro bodies first (tui-lipan's ui-fmt), then rustfmt.
+# Install ui-fmt once with `cargo install tui-lipan-macro --locked`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+check=()
+[[ ${1:-} == --check ]] && check=(--check)
+
+if command -v ui-fmt >/dev/null; then
+    mapfile -t files < <(git ls-files --cached --others --exclude-standard '*.rs')
+    ((${#files[@]})) && ui-fmt "${check[@]}" "${files[@]}"
+else
+    echo "fmt: ui-fmt not installed; skipping ui! bodies (cargo install tui-lipan-macro --locked)" >&2
+fi
+cargo fmt --all ${check:+-- --check}

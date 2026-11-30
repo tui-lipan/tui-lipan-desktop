@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The hand-off gate: everything CI runs, in CI's order. Stops at the first failure.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() { printf '\n== %s\n' "$*"; "$@"; }
+
+step scripts/fmt --check
+step cargo clippy --locked --workspace --all-targets -- -D warnings
+step cargo test --locked --workspace
+step git diff --check
+step git diff --cached --check
+step scripts/sync-tui-lipan-skills --check
+if [[ -d ${TUI_LIPAN_DIR:-../tui-lipan} && -d ${ROZI_DIR:-../rozi} ]]; then
+    # A sibling's working tree may move on; that is a reason to update the skill, not a failure here.
+    step .agents/skills/tui-lipan-host/scripts/check-anchors ||
+        echo "check: warning: update the tui-lipan-host skill" >&2
+fi
+if command -v cargo-deny >/dev/null; then
+    step cargo deny --locked --all-features check licenses sources advisories bans
+else
+    echo "check: cargo-deny not installed; CI runs it (cargo install cargo-deny --locked)" >&2
+fi

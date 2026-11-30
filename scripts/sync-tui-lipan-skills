@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Copy the framework skills from ../tui-lipan, their only source of truth.
+#   scripts/sync-tui-lipan-skills          copy, and record the tui-lipan revision
+#   scripts/sync-tui-lipan-skills --check  fail when a copy was edited here
+# Improve these skills in tui-lipan, then sync. Never edit the copies.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+skills=(tui-lipan-app-builder tui-lipan-visual)
+dest=.agents/skills
+stamp=$dest/.tui-lipan-skills
+
+if [[ ${1:-} == --check ]]; then
+    [[ -f $stamp ]] || { echo "skills: $stamp missing; run scripts/sync-tui-lipan-skills" >&2; exit 1; }
+    sums=$(cd "$dest" && find "${skills[@]}" -type f -print0 | sort -z | xargs -0 sha256sum)
+    if [[ $sums != "$(sed '1d' "$stamp")" ]]; then
+        echo "skills: a synced tui-lipan skill was edited here. Change it in ../tui-lipan, then sync." >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+src=${TUI_LIPAN_DIR:-../tui-lipan}/.agents/skills
+[[ -d $src ]] || { echo "skills: $src not found (set TUI_LIPAN_DIR)" >&2; exit 1; }
+rev=$(git -C "$src" rev-parse --short HEAD)
+dirty=$(git -C "$src" status --porcelain -- . | head -1)
+[[ -z $dirty ]] || { echo "skills: $src has uncommitted changes; commit them in tui-lipan first" >&2; exit 1; }
+
+for skill in "${skills[@]}"; do
+    rm -rf "${dest:?}/$skill"
+    cp -r "$src/$skill" "$dest/$skill"
+done
+{
+    echo "tui-lipan $rev"
+    (cd "$dest" && find "${skills[@]}" -type f -print0 | sort -z | xargs -0 sha256sum)
+} >"$stamp"
+echo "skills: synced ${skills[*]} from tui-lipan $rev"

@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+# Warn when a feat or fix commit changes code but no user docs. A warning, not a refusal: some
+# fixes are invisible to users. See the definition of done in AGENTS.md.
+
+subject=$(grep -v '^#' "$1" | sed -n '/./{p;q}')
+printf '%s\n' "$subject" | grep -Eq '^(feat|fix)(\([^)]*\))?!?: ' || exit 0
+
+staged=$(git diff --cached --name-only)
+printf '%s\n' "$staged" | grep -q '^crates/' || exit 0
+printf '%s\n' "$staged" | grep -Eq '^(README\.md|docs/)' && exit 0
+
+cat >&2 <<'MSG'
+commit-msg: warning: this feat/fix commit changes crates/ but no user docs (README.md, docs/).
+If users can see or configure the change, document it in this commit
+(.agents/instructions/documentation.md lists the page for each area).
+MSG
+exit 0
