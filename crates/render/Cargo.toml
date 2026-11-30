@@ -1,0 +1,15 @@
+[package]
+name = "tui-lipan-desktop-render"
+description = "wgpu renderer for cell surfaces and pixel layers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tui-lipan-desktop-text.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

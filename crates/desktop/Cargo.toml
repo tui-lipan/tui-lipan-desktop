@@ -1,0 +1,17 @@
+[package]
+name = "tui-lipan-desktop"
+description = "Run tui-lipan applications in a native window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tui-lipan.workspace = true
+tui-lipan-desktop-text.workspace = true
+tui-lipan-desktop-render.workspace = true
+tui-lipan-desktop-window.workspace = true
+
+[lints]
+workspace = true

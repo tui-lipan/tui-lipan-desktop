@@ -1,0 +1,4 @@
+//! Fonts, shaping, glyph rasterization and atlas packing for a cell grid.
+//!
+//! Knows nothing about windows, GPUs or tui-lipan: it turns a grapheme, a style and a cell box
+//! into pixels.

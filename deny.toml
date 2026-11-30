@@ -1,0 +1,50 @@
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+# The allowlist covers crates still to come.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "allow"
+# The layers in .agents/instructions/architecture.md, enforced: only the named crates may depend on
+# each of these directly.
+deny = [
+    { crate = "wgpu", wrappers = ["tui-lipan-desktop-render"] },
+    { crate = "winit", wrappers = ["tui-lipan-desktop-window"] },
+    { crate = "cosmic-text", wrappers = ["tui-lipan-desktop-text"] },
+    { crate = "tui-lipan", wrappers = ["tui-lipan-desktop", "tui-lipan-desktop-window"] },
+    # tui-lipan keeps its terminal backend private; nothing here may reach around it.
+    { crate = "ratatui", wrappers = ["tui-lipan"] },
+    { crate = "crossterm", wrappers = ["tui-lipan", "ratatui-crossterm", "crokey", "crokey-proc_macros"] },
+]
+
+[advisories]
+version = 2
+yanked = "warn"
+# Every ignore needs a reason saying why the vulnerable path is unreachable here.
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained - fontdb (cosmic-text) and sctk-adwaita (winit) parse installed or app-chosen fonts with it, never bytes from a pane or a network. Drop when both migrate." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
