@@ -16,6 +16,7 @@ use crate::glyph::{
 };
 use crate::library::{Choice, Library, Paint, Role};
 use crate::raster::{Rasterizer, Target};
+use crate::sprite::{rasterize_sprite, sprite_supported};
 use crate::unicode;
 
 /// Cells remembered per style and width.
@@ -158,9 +159,15 @@ impl Fonts {
         if key.epoch != self.epoch {
             return None;
         }
-        let GlyphSource::Font { face, glyph, fit } = key.source;
-        let face = self.library.face_mut(face)?;
-        self.rasterizer.draw(face, glyph, fit, self.target)
+        match key.source {
+            GlyphSource::Font { face, glyph, fit } => {
+                let face = self.library.face_mut(face)?;
+                self.rasterizer.draw(face, glyph, fit, self.target)
+            }
+            GlyphSource::Sprite { symbol, width } => {
+                rasterize_sprite(symbol, width, &self.target.metrics)
+            }
+        }
     }
 
     /// Where the run starting at `start` ends: cells that are shaped together.
@@ -192,7 +199,9 @@ impl Fonts {
         {
             return None;
         }
-        if unicode::single_char(cell.grapheme).is_some_and(|ch| symbol_rule(ch).is_some()) {
+        if unicode::single_char(cell.grapheme)
+            .is_some_and(|ch| sprite_supported(ch) || symbol_rule(ch).is_some())
+        {
             return None;
         }
         let choice = self.choose(cell.grapheme, cell.style)?;
@@ -233,6 +242,16 @@ impl Fonts {
     fn cell(&mut self, grapheme: &str, class: CellClass) -> Rc<[Part]> {
         if unicode::is_blank(grapheme) {
             return Rc::new([]);
+        }
+        if let Some(symbol) = unicode::single_char(grapheme)
+            && sprite_supported(symbol)
+        {
+            let width = class.width.max(1);
+            return Rc::new([Part {
+                source: GlyphSource::Sprite { symbol, width },
+                cell: 0,
+                offset: PixelOffset::default(),
+            }]);
         }
         if let Some(parts) = self
             .cells
@@ -428,7 +447,8 @@ fn target(
 }
 
 fn is_icon(grapheme: &str) -> bool {
-    unicode::single_char(grapheme).is_some_and(|ch| symbol_rule(ch).is_some())
+    unicode::single_char(grapheme)
+        .is_some_and(|ch| symbol_rule(ch).is_some() && !sprite_supported(ch))
 }
 
 #[allow(

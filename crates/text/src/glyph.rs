@@ -55,7 +55,16 @@ pub struct GlyphKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum GlyphSource {
-    Font { face: FaceId, glyph: u32, fit: Fit },
+    Font {
+        face: FaceId,
+        glyph: u32,
+        fit: Fit,
+    },
+    /// Drawn by us, over `width` cells.
+    Sprite {
+        symbol: char,
+        width: u8,
+    },
 }
 
 /// An index into the loaded faces.

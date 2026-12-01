@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use tui_lipan_desktop_text::{
-    FaceStyle, FontConfig, Fonts, GlyphFormat, GlyphImage, Ligatures, LogicalPx, PixelSize,
-    PlacedGlyph, ScaleFactor, ShapeCell,
+    FaceStyle, FontConfig, Fonts, GlyphFormat, GlyphImage, Ligatures, LogicalPx, PixelOffset,
+    PixelSize, PlacedGlyph, ScaleFactor, ShapeCell,
 };
 
 fn font(name: &str) -> Vec<u8> {
@@ -198,6 +198,17 @@ fn a_missing_face_is_synthesized_and_a_present_one_is_not() {
         .collect();
     assert_ne!(images[0], images[1]);
     assert_ne!(images[1], images[2]);
+}
+
+#[test]
+fn blocks_fill_their_cell_at_every_scale() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut fonts = fonts(config(), scale);
+        let cell = fonts.metrics().cell;
+        let block = draw(&mut fonts, 1, "█");
+        assert_eq!((block.size, block.offset), (cell, PixelOffset::default()));
+        assert!(block.pixels.iter().all(|&pixel| pixel == 255));
+    }
 }
 
 #[test]
