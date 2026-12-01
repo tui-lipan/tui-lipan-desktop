@@ -9,13 +9,6 @@ pub(crate) fn system_database() -> Database {
     database
 }
 
-/// Monospace families in the system's order of preference, installed or not.
-pub(crate) fn monospace_families() -> Vec<String> {
-    let mut families = configured_monospace();
-    families.extend(PLATFORM_MONOSPACE.iter().map(ToString::to_string));
-    families
-}
-
 /// Families with color emoji, best first, installed or not.
 pub(crate) const EMOJI_FAMILIES: &[&str] = &[
     "Apple Color Emoji",
@@ -26,38 +19,49 @@ pub(crate) const EMOJI_FAMILIES: &[&str] = &[
     "JoyPixels",
 ];
 
+/// Monospace families, best first, installed or not.
 #[cfg(target_os = "macos")]
-const PLATFORM_MONOSPACE: &[&str] = &["Menlo", "Monaco", "Courier New"];
+pub(crate) const MONOSPACE_FAMILIES: &[&str] = &["Menlo", "Monaco", "Courier New"];
 
+/// Monospace families, best first, installed or not.
 #[cfg(target_os = "windows")]
-const PLATFORM_MONOSPACE: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
+pub(crate) const MONOSPACE_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas", "Courier New"];
 
+/// Monospace families, best first, installed or not.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const PLATFORM_MONOSPACE: &[&str] = &[
+pub(crate) const MONOSPACE_FAMILIES: &[&str] = &[
     "DejaVu Sans Mono",
     "Noto Sans Mono",
     "Liberation Mono",
     "FreeMono",
 ];
 
+/// The families the system tries after the user's own, in order. Empty where there is no such list.
 #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "android"))))]
-fn configured_monospace() -> Vec<String> {
+pub(crate) fn system_order() -> Vec<String> {
     Vec::new()
 }
 
-/// What fontconfig answers for `monospace`. Asking its own tool is the only way to get the user's
-/// rules right: the Rust parser rejects files that use newer syntax, and fontdb reads no rules.
+/// The families fontconfig tries for `monospace`, in order. Empty without fontconfig.
+///
+/// Asking its own tool is the only way to get the user's rules right: the Rust parser rejects files
+/// that use newer syntax, and fontdb reads no rules.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn configured_monospace() -> Vec<String> {
+pub(crate) fn system_order() -> Vec<String> {
     let output = std::process::Command::new("fc-match")
-        .args(["--format", "%{family[0]}", "monospace"])
+        .args(["--sort", "--format", "%{family[0]}\n", "monospace"])
         .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output();
-    output
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
+    let Ok(output) = output else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
         .filter(|family| !family.is_empty())
-        .into_iter()
+        .map(str::to_string)
         .collect()
 }

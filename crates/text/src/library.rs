@@ -8,7 +8,7 @@ use cosmic_text::{Fallback, FontSystem, PlatformFallback};
 use std::sync::Arc;
 
 use crate::config::{FontConfig, FontError, FontVariation, Hinting};
-use crate::coverage::Coverage;
+use crate::coverage::{Coverage, Part};
 use crate::discovery;
 use crate::face::{Face, ShapedGlyph};
 use crate::glyph::{FaceId, FaceStyle};
@@ -43,7 +43,7 @@ pub(crate) enum Paint {
 /// Every available font, and the faces loaded so far.
 pub(crate) struct Library {
     system: FontSystem,
-    /// Families to try first: the configured ones, then the system's monospace ones. All installed.
+    /// Families to try first: the configured ones, or the one that stands in for them. All installed.
     families: Vec<String>,
     /// How many of `families` the configuration named.
     configured: usize,
@@ -54,9 +54,21 @@ pub(crate) struct Library {
     faces: Vec<Face>,
     loaded: HashMap<(ID, FaceStyle), Option<FaceId>>,
     size: Option<Size>,
+    /// The families the system tries, once asked.
+    order: Option<Vec<String>>,
     coverage: Option<Coverage>,
     buffer: UnicodeBuffer,
     shaped: Vec<ShapedGlyph>,
+}
+
+/// A search for a face that draws a grapheme.
+struct Search<'a> {
+    grapheme: &'a str,
+    style: FaceStyle,
+    wanted: Paint,
+    /// The first face that draws it, but not as wanted.
+    second_best: Option<Choice>,
+    rasterizer: &'a mut Rasterizer,
 }
 
 /// What fallback faces are sized by.
@@ -77,33 +89,20 @@ enum Platform {
 
 impl Library {
     /// Uses the fonts installed on the system.
-    pub(crate) fn system(config: &FontConfig) -> Result<Self, FontError> {
-        Self::new(
-            config,
-            discovery::system_database(),
-            &discovery::monospace_families(),
-            Platform::System,
-        )
+    pub(crate) fn system(config: &FontConfig) -> Self {
+        Self::new(config, discovery::system_database(), Platform::System)
     }
 
     /// Uses the given font files only.
-    pub(crate) fn given(
-        config: &FontConfig,
-        fonts: impl IntoIterator<Item = Vec<u8>>,
-    ) -> Result<Self, FontError> {
+    pub(crate) fn given(config: &FontConfig, fonts: impl IntoIterator<Item = Vec<u8>>) -> Self {
         let mut database = Database::new();
         for font in fonts {
             database.load_font_source(Source::Binary(Arc::new(font)));
         }
-        Self::new(config, database, &[], Platform::Given)
+        Self::new(config, database, Platform::Given)
     }
 
-    fn new(
-        config: &FontConfig,
-        database: Database,
-        defaults: &[String],
-        platform: Platform,
-    ) -> Result<Self, FontError> {
+    fn new(config: &FontConfig, database: Database, platform: Platform) -> Self {
         let locale = match platform {
             Platform::System => sys_locale::get_locale(),
             Platform::Given => None,
@@ -119,25 +118,7 @@ impl Library {
             }
         }
         let configured = families.len();
-        for family in defaults
-            .iter()
-            .filter_map(|name| installed(&database, name))
-        {
-            if !families.contains(&family) {
-                families.push(family);
-            }
-        }
-        let any = || {
-            let face = database
-                .faces()
-                .find(|face| face.monospaced)
-                .or_else(|| database.faces().next())?;
-            Some(face.families.first()?.0.clone())
-        };
-        if families.is_empty() {
-            families.push(any().ok_or(FontError::NoFont)?);
-        }
-        Ok(Self {
+        Self {
             system: FontSystem::new_with_locale_and_db(locale, database),
             families,
             configured,
@@ -147,10 +128,11 @@ impl Library {
             faces: Vec::new(),
             loaded: HashMap::new(),
             size: None,
+            order: None,
             coverage: None,
             buffer: UnicodeBuffer::new(),
             shaped: Vec::new(),
-        })
+        }
     }
 
     /// Configured families that are not installed.
@@ -166,7 +148,8 @@ impl Library {
         self.faces.get_mut(usize::from(id.0))
     }
 
-    /// Loads the face that sets the grid, dropping families that turn out to be unusable.
+    /// Loads the face that sets the grid: of the first usable configured family, or else of the
+    /// system's monospace font.
     pub(crate) fn primary(&mut self) -> Result<FaceId, FontError> {
         while let Some(family) = self.families.first().cloned() {
             if let Some(face) = self.in_family(&family, FaceStyle::Regular) {
@@ -175,10 +158,51 @@ impl Library {
             self.families.remove(0);
             self.configured = self.configured.saturating_sub(1);
         }
+        for family in self.default_families() {
+            if let Some(face) = self.in_family(&family, FaceStyle::Regular) {
+                self.families.push(family);
+                return Ok(face);
+            }
+        }
         Err(FontError::NoFont)
     }
 
+    /// Installed families to use when none is configured, best first.
+    fn default_families(&mut self) -> Vec<String> {
+        let mut names = match self.platform {
+            Platform::System => self.order().to_vec(),
+            Platform::Given => Vec::new(),
+        };
+        names.extend(
+            discovery::MONOSPACE_FAMILIES
+                .iter()
+                .map(ToString::to_string),
+        );
+        let database = self.system.db();
+        let mut families: Vec<String> = names
+            .iter()
+            .filter_map(|name| installed(database, name))
+            .collect();
+        let mut faces: Vec<_> = database.faces().collect();
+        faces.sort_by_key(|face| !face.monospaced);
+        let any = faces.iter().filter_map(|face| face.families.first());
+        families.extend(any.map(|(name, _)| name.clone()));
+        families
+    }
+
+    /// The families the system tries. Asked once, and only when needed.
+    fn order(&mut self) -> &[String] {
+        let platform = self.platform;
+        self.order.get_or_insert_with(|| match platform {
+            Platform::System => discovery::system_order(),
+            Platform::Given => Vec::new(),
+        })
+    }
+
     /// The face that draws a grapheme, if any font has it.
+    ///
+    /// The user's families come first, then the system's order, then families known to be good on
+    /// the platform, then any that has it.
     pub(crate) fn choose(
         &mut self,
         grapheme: &str,
@@ -189,91 +213,97 @@ impl Library {
             Presentation::Text => Paint::Outline,
             Presentation::Emoji => Paint::Color,
         };
-        let mut second_best = None;
-        let families = self.candidates(grapheme, wanted);
-        for (index, family) in families.iter().enumerate() {
-            let Some(face) = self.in_family(family, style) else {
-                continue;
-            };
-            let Some(paint) = self.draws(face, grapheme, rasterizer) else {
-                continue;
-            };
-            let choice = Choice {
-                face,
-                role: if Some(family) == self.families.first() && index < self.families.len() {
-                    Role::Primary
-                } else {
-                    Role::Fallback
-                },
-                paint,
-            };
-            if paint == wanted {
-                return Some(choice);
-            }
-            second_best.get_or_insert(choice);
-        }
-
-        let base = grapheme.chars().next()?;
-        if self.coverage.is_none() {
-            self.coverage = Some(Coverage::read(self.system.db()));
-        }
-        let covered: Vec<ID> = self.coverage.as_ref()?.faces(base).collect();
-        for id in covered {
-            let Some(family) = self.family_of(id) else {
-                continue;
-            };
-            let Some(face) = self.in_family(&family, style) else {
-                continue;
-            };
-            let Some(paint) = self.draws(face, grapheme, rasterizer) else {
-                continue;
-            };
-            let choice = Choice {
-                face,
-                role: Role::Fallback,
-                paint,
-            };
-            if paint == wanted {
-                return Some(choice);
-            }
-            second_best.get_or_insert(choice);
-        }
+        let mut search = Search {
+            grapheme,
+            style,
+            wanted,
+            second_best: None,
+            rasterizer,
+        };
+        let found = self
+            .search_families(&self.families.clone(), &mut search)
+            .or_else(|| self.search_coverage(Part::Ordered, &mut search))
+            .or_else(|| {
+                self.search_families(&self.platform_families(grapheme, wanted), &mut search)
+            })
+            .or_else(|| self.search_coverage(Part::Others, &mut search))
+            .or(search.second_best);
         // Better the base without its marks than nothing.
-        second_best.or_else(|| {
-            let mut chars = grapheme.chars();
-            chars.next();
-            chars.next()?;
+        found.or_else(|| {
             let base = &grapheme[..grapheme.len() - chars_len(grapheme)];
-            self.choose(base, style, rasterizer)
+            (base.len() < grapheme.len())
+                .then(|| self.choose(base, style, rasterizer))
+                .flatten()
         })
     }
 
-    /// Families to try in order.
-    fn candidates(&self, grapheme: &str, wanted: Paint) -> Vec<String> {
-        let mut candidates = self.families.clone();
-        if self.platform == Platform::Given {
-            return candidates;
+    fn search_families(&mut self, families: &[String], search: &mut Search<'_>) -> Option<Choice> {
+        families
+            .iter()
+            .find_map(|family| self.consider(family, search))
+    }
+
+    fn search_coverage(&mut self, part: Part, search: &mut Search<'_>) -> Option<Choice> {
+        let base = search.grapheme.chars().next()?;
+        if self.coverage.is_none() {
+            let order = self.order().to_vec();
+            self.coverage = Some(Coverage::new(self.system.db(), &order));
         }
-        let mut add = |family: &str| candidates.push(family.to_string());
+        let mut skip = 0;
+        while let Some((id, next)) =
+            self.coverage
+                .as_ref()?
+                .next(self.system.db(), part, base, skip)
+        {
+            skip = next;
+            let choice = self
+                .family_of(id)
+                .and_then(|family| self.consider(&family, search));
+            if choice.is_some() {
+                return choice;
+            }
+        }
+        None
+    }
+
+    /// Whether a family draws the grapheme as wanted. Notes it when it does so otherwise.
+    fn consider(&mut self, family: &str, search: &mut Search<'_>) -> Option<Choice> {
+        let face = self.in_family(family, search.style)?;
+        let paint = self.draws(face, search.grapheme, search.rasterizer)?;
+        let primary = self.families.first().is_some_and(|first| first == family);
+        let choice = Choice {
+            face,
+            role: if primary {
+                Role::Primary
+            } else {
+                Role::Fallback
+            },
+            paint,
+        };
+        if paint == search.wanted {
+            return Some(choice);
+        }
+        search.second_best.get_or_insert(choice);
+        None
+    }
+
+    /// Families known to have a script, symbols or emoji on the platform, best first.
+    fn platform_families(&self, grapheme: &str, wanted: Paint) -> Vec<String> {
+        if self.platform == Platform::Given {
+            return Vec::new();
+        }
+        let mut families = discovery::MONOSPACE_FAMILIES.to_vec();
         if wanted == Paint::Color {
-            discovery::EMOJI_FAMILIES.iter().copied().for_each(&mut add);
+            families.extend(discovery::EMOJI_FAMILIES);
         }
         let script = unicode::script(grapheme);
         let locale = self.system.locale();
         let language = locale.split(['-', '_']).next().unwrap_or(locale);
         for name in [locale, language] {
-            PlatformFallback
-                .script_fallback(script, name)
-                .iter()
-                .copied()
-                .for_each(&mut add);
+            families.extend(PlatformFallback.script_fallback(script, name));
         }
-        PlatformFallback
-            .common_fallback()
-            .iter()
-            .copied()
-            .for_each(&mut add);
-        candidates
+        families.extend(PlatformFallback.common_fallback());
+        families.into_iter().map(str::to_string).collect()
     }
 
     /// How a face would draw a grapheme, or `None` when it lacks part of it.

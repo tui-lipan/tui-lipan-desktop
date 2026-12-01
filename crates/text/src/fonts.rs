@@ -64,7 +64,7 @@ struct Part {
 impl Fonts {
     /// Sets up the configured fonts, with the ones installed on the system behind them.
     pub fn new(config: FontConfig, scale: ScaleFactor) -> Result<Self, FontError> {
-        let library = Library::system(&config)?;
+        let library = Library::system(&config);
         Self::with_library(config, scale, library)
     }
 
@@ -75,7 +75,7 @@ impl Fonts {
         scale: ScaleFactor,
         fonts: impl IntoIterator<Item = Vec<u8>>,
     ) -> Result<Self, FontError> {
-        let library = Library::given(&config, fonts)?;
+        let library = Library::given(&config, fonts);
         Self::with_library(config, scale, library)
     }
 

@@ -18,8 +18,9 @@ and legacy computing symbols are drawn to fit the cell exactly, whatever the fon
 
 ## Characters the font lacks
 
-Other configured families come first, then the system's monospace fonts, then any installed font
-that has the character. Those glyphs are scaled to match the main font and kept inside their cells.
+Other configured families come first, then the fonts the system prefers, then any installed font that
+has the character. On Linux the preference is fontconfig's, so its rules decide, for example, between
+Chinese and Japanese shapes. Those glyphs are scaled to match the main font and kept inside their cells.
 A character no font has is drawn as U+FFFD.
 
 Emoji are drawn in color unless the text asks otherwise with a variation selector. Color fonts in
