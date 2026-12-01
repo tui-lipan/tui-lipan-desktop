@@ -78,10 +78,13 @@ every one. Rewriting needs a software adapter (Arch: `vulkan-swrast`, Debian:
 A headless sway shows real windows without touching the user's: an own `XDG_RUNTIME_DIR` and
 `XDG_CONFIG_HOME`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK` unset, `WLR_BACKENDS=headless`,
 `WLR_LIBINPUT_NO_DEVICES=1`. Launch `target/debug/examples/render_demo` with that compositor's
-`XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`. Get the window's rectangle from
-`swaymsg -s "$socket" -t get_tree` and capture it with
-`grim -g 'X,Y WIDTHxHEIGHT' captures/window.png`. Use the default GPU selection there. A headless
-Sway output using pixman can reject Vulkan window surfaces.
+`XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`. Use the default GPU selection
+there. A headless Sway output using pixman can reject Vulkan window surfaces.
+
+At a fractional scale, place the window at 0,0 on an output whose logical size is an integer
+(2000x1500 at 1.25, 2004x1500 at 1.5), grab the whole output with `grim -o`, and crop. Anywhere else
+the compositor or `grim -g` resamples by a pixel, for Ghostty too, and text looks soft. An aligned
+window is byte-identical to `Renderer::pixels()`.
 
 ## Built-in glyphs
 

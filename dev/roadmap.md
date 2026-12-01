@@ -15,10 +15,10 @@ milestone.
 
 | Milestone | Repository | Status | User docs |
 | --- | --- | --- | --- |
-| 1. Text and renderer | here | In progress | `docs/fonts.md` |
-| **Gate A: text quality** | | | |
-| 2. Presentation contract | tui-lipan | Not started | tui-lipan docs |
-| 3. Host-neutral runner | tui-lipan | Not started | tui-lipan docs |
+| 1. Text and renderer | here | Done | `docs/fonts.md` |
+| **Gate A: text quality** | | Passed | |
+| 2. Presentation contract | tui-lipan | In progress | tui-lipan docs |
+| 3. Host-neutral runner | tui-lipan | In progress | tui-lipan docs |
 | 4. Desktop frontend | here | Not started | `docs/getting-started.md`, `docs/input.md` |
 | **Gate B: real-path performance** | | | |
 | 5. Images | both | Not started | `docs/graphics.md` |
@@ -37,8 +37,7 @@ The final `text` and `render` crates, fed by captured frames until the contract 
 
 - Cell metrics at any scale factor; font discovery, fallback, bold and italic faces.
 - Shaping on cells, emoji, Nerd Font fitting, all underline styles, strikethrough.
-- Built-in box drawing, blocks, braille, legacy computing, Powerline and git graph glyphs. Done in
-  the text crate.
+- Built-in box drawing, blocks, braille, legacy computing, Powerline and git graph glyphs.
 - Bounded atlas; scene types; cell, glyph, decoration and cursor passes; damage.
 - Offscreen rendering to PNG, with reference scenes in CI on a software adapter.
 - The interactive [renderer demo](../docs/getting-started.md) runs in a window, in a terminal,
