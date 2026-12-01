@@ -5,6 +5,8 @@ the GPU, without a terminal. The same widgets, layout and input handling work in
 
 In development: nothing is usable yet. See the [roadmap](dev/roadmap.md).
 
+The text crate draws block elements and braille directly on the physical cell grid.
+
 ## Docs
 
 | Page | Covers |
