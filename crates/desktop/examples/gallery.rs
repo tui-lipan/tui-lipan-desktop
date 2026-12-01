@@ -35,6 +35,10 @@ options:
 /// Examples in `tui-lipan/examples/` that do not run an interactive `App` window.
 const NON_RUNNABLE: &[(&str, &str)] = &[
     (
+        "hosted",
+        "headless host demonstration driving HostedApp directly and printing cells to stdout",
+    ),
+    (
         "theme_audit",
         "batch CLI utility using TestBackend to audit built-in themes and print to stdout",
     ),
