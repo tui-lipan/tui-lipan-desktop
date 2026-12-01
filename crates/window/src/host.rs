@@ -131,10 +131,13 @@ pub enum WindowError<E: Error + 'static> {
 /// Starts the event loop on the calling thread.
 pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowError<A::Error>> {
     let events = EventLoop::with_user_event().build()?;
+    let waker = Waker(events.create_proxy());
+    let shared = SharedServices::new(&options.title, waker.clone());
     let mut host = Host {
         options,
         app,
-        waker: Waker(events.create_proxy()),
+        waker,
+        shared,
         window: None,
         error: None,
     };
@@ -142,10 +145,30 @@ pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowErr
     host.error.map_or(Ok(()), Err)
 }
 
+/// Process-lifetime host services that survive window suspend/resume cycles.
+///
+/// All workers inside start lazily on first use, so opening a window spawns none of them.
+struct SharedServices {
+    clipboard: ClipboardService,
+    urls: UrlOpener,
+    notifications: NotificationService,
+}
+
+impl SharedServices {
+    fn new(app_name: &str, waker: Waker) -> Self {
+        Self {
+            clipboard: ClipboardService::new(waker.clone()),
+            urls: UrlOpener::new(waker.clone()),
+            notifications: NotificationService::new(app_name, waker),
+        }
+    }
+}
+
 struct Host<A: WindowApp> {
     options: WindowOptions,
     app: A,
     waker: Waker,
+    shared: SharedServices,
     window: Option<OpenWindow>,
     error: Option<WindowError<A::Error>>,
 }
@@ -154,9 +177,6 @@ struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
     services: WindowServiceState,
-    clipboard: ClipboardService,
-    urls: UrlOpener,
-    notifications: NotificationService,
     color_scheme_watcher: ColorSchemeWatcher,
     drag_drop: DragDropBatcher,
     translator: InputTranslator,
@@ -185,9 +205,6 @@ impl OpenWindow {
                 physical_size: [size.width, size.height],
                 scale,
             },
-            clipboard: ClipboardService::new(waker.clone()),
-            urls: UrlOpener::new(waker.clone()),
-            notifications: NotificationService::new(options.title.clone(), waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
             drag_drop: DragDropBatcher::default(),
             window,
@@ -203,13 +220,13 @@ impl OpenWindow {
         }
     }
 
-    fn services(&mut self) -> WindowServices<'_> {
+    fn services<'a>(&'a mut self, shared: &'a SharedServices) -> WindowServices<'a> {
         WindowServices::new(
             &self.window,
             &mut self.services,
-            &self.clipboard,
-            &self.urls,
-            &self.notifications,
+            &shared.clipboard,
+            &shared.urls,
+            &shared.notifications,
             self.viewport,
         )
     }
@@ -228,28 +245,19 @@ impl OpenWindow {
         self.redraw_pending = true;
     }
 
-    fn sync_viewport(&mut self) {
-        let size = self.window.inner_size();
-        let scale = valid_scale(self.window.scale_factor()).unwrap_or(self.viewport.scale);
-        self.set_viewport(Viewport {
-            physical_size: [size.width, size.height],
-            scale,
-        });
-    }
-
-    fn drain_async_updates(&mut self) {
+    fn drain_async_updates(&mut self, shared: &SharedServices) {
         if let Some(update) = self.color_scheme_watcher.poll_latest()
             && self.services.set_system_color_scheme(update.0)
         {
             self.enqueue(Input::ColorSchemeChanged(update.0));
         }
-        for event in self.clipboard.drain_events() {
+        for event in shared.clipboard.drain_events() {
             self.enqueue(Input::Clipboard(event));
         }
-        for event in self.urls.drain_events() {
+        for event in shared.urls.drain_events() {
             self.enqueue(Input::UrlOpened(event));
         }
-        for event in self.notifications.drain_events() {
+        for event in shared.notifications.drain_events() {
             self.enqueue(Input::Notification(event));
         }
     }
@@ -329,9 +337,10 @@ impl OpenWindow {
     fn prepare<A: WindowApp>(
         &mut self,
         app: &mut A,
+        shared: &SharedServices,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), A::Error> {
-        self.drain_async_updates();
+        self.drain_async_updates(shared);
         self.flush_coalesced();
         let now = Instant::now();
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
@@ -345,9 +354,9 @@ impl OpenWindow {
             window: WindowServices::new(
                 &self.window,
                 &mut self.services,
-                &self.clipboard,
-                &self.urls,
-                &self.notifications,
+                &shared.clipboard,
+                &shared.urls,
+                &shared.notifications,
                 self.viewport,
             ),
         })?;
@@ -388,7 +397,7 @@ impl<A: WindowApp> Host<A> {
         let target = SurfaceTarget(Arc::clone(&window));
         let mut open = OpenWindow::new(window, &self.options, self.waker.clone());
         self.app
-            .resume(target, &mut open.services(), self.waker.clone())
+            .resume(target, &mut open.services(&self.shared), self.waker.clone())
             .map_err(WindowError::App)?;
         Ok(open)
     }
@@ -414,7 +423,7 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
 
     fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
         if let Some(window) = &mut self.window {
-            window.drain_async_updates();
+            window.drain_async_updates(&self.shared);
             window.update_pending = true;
         }
     }
@@ -444,13 +453,12 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
                     });
                 }
             }
-            WindowEvent::Moved(_) => window.sync_viewport(),
             WindowEvent::Occluded(value) => {
                 window.occluded = value;
                 window.redraw_pending |= !value;
             }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = draw(&mut self.app, window, event_loop) {
+                if let Err(error) = draw(&mut self.app, window, &self.shared, event_loop) {
                     self.fail(event_loop, WindowError::App(error));
                 }
             }
@@ -463,7 +471,7 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
         let Some(window) = &mut self.window else {
             return;
         };
-        if let Err(error) = window.prepare(&mut self.app, event_loop) {
+        if let Err(error) = window.prepare(&mut self.app, &self.shared, event_loop) {
             self.fail(event_loop, WindowError::App(error));
             return;
         }
@@ -486,9 +494,10 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
 fn draw<A: WindowApp>(
     app: &mut A,
     window: &mut OpenWindow,
+    shared: &SharedServices,
     event_loop: &ActiveEventLoop,
 ) -> Result<(), A::Error> {
-    window.prepare(app, event_loop)?;
+    window.prepare(app, shared, event_loop)?;
     if window.can_draw() && !event_loop.exiting() {
         window.redraw_pending = false;
         window.retry = match app.draw(window.viewport, || window.window.pre_present_notify())? {

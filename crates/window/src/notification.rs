@@ -140,16 +140,31 @@ enum Command {
     Shutdown,
 }
 
-/// Non-blocking desktop notification service.
+type BackendSpawner = Box<
+    dyn FnOnce(mpsc::Sender<NotificationEvent>, WakeFn) -> Result<RunningWorker, String> + Send,
+>;
+
+struct RunningWorker {
+    commands: mpsc::Sender<Command>,
+    handle: JoinHandle<()>,
+}
+
+enum WorkerState {
+    Idle(Option<BackendSpawner>),
+    Running(RunningWorker),
+    Closed,
+}
+
+/// Non-blocking desktop notification service with a lazily spawned worker thread.
 ///
-/// Operations run off-thread and wake the event loop through `Waker` when complete.
+/// No worker thread is created until the first valid notification call. Operations run off-thread
+/// and wake the event loop through `Waker` when complete.
 pub struct NotificationService {
     next_request: AtomicU64,
-    commands: mpsc::Sender<Command>,
+    worker: Mutex<WorkerState>,
     events_tx: mpsc::Sender<NotificationEvent>,
     events_rx: Mutex<mpsc::Receiver<NotificationEvent>>,
     wake: WakeFn,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl NotificationService {
@@ -164,49 +179,59 @@ impl NotificationService {
         )
     }
 
-    fn from_backend<B: NotificationBackend>(mut backend: B, wake: WakeFn) -> Self {
-        let (commands, cmd_rx) = mpsc::channel();
+    fn from_backend<B: NotificationBackend>(backend: B, wake: WakeFn) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
-        let worker_tx = events_tx.clone();
-        let worker_wake = Arc::clone(&wake);
-
-        let worker = thread::Builder::new()
-            .name(String::from("notifications"))
-            .spawn(move || {
-                while let Ok(command) = cmd_rx.recv() {
-                    match command {
-                        Command::Send {
-                            request,
-                            notification,
-                        } => {
-                            let outcome = NotificationOutcome::Sent(backend.send(notification));
-                            let _ = worker_tx.send(NotificationEvent {
-                                id: request,
-                                outcome,
-                            });
-                            worker_wake();
-                        }
-                        Command::Close { request, id } => {
-                            let outcome = NotificationOutcome::Closed(backend.close(id));
-                            let _ = worker_tx.send(NotificationEvent {
-                                id: request,
-                                outcome,
-                            });
-                            worker_wake();
-                        }
-                        Command::Shutdown => break,
-                    }
-                }
-            })
-            .ok();
-
+        let spawner: BackendSpawner =
+            Box::new(move |worker_tx, worker_wake| spawn_worker(backend, worker_tx, worker_wake));
         Self {
             next_request: AtomicU64::new(1),
-            commands,
+            worker: Mutex::new(WorkerState::Idle(Some(spawner))),
             events_tx,
             events_rx: Mutex::new(events_rx),
             wake,
-            worker,
+        }
+    }
+
+    fn send_command(&self, command: Command) -> Result<(), ServiceError> {
+        let mut state = self.worker.lock().map_err(|_| ServiceError::Failed {
+            service: "notifications",
+            detail: String::from("notification worker state lock poisoned"),
+        })?;
+
+        if let WorkerState::Idle(spawner) = &mut *state {
+            let Some(spawn) = spawner.take() else {
+                *state = WorkerState::Closed;
+                return Err(ServiceError::Failed {
+                    service: "notifications",
+                    detail: String::from("notification worker failed to initialize"),
+                });
+            };
+            match spawn(self.events_tx.clone(), Arc::clone(&self.wake)) {
+                Ok(running) => *state = WorkerState::Running(running),
+                Err(detail) => {
+                    *state = WorkerState::Closed;
+                    return Err(ServiceError::Failed {
+                        service: "notifications",
+                        detail,
+                    });
+                }
+            }
+        }
+
+        match &*state {
+            WorkerState::Running(running) => {
+                running
+                    .commands
+                    .send(command)
+                    .map_err(|_| ServiceError::Failed {
+                        service: "notifications",
+                        detail: String::from("notification worker is closed"),
+                    })
+            }
+            WorkerState::Idle(_) | WorkerState::Closed => Err(ServiceError::Failed {
+                service: "notifications",
+                detail: String::from("notification worker is closed"),
+            }),
         }
     }
 
@@ -234,20 +259,13 @@ impl NotificationService {
             });
             return request;
         }
-        if self
-            .commands
-            .send(Command::Send {
-                request,
-                notification,
-            })
-            .is_err()
-        {
+        if let Err(err) = self.send_command(Command::Send {
+            request,
+            notification,
+        }) {
             self.emit(NotificationEvent {
                 id: request,
-                outcome: NotificationOutcome::Sent(Err(ServiceError::Failed {
-                    service: "notifications",
-                    detail: String::from("notification worker is closed"),
-                })),
+                outcome: NotificationOutcome::Sent(Err(err)),
             });
         }
         request
@@ -256,13 +274,10 @@ impl NotificationService {
     /// Dismisses a previously posted notification asynchronously.
     pub fn close(&self, id: NotificationId) -> NotificationRequestId {
         let request = self.alloc_request();
-        if self.commands.send(Command::Close { request, id }).is_err() {
+        if let Err(err) = self.send_command(Command::Close { request, id }) {
             self.emit(NotificationEvent {
                 id: request,
-                outcome: NotificationOutcome::Closed(Err(ServiceError::Failed {
-                    service: "notifications",
-                    detail: String::from("notification worker is closed"),
-                })),
+                outcome: NotificationOutcome::Closed(Err(err)),
             });
         }
         request
@@ -283,10 +298,53 @@ impl NotificationService {
 
 impl Drop for NotificationService {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Shutdown);
-        // Do not block the event loop if a D-Bus or OS notification call is still in flight.
-        let _ = self.worker.take();
+        let previous = self.worker.lock().map_or(WorkerState::Closed, |mut state| {
+            std::mem::replace(&mut *state, WorkerState::Closed)
+        });
+        if let WorkerState::Running(running) = previous {
+            let _ = running.commands.send(Command::Shutdown);
+            // Do not block the event loop if a D-Bus or OS notification call is still in flight.
+            let _ = running.handle;
+        }
     }
+}
+
+fn spawn_worker<B: NotificationBackend>(
+    mut backend: B,
+    worker_tx: mpsc::Sender<NotificationEvent>,
+    worker_wake: WakeFn,
+) -> Result<RunningWorker, String> {
+    let (commands, cmd_rx) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name(String::from("notifications"))
+        .spawn(move || {
+            while let Ok(command) = cmd_rx.recv() {
+                match command {
+                    Command::Send {
+                        request,
+                        notification,
+                    } => {
+                        let outcome = NotificationOutcome::Sent(backend.send(notification));
+                        let _ = worker_tx.send(NotificationEvent {
+                            id: request,
+                            outcome,
+                        });
+                        worker_wake();
+                    }
+                    Command::Close { request, id } => {
+                        let outcome = NotificationOutcome::Closed(backend.close(id));
+                        let _ = worker_tx.send(NotificationEvent {
+                            id: request,
+                            outcome,
+                        });
+                        worker_wake();
+                    }
+                    Command::Shutdown => break,
+                }
+            }
+        })
+        .map_err(|err| format!("could not spawn notification worker thread: {err}"))?;
+    Ok(RunningWorker { commands, handle })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -712,31 +770,31 @@ mod tests {
         );
     }
 
+    struct FakeBackend {
+        next_id: u32,
+        last_sent: Option<Notification>,
+        closed: Vec<NotificationId>,
+    }
+
+    impl NotificationBackend for FakeBackend {
+        fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
+            let id = notification.replaces.unwrap_or_else(|| {
+                let id = NotificationId(self.next_id);
+                self.next_id += 1;
+                id
+            });
+            self.last_sent = Some(notification);
+            Ok(id)
+        }
+
+        fn close(&mut self, id: NotificationId) -> Result<(), ServiceError> {
+            self.closed.push(id);
+            Ok(())
+        }
+    }
+
     #[test]
     fn dispatches_send_replace_close_and_validation_via_waker() {
-        struct FakeBackend {
-            next_id: u32,
-            last_sent: Option<Notification>,
-            closed: Vec<NotificationId>,
-        }
-
-        impl NotificationBackend for FakeBackend {
-            fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
-                let id = notification.replaces.unwrap_or_else(|| {
-                    let id = NotificationId(self.next_id);
-                    self.next_id += 1;
-                    id
-                });
-                self.last_sent = Some(notification);
-                Ok(id)
-            }
-
-            fn close(&mut self, id: NotificationId) -> Result<(), ServiceError> {
-                self.closed.push(id);
-                Ok(())
-            }
-        }
-
         let signal = Arc::new((Mutex::new(0usize), Condvar::new()));
         let signal_wake = Arc::clone(&signal);
         let service = NotificationService::from_backend(
@@ -767,7 +825,11 @@ mod tests {
             }
         };
 
-        // Empty notification is rejected immediately without touching the backend.
+        // Empty notification is rejected immediately without starting the worker thread.
+        assert!(matches!(
+            *service.worker.lock().expect("lock"),
+            WorkerState::Idle(_)
+        ));
         let bad = service.send(Notification {
             summary: String::from(" \n "),
             body: String::from("\x00"),
@@ -781,6 +843,10 @@ mod tests {
                 id,
                 outcome: NotificationOutcome::Sent(Err(ServiceError::InvalidInput { .. })),
             } if id == bad
+        ));
+        assert!(matches!(
+            *service.worker.lock().expect("lock"),
+            WorkerState::Idle(_)
         ));
 
         let req1 = service.send(Notification {

@@ -1,15 +1,18 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::host::Waker;
 use crate::services::ServiceError;
 
 /// Default deadline for reading from an external clipboard owner.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time `Drop` waits for the owner thread to flush and release the OS clipboard.
+const DEFAULT_DROP_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Upper bound on concurrent in-flight read threads so a repeatedly hung peer cannot exhaust threads.
 const MAX_STALLED_READS: usize = 8;
@@ -113,6 +116,8 @@ pub struct ClipboardEvent {
 }
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
+type DetachedReader =
+    fn(ClipboardSelection, ClipboardFormat) -> Result<Option<ClipboardContent>, ServiceError>;
 
 trait ClipboardBackend: Send + 'static {
     fn read(
@@ -177,22 +182,81 @@ impl Drop for ReadGuard {
     }
 }
 
-/// Non-blocking clipboard and primary-selection service backed by a persistent owner thread.
+struct OwnerDone {
+    finished: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl OwnerDone {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            finished: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn mark_finished(&self) {
+        if let Ok(mut done) = self.finished.lock() {
+            *done = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> bool {
+        let Ok(mut done) = self.finished.lock() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((guard, result)) = self.cv.wait_timeout(done, remaining) else {
+                return false;
+            };
+            done = guard;
+            if result.timed_out() && !*done {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+type BackendSpawner = Box<
+    dyn FnOnce(mpsc::Sender<ClipboardEvent>, WakeFn, Arc<OwnerDone>) -> Result<RunningOwner, String>
+        + Send,
+>;
+
+struct RunningOwner {
+    commands: mpsc::Sender<OwnerCommand>,
+    handle: JoinHandle<()>,
+    done: Arc<OwnerDone>,
+}
+
+enum OwnerState {
+    Idle(Option<BackendSpawner>),
+    Running(RunningOwner),
+    Closed,
+}
+
+/// Non-blocking clipboard and primary-selection service backed by a lazily spawned owner thread.
 ///
-/// Operations execute off the event-loop thread and signal completion through the host `Waker`.
-/// Reads are bounded by a deadline so a slow or dead peer never blocks the loop or hangs callers.
+/// No worker thread is created until the first clipboard operation. Operations execute off the
+/// event-loop thread and signal completion through the host `Waker`. Reads are bounded by a
+/// deadline so a slow or dead peer never blocks the loop or hangs callers.
 pub struct ClipboardService {
     next_id: AtomicU64,
     read_timeout: Duration,
+    drop_timeout: Duration,
     detached_reads: bool,
-    detached_reader:
-        fn(ClipboardSelection, ClipboardFormat) -> Result<Option<ClipboardContent>, ServiceError>,
+    detached_reader: DetachedReader,
     in_flight_reads: Arc<AtomicUsize>,
-    commands: mpsc::Sender<OwnerCommand>,
+    owner: Mutex<OwnerState>,
     events_tx: mpsc::Sender<ClipboardEvent>,
     events_rx: Mutex<mpsc::Receiver<ClipboardEvent>>,
     wake: WakeFn,
-    owner_thread: Option<JoinHandle<()>>,
 }
 
 impl ClipboardService {
@@ -209,72 +273,78 @@ impl ClipboardService {
                 waker.wake();
             }),
             read_timeout,
+            DEFAULT_DROP_TIMEOUT,
         )
     }
 
     fn from_backend<B: ClipboardBackend>(
-        mut backend: B,
+        backend: B,
         wake: WakeFn,
         read_timeout: Duration,
+        drop_timeout: Duration,
     ) -> Self {
         let detached_reads = backend.supports_detached_reads();
-        let (commands, cmd_rx) = mpsc::channel::<OwnerCommand>();
         let (events_tx, events_rx) = mpsc::channel::<ClipboardEvent>();
-        let owner_events = events_tx.clone();
-        let owner_wake = Arc::clone(&wake);
-
-        let owner_thread = thread::Builder::new()
-            .name(String::from("clipboard-owner"))
-            .spawn(move || {
-                while let Ok(command) = cmd_rx.recv() {
-                    match command {
-                        OwnerCommand::Write {
-                            id,
-                            selection,
-                            content,
-                        } => {
-                            let result = backend.write(selection, content);
-                            let _ = owner_events.send(ClipboardEvent {
-                                id,
-                                selection,
-                                outcome: ClipboardOutcome::Write(result),
-                            });
-                            owner_wake();
-                        }
-                        OwnerCommand::Clear { id, selection } => {
-                            let result = backend.clear(selection);
-                            let _ = owner_events.send(ClipboardEvent {
-                                id,
-                                selection,
-                                outcome: ClipboardOutcome::Write(result),
-                            });
-                            owner_wake();
-                        }
-                        OwnerCommand::Read {
-                            selection,
-                            format,
-                            reply,
-                        } => {
-                            let result = backend.read(selection, format);
-                            let _ = reply.send(result);
-                        }
-                        OwnerCommand::Shutdown => break,
-                    }
-                }
-            })
-            .ok();
+        let spawner: BackendSpawner = Box::new(move |owner_events, owner_wake, done| {
+            spawn_owner_thread(backend, owner_events, owner_wake, done)
+        });
 
         Self {
             next_id: AtomicU64::new(1),
             read_timeout,
+            drop_timeout,
             detached_reads,
             detached_reader: B::read_detached,
             in_flight_reads: Arc::new(AtomicUsize::new(0)),
-            commands,
+            owner: Mutex::new(OwnerState::Idle(Some(spawner))),
             events_tx,
             events_rx: Mutex::new(events_rx),
             wake,
-            owner_thread,
+        }
+    }
+
+    fn send_owner_command(
+        &self,
+        command: OwnerCommand,
+        service: &'static str,
+    ) -> Result<(), ServiceError> {
+        let mut state = self.owner.lock().map_err(|_| ServiceError::Failed {
+            service,
+            detail: String::from("clipboard worker state lock poisoned"),
+        })?;
+
+        if let OwnerState::Idle(spawner) = &mut *state {
+            let Some(spawn) = spawner.take() else {
+                *state = OwnerState::Closed;
+                return Err(ServiceError::Failed {
+                    service,
+                    detail: String::from("clipboard worker failed to initialize"),
+                });
+            };
+            let done = OwnerDone::new();
+            match spawn(self.events_tx.clone(), Arc::clone(&self.wake), done) {
+                Ok(running) => *state = OwnerState::Running(running),
+                Err(detail) => {
+                    *state = OwnerState::Closed;
+                    return Err(ServiceError::Failed { service, detail });
+                }
+            }
+        }
+
+        match &*state {
+            OwnerState::Running(running) => {
+                running
+                    .commands
+                    .send(command)
+                    .map_err(|_| ServiceError::Failed {
+                        service,
+                        detail: String::from("clipboard worker is closed"),
+                    })
+            }
+            OwnerState::Idle(_) | OwnerState::Closed => Err(ServiceError::Failed {
+                service,
+                detail: String::from("clipboard worker is closed"),
+            }),
         }
     }
 
@@ -353,20 +423,16 @@ impl ClipboardService {
                     service: selection.service_name(),
                     detail: String::from("could not spawn clipboard reader thread"),
                 })?;
-        } else if self
-            .commands
-            .send(OwnerCommand::Read {
+        } else if let Err(err) = self.send_owner_command(
+            OwnerCommand::Read {
                 selection,
                 format,
                 reply: reply_tx,
-            })
-            .is_err()
-        {
+            },
+            selection.service_name(),
+        ) {
             self.in_flight_reads.fetch_sub(1, Ordering::AcqRel);
-            return Err(ServiceError::Failed {
-                service: selection.service_name(),
-                detail: String::from("clipboard worker is closed"),
-            });
+            return Err(err);
         }
         Ok(reply_rx)
     }
@@ -439,22 +505,18 @@ impl ClipboardService {
             });
             return id;
         }
-        if self
-            .commands
-            .send(OwnerCommand::Write {
+        if let Err(err) = self.send_owner_command(
+            OwnerCommand::Write {
                 id,
                 selection,
                 content,
-            })
-            .is_err()
-        {
+            },
+            selection.service_name(),
+        ) {
             self.emit(ClipboardEvent {
                 id,
                 selection,
-                outcome: ClipboardOutcome::Write(Err(ServiceError::Failed {
-                    service: selection.service_name(),
-                    detail: String::from("clipboard worker is closed"),
-                })),
+                outcome: ClipboardOutcome::Write(Err(err)),
             });
         }
         id
@@ -471,18 +533,14 @@ impl ClipboardService {
             });
             return id;
         }
-        if self
-            .commands
-            .send(OwnerCommand::Clear { id, selection })
-            .is_err()
-        {
+        if let Err(err) = self.send_owner_command(
+            OwnerCommand::Clear { id, selection },
+            selection.service_name(),
+        ) {
             self.emit(ClipboardEvent {
                 id,
                 selection,
-                outcome: ClipboardOutcome::Write(Err(ServiceError::Failed {
-                    service: selection.service_name(),
-                    detail: String::from("clipboard worker is closed"),
-                })),
+                outcome: ClipboardOutcome::Write(Err(err)),
             });
         }
         id
@@ -503,14 +561,87 @@ impl ClipboardService {
 
 impl Drop for ClipboardService {
     fn drop(&mut self) {
-        let _ = self.commands.send(OwnerCommand::Shutdown);
-        if let Some(handle) = self.owner_thread.take() {
-            // Only join if no read is potentially stalling the owner thread.
-            if self.detached_reads || self.in_flight_reads.load(Ordering::Acquire) == 0 {
-                let _ = handle.join();
+        let previous = self.owner.lock().map_or(OwnerState::Closed, |mut state| {
+            std::mem::replace(&mut *state, OwnerState::Closed)
+        });
+
+        if let OwnerState::Running(running) = previous {
+            let _ = running.commands.send(OwnerCommand::Shutdown);
+            drop(running.commands);
+            // Wait up to a bounded deadline so the OS clipboard is released cleanly in normal
+            // shutdown, while a stalled write or read can never hang window close.
+            if running.done.wait_timeout(self.drop_timeout) {
+                let _ = running.handle.join();
             }
         }
     }
+}
+
+fn spawn_owner_thread<B: ClipboardBackend>(
+    backend: B,
+    owner_events: mpsc::Sender<ClipboardEvent>,
+    owner_wake: WakeFn,
+    done: Arc<OwnerDone>,
+) -> Result<RunningOwner, String> {
+    let (commands, cmd_rx) = mpsc::channel::<OwnerCommand>();
+    let done_thread = Arc::clone(&done);
+    let handle = thread::Builder::new()
+        .name(String::from("clipboard-owner"))
+        .spawn(move || {
+            struct DoneGuard(Arc<OwnerDone>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.mark_finished();
+                }
+            }
+            // Declare the guard before backend moves into the loop so backend drops first,
+            // releasing the OS clipboard before `done` wakes `ClipboardService::drop`.
+            let _done_guard = DoneGuard(done_thread);
+            let mut backend = backend;
+            while let Ok(command) = cmd_rx.recv() {
+                match command {
+                    OwnerCommand::Write {
+                        id,
+                        selection,
+                        content,
+                    } => {
+                        let result = backend.write(selection, content);
+                        let _ = owner_events.send(ClipboardEvent {
+                            id,
+                            selection,
+                            outcome: ClipboardOutcome::Write(result),
+                        });
+                        owner_wake();
+                    }
+                    OwnerCommand::Clear { id, selection } => {
+                        let result = backend.clear(selection);
+                        let _ = owner_events.send(ClipboardEvent {
+                            id,
+                            selection,
+                            outcome: ClipboardOutcome::Write(result),
+                        });
+                        owner_wake();
+                    }
+                    OwnerCommand::Read {
+                        selection,
+                        format,
+                        reply,
+                    } => {
+                        let result = backend.read(selection, format);
+                        let _ = reply.send(result);
+                    }
+                    OwnerCommand::Shutdown => break,
+                }
+            }
+            drop(backend);
+        })
+        .map_err(|err| format!("could not spawn clipboard owner thread: {err}"))?;
+
+    Ok(RunningOwner {
+        commands,
+        handle,
+        done,
+    })
 }
 
 fn validate_content(content: &ClipboardContent) -> Result<(), ServiceError> {
@@ -779,10 +910,24 @@ mod tests {
         }
     }
 
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+
     struct FakeBackend {
         clipboard: Option<ClipboardContent>,
         primary: Option<ClipboardContent>,
-        block_reads_until: Option<Arc<(Mutex<bool>, Condvar)>>,
+        block_reads_until: Option<Gate>,
+        block_writes_until: Option<(Gate, Gate)>,
+    }
+
+    impl FakeBackend {
+        fn new() -> Self {
+            Self {
+                clipboard: None,
+                primary: None,
+                block_reads_until: None,
+                block_writes_until: None,
+            }
+        }
     }
 
     impl ClipboardBackend for FakeBackend {
@@ -813,6 +958,12 @@ mod tests {
             selection: ClipboardSelection,
             content: ClipboardContent,
         ) -> Result<(), ServiceError> {
+            if let Some((entered, gate)) = &self.block_writes_until {
+                *entered.0.lock().expect("lock") = true;
+                entered.1.notify_all();
+                let guard = gate.0.lock().expect("lock");
+                let _guard = gate.1.wait_while(guard, |open| !*open).expect("condvar");
+            }
             match selection {
                 ClipboardSelection::Clipboard => self.clipboard = Some(content),
                 ClipboardSelection::Primary => self.primary = Some(content),
@@ -830,16 +981,38 @@ mod tests {
     }
 
     #[test]
+    fn worker_stays_idle_until_first_valid_operation() {
+        let wake = FakeWake::new();
+        let service = ClipboardService::from_backend(
+            FakeBackend::new(),
+            wake.callback(),
+            Duration::from_secs(1),
+            DEFAULT_DROP_TIMEOUT,
+        );
+        assert!(matches!(
+            *service.owner.lock().expect("lock"),
+            OwnerState::Idle(_)
+        ));
+        // Invalid write must not start the owner thread.
+        service.write(
+            ClipboardSelection::Clipboard,
+            ClipboardContent::Files(Vec::new()),
+        );
+        let _ = wake.wait_for_event(&service);
+        assert!(matches!(
+            *service.owner.lock().expect("lock"),
+            OwnerState::Idle(_)
+        ));
+    }
+
+    #[test]
     fn round_trips_text_image_files_and_primary_via_waker() {
         let wake = FakeWake::new();
         let service = ClipboardService::from_backend(
-            FakeBackend {
-                clipboard: None,
-                primary: None,
-                block_reads_until: None,
-            },
+            FakeBackend::new(),
             wake.callback(),
             Duration::from_secs(1),
+            DEFAULT_DROP_TIMEOUT,
         );
 
         let write_id = service.write(
@@ -910,13 +1083,12 @@ mod tests {
     fn hung_peer_times_out_without_blocking_caller() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let wake = FakeWake::new();
+        let mut backend = FakeBackend::new();
+        backend.block_reads_until = Some(Arc::clone(&gate));
         let service = ClipboardService::from_backend(
-            FakeBackend {
-                clipboard: None,
-                primary: None,
-                block_reads_until: Some(Arc::clone(&gate)),
-            },
+            backend,
             wake.callback(),
+            Duration::from_millis(20),
             Duration::from_millis(20),
         );
 
@@ -936,16 +1108,47 @@ mod tests {
     }
 
     #[test]
+    fn drop_does_not_hang_when_owner_is_blocked_in_write() {
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake = FakeWake::new();
+        let mut backend = FakeBackend::new();
+        backend.block_writes_until = Some((Arc::clone(&entered), Arc::clone(&gate)));
+        let service = ClipboardService::from_backend(
+            backend,
+            wake.callback(),
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+        );
+
+        service.write(
+            ClipboardSelection::Clipboard,
+            ClipboardContent::Text(String::from("stalled")),
+        );
+        let guard = entered.0.lock().expect("lock");
+        let _guard = entered.1.wait_while(guard, |seen| !*seen).expect("condvar");
+
+        // Drop must return after the bounded drop_timeout even while the write is still blocked.
+        let started = Instant::now();
+        drop(service);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "ClipboardService::drop hung on a blocked write"
+        );
+
+        // Release the blocked background thread so the test process exits cleanly.
+        *gate.0.lock().expect("lock") = true;
+        gate.1.notify_all();
+    }
+
+    #[test]
     fn rejects_invalid_images_and_empty_file_lists() {
         let wake = FakeWake::new();
         let service = ClipboardService::from_backend(
-            FakeBackend {
-                clipboard: None,
-                primary: None,
-                block_reads_until: None,
-            },
+            FakeBackend::new(),
             wake.callback(),
             Duration::from_secs(1),
+            DEFAULT_DROP_TIMEOUT,
         );
 
         service.write(
@@ -1004,8 +1207,12 @@ mod tests {
         }
 
         let wake = FakeWake::new();
-        let service =
-            ClipboardService::from_backend(DetachedFake, wake.callback(), Duration::from_secs(1));
+        let service = ClipboardService::from_backend(
+            DetachedFake,
+            wake.callback(),
+            Duration::from_secs(1),
+            DEFAULT_DROP_TIMEOUT,
+        );
         for _ in 0..3 {
             service.read(ClipboardSelection::Clipboard, ClipboardFormat::Text);
             assert_eq!(
@@ -1023,11 +1230,16 @@ mod tests {
             Ok("1"),
             "refusing to touch a live desktop clipboard"
         );
+        assert!(
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            "isolated Wayland compositor (WAYLAND_DISPLAY) is missing"
+        );
         let wake = FakeWake::new();
         let service = ClipboardService::from_backend(
             ArboardBackend::default(),
             wake.callback(),
             Duration::from_secs(2),
+            DEFAULT_DROP_TIMEOUT,
         );
 
         service.write(
