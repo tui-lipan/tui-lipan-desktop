@@ -67,6 +67,8 @@ pub fn rasterize_sprite(ch: char, width: u8, metrics: &CellMetrics) -> Option<Gl
 mod tests {
     use super::*;
 
+    mod contact_sheet;
+
     fn metrics(width: u32, height: u32, thickness: u32) -> CellMetrics {
         CellMetrics {
             cell: PixelSize { width, height },
@@ -98,8 +100,6 @@ mod tests {
             }
         }
     }
-    mod contact_sheet;
-
     #[test]
     fn rasterization_uses_the_callers_cell_span() {
         let metrics = metrics(5, 3, 1);

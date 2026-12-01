@@ -5,7 +5,8 @@
 
 mod geometry;
 mod glyph;
-pub mod sprite;
+mod sprite;
 
 pub use geometry::{CellMetrics, LogicalPx, PixelOffset, PixelRect, PixelSize, ScaleFactor};
 pub use glyph::{GlyphFormat, GlyphImage};
+pub use sprite::{rasterize_sprite, sprite_supported};
