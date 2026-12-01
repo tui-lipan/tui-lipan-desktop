@@ -15,5 +15,8 @@ tui-lipan-desktop-text.workspace = true
 tui-lipan-desktop-render.workspace = true
 tui-lipan-desktop-window.workspace = true
 
+[dev-dependencies]
+tui-lipan = { workspace = true, features = ["terminal"] }
+
 [lints]
 workspace = true
