@@ -8,14 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 tui-lipan.workspace = true
 unicode-width.workspace = true
 tui-lipan-desktop-text.workspace = true
 tui-lipan-desktop-render.workspace = true
 tui-lipan-desktop-window.workspace = true
-
-[dev-dependencies]
-thiserror.workspace = true
 
 [lints]
 workspace = true
