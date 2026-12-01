@@ -11,7 +11,9 @@ use tui_lipan::core::component::Component;
 use tui_lipan::host::{
     HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
 };
-use tui_lipan_desktop_render::{AdapterChoice, Outcome, RenderError, Renderer, Scene, Skip};
+use tui_lipan_desktop_render::{
+    AdapterChoice, Outcome, RenderError, Renderer, Scene, Skip, Warmup,
+};
 use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
 use tui_lipan_desktop_window::{
     self as window, ColorScheme, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport,
@@ -270,6 +272,9 @@ where
     C::Properties: 'static,
 {
     let started_at = Instant::now();
+    // Start primary GPU instance creation off-thread immediately so driver/ICD probing overlaps
+    // with font loading and window setup and never stalls the native event loop.
+    let gpu_warmup = Warmup::start();
     let initial_scale = ScaleFactor(1.0);
     let fonts = build_fonts(&options.font, initial_scale, options.strict_fonts)?;
     let (logical_size, cell_size_target) = match options.size {
@@ -311,6 +316,7 @@ where
         cell_size_target,
         last_requested_size: None,
         surface: SurfaceState::Suspended,
+        gpu_warmup,
         presentation: PresentationDriver::default(),
         input: InputAdapter::default(),
         options,
@@ -354,6 +360,7 @@ where
     C: Component + 'static,
     C::Properties: 'static,
 {
+    let _gpu_warmup = Warmup::start();
     let fonts = build_fonts(&options.font, options.scale, options.strict_fonts)?;
     let cell = fonts.metrics().cell;
     let columns = options.columns.max(1);
@@ -736,6 +743,7 @@ struct DesktopApp<C: Component> {
     cell_size_target: Option<[u16; 2]>,
     last_requested_size: Option<[u32; 2]>,
     surface: SurfaceState,
+    gpu_warmup: Warmup,
     presentation: PresentationDriver,
     input: InputAdapter,
     options: DesktopOptions,
@@ -921,6 +929,11 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
         self.cell_pixels = [cell.width, cell.height];
         self.grid = grid_for_pixels(viewport.physical_size, self.cell_pixels);
 
+        let wake_gpu = waker.clone();
+        self.gpu_warmup.on_ready(move || {
+            let _ = wake_gpu.wake();
+        });
+
         if let Some(init) = self.pending_init.take() {
             let bridge = ServiceBridge::new(
                 Some(window.clipboard_handle()),
@@ -1051,8 +1064,12 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             }
             Wait::Now => {
                 self.presentation.set_frame_ready(true);
-                Schedule::Redraw {
-                    deadline: capture_deadline,
+                if self.gpu_warmup.is_ready() {
+                    Schedule::Redraw {
+                        deadline: capture_deadline,
+                    }
+                } else {
+                    capture_deadline.map_or(Schedule::Wait, Schedule::UpdateAt)
                 }
             }
             Wait::Until(deadline) => {
@@ -1075,6 +1092,9 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
         window: &mut WindowServices<'_>,
         before_present: impl FnOnce(),
     ) -> Result<DrawStatus, DesktopError> {
+        if !self.gpu_warmup.is_ready() {
+            return Ok(DrawStatus::Complete);
+        }
         let Some(hosted) = &mut self.hosted else {
             return Ok(DrawStatus::Complete);
         };

@@ -211,16 +211,22 @@ impl Live {
         choice: AdapterChoice,
         backends: Option<wgpu::Backends>,
     ) -> Result<Self, RenderError> {
-        let mut descriptor = match output {
-            Output::Offscreen => wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            Output::Window(handle) => {
-                wgpu::InstanceDescriptor::new_with_display_handle_from_env(handle.display())
+        let instance = if backends == Some(wgpu::Backends::PRIMARY) {
+            gpu::primary_instance()
+        } else {
+            let mut descriptor = match output {
+                Output::Offscreen => {
+                    wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+                }
+                Output::Window(handle) => {
+                    wgpu::InstanceDescriptor::new_with_display_handle_from_env(handle.display())
+                }
+            };
+            if let Some(backends) = backends {
+                descriptor.backends = backends;
             }
+            gpu::instance(descriptor)
         };
-        if let Some(backends) = backends {
-            descriptor.backends = backends;
-        }
-        let instance = gpu::instance(descriptor);
         let window = match output {
             Output::Offscreen => None,
             Output::Window(handle) => Some(WindowSurface::new(&instance, handle.as_ref())?),

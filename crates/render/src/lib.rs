@@ -21,7 +21,7 @@ mod window;
 extern crate self as tui_lipan_desktop_render;
 
 pub use error::RenderError;
-pub use gpu::{AdapterChoice, AdapterInfo};
+pub use gpu::{AdapterChoice, AdapterInfo, Warmup};
 pub use pixels::Pixels;
 pub use renderer::{Outcome, Renderer, Skip};
 pub use scene::{

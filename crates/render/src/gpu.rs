@@ -1,6 +1,7 @@
 //! The device and everything that lives and dies with it.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
 
 use tui_lipan_desktop_text::{CellMetrics, PixelSize};
 
@@ -55,6 +56,135 @@ pub(crate) fn instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
     static CREATING: Mutex<()> = Mutex::new(());
     let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
     wgpu::Instance::new(descriptor)
+}
+
+#[derive(Default)]
+struct WarmupState {
+    started: bool,
+    ready: bool,
+    waiters: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+static PRIMARY_INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+static WARMUP_STATE: OnceLock<Mutex<WarmupState>> = OnceLock::new();
+
+fn warmup_state() -> &'static Mutex<WarmupState> {
+    WARMUP_STATE.get_or_init(|| Mutex::new(WarmupState::default()))
+}
+
+fn primary_descriptor() -> wgpu::InstanceDescriptor {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::PRIMARY;
+    descriptor
+}
+
+/// Returns the process-wide primary (`Backends::PRIMARY`) `wgpu::Instance`, creating it once.
+///
+/// Primary backends (Vulkan, Metal, DX12) do not require a display handle at instance creation;
+/// surfaces supply their own window/display handles when created. Reusing one instance avoids
+/// repeating driver/ICD scans across device-loss recovery or multiple renderers.
+pub(crate) fn primary_instance() -> wgpu::Instance {
+    PRIMARY_INSTANCE
+        .get_or_init(|| instance(primary_descriptor()))
+        .clone()
+}
+
+/// Background warmup handle for the process-wide primary GPU instance.
+///
+/// Lets a window host start Vulkan/Metal/DX12 instance creation before font loading and window
+/// creation, while keeping the native event loop responsive until driver probing finishes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Warmup {
+    _private: (),
+}
+
+impl Warmup {
+    /// Begins initializing the process-wide primary GPU instance on a background thread.
+    ///
+    /// No-op when `WGPU_BACKEND` overrides default backend selection or the primary instance is
+    /// already initialized.
+    pub fn start() -> Self {
+        if wgpu::Backends::from_env().is_some() || PRIMARY_INSTANCE.get().is_some() {
+            return Self { _private: () };
+        }
+        let mut state = warmup_state()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.ready || state.started {
+            return Self { _private: () };
+        }
+        state.started = true;
+        drop(state);
+
+        if thread::Builder::new()
+            .name(String::from("gpu-warmup"))
+            .spawn(|| {
+                let _ = primary_instance();
+                let waiters = {
+                    let mut state = warmup_state()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.ready = true;
+                    std::mem::take(&mut state.waiters)
+                };
+                for wake in waiters {
+                    wake();
+                }
+            })
+            .is_err()
+        {
+            let mut state = warmup_state()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.started = false;
+        }
+        Self { _private: () }
+    }
+
+    /// Whether constructing a primary [`crate::Renderer`] will not block on `wgpu::Instance::new`.
+    #[must_use]
+    pub fn is_ready(self) -> bool {
+        wgpu::Backends::from_env().is_some() || PRIMARY_INSTANCE.get().is_some()
+    }
+
+    /// Runs `wake` once warmup finishes, or immediately if already ready.
+    pub fn on_ready(self, wake: impl FnOnce() + Send + 'static) {
+        if self.is_ready() {
+            wake();
+            return;
+        }
+        let mut state = warmup_state()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.ready || PRIMARY_INSTANCE.get().is_some() {
+            drop(state);
+            wake();
+            return;
+        }
+        state.waiters.push(Box::new(wake));
+    }
+}
+
+#[cfg(test)]
+mod warmup_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::Warmup;
+
+    #[test]
+    fn warmup_signals_on_ready_and_marks_ready() {
+        let warmup = Warmup::start();
+        let (tx, rx) = mpsc::channel();
+        warmup.on_ready(move || {
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "GPU warmup did not signal readiness"
+        );
+        assert!(warmup.is_ready());
+    }
 }
 
 pub(crate) struct Gpu {
