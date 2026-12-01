@@ -12,3 +12,9 @@ pixel movement until it crosses a cell height.
 The window host supports reading, writing and clearing text, RGBA images and file lists on the
 standard clipboard, plus the primary selection on Linux. Contents copied by the application remain
 available while the window runs. Reads time out if another application does not respond.
+
+## Drag and drop
+
+Hovering, cancelling and dropping files onto the window is supported on X11, macOS and Windows.
+Multiple files dragged together arrive as a single list. Wayland file drops and plain-text drops
+are not yet supported.

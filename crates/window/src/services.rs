@@ -6,6 +6,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
 
 use crate::clipboard::ClipboardService;
+use crate::drag_drop::{DragDropSupport, detect_support};
 use crate::host::Viewport;
 
 /// Errors reported by native host services.
@@ -209,6 +210,11 @@ impl<'a> WindowServices<'a> {
     /// Non-blocking clipboard and primary-selection service.
     pub fn clipboard(&self) -> &ClipboardService {
         self.clipboard
+    }
+
+    /// Drag-and-drop capability reported by the active display backend.
+    pub fn drag_drop_support(&self) -> DragDropSupport {
+        detect_support(self.window)
     }
 
     /// Current window viewport in physical pixels and scale factor.

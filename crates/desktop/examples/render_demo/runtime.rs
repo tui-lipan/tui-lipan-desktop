@@ -100,7 +100,10 @@ impl DemoRuntime {
                 self.scroll_remainder = 0.0;
             }
             Input::PointerLeft => self.send_pointer(None, MouseKind::Moved, KeyMods::NONE)?,
-            Input::ColorSchemeChanged(_) | Input::Clipboard(_) | Input::CloseRequested => {}
+            Input::ColorSchemeChanged(_)
+            | Input::Clipboard(_)
+            | Input::DragDrop(_)
+            | Input::CloseRequested => {}
         }
         Ok(())
     }

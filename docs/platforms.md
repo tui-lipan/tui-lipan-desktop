@@ -14,6 +14,8 @@ Supported operating systems, display servers and native window services.
 | Scale changes and display moves | Supported | Supported | Supported |
 | Clipboard (text, image, file list) | Wayland (`data-control`) and X11 | Supported | Supported |
 | Primary selection | Wayland (`data-control` v2+) and X11 | Unsupported | Unsupported |
+| Drag and drop (files) | X11 only (Wayland unsupported) | Supported | Supported |
+| Drag and drop (text) | Unsupported | Unsupported | Unsupported |
 
 Wayland clipboard access currently requires a compositor exposing `zwlr_data_control_manager_v1`
 or `ext_data_control_manager_v1` (such as wlroots compositors and KWin); compositors without it

@@ -38,6 +38,10 @@
 - Clipboard and primary selection run off-thread with a per-read deadline and wake the loop via
   `Waker`. On Wayland, `arboard`'s `wayland-data-control` backend isolates reads from the owner
   thread so a stalled peer cannot block subsequent writes or the event loop.
+- Drag and drop via winit 0.30 delivers file hover/cancel/drop only on X11, macOS and Windows
+  (nothing on Wayland, no text drops, no coordinates). `WindowServices::drag_drop_support()`
+  reports `Unsupported` on Wayland at runtime. Wayland and text drops require a `wl_data_device`
+  (or winit 0.31+) integration reading offered pipes off-thread with a deadline.
 
 ## Lifecycle
 

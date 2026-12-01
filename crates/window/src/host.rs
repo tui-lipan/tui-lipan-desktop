@@ -15,6 +15,7 @@ use winit::window::{Window, WindowId};
 
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
+use crate::drag_drop::DragDropBatcher;
 use crate::input::{Input, InputTranslator};
 use crate::services::{ColorScheme, WindowServiceState, WindowServices};
 
@@ -153,6 +154,7 @@ struct OpenWindow {
     services: WindowServiceState,
     clipboard: ClipboardService,
     color_scheme_watcher: ColorSchemeWatcher,
+    drag_drop: DragDropBatcher,
     translator: InputTranslator,
     input: Vec<Input>,
     motion: Option<Input>,
@@ -181,6 +183,7 @@ impl OpenWindow {
             },
             clipboard: ClipboardService::new(waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
+            drag_drop: DragDropBatcher::default(),
             window,
             services,
             translator: InputTranslator::default(),
@@ -237,12 +240,15 @@ impl OpenWindow {
         }
     }
 
-    fn flush_motion(&mut self) {
+    fn flush_coalesced(&mut self) {
         self.input.extend(self.motion.take());
+        if let Some(drag_drop) = self.drag_drop.flush() {
+            self.input.push(Input::DragDrop(drag_drop));
+        }
     }
 
     fn enqueue(&mut self, input: Input) {
-        self.flush_motion();
+        self.flush_coalesced();
         self.input.push(input);
     }
 
@@ -272,6 +278,30 @@ impl OpenWindow {
                     .set_system_color_scheme(scheme)
                     .then_some(Input::ColorSchemeChanged(scheme))
             }
+            WindowEvent::HoveredFile(path) => {
+                if let Some(flushed) = self.drag_drop.hovered(path) {
+                    self.input.extend(self.motion.take());
+                    self.input.push(Input::DragDrop(flushed));
+                }
+                None
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(flushed) = self.drag_drop.dropped(path) {
+                    self.input.extend(self.motion.take());
+                    self.input.push(Input::DragDrop(flushed));
+                }
+                None
+            }
+            WindowEvent::HoveredFileCancelled => {
+                let (flushed, cancelled) = self.drag_drop.cancelled();
+                if flushed.is_some() || cancelled.is_some() {
+                    self.input.extend(self.motion.take());
+                }
+                if let Some(flushed) = flushed {
+                    self.input.push(Input::DragDrop(flushed));
+                }
+                cancelled.map(Input::DragDrop)
+            }
             WindowEvent::CloseRequested => Some(Input::CloseRequested),
             WindowEvent::MouseInput { state, button, .. } => self.translator.button(button, state),
             WindowEvent::MouseWheel { delta, .. } => self.translator.scroll(delta.into()),
@@ -288,7 +318,7 @@ impl OpenWindow {
         event_loop: &ActiveEventLoop,
     ) -> Result<(), A::Error> {
         self.drain_async_updates();
-        self.flush_motion();
+        self.flush_coalesced();
         let now = Instant::now();
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
         if !self.update_pending && !due && self.input.is_empty() {
