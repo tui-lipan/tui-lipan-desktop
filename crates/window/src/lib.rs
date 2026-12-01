@@ -12,6 +12,7 @@ mod url;
 pub use clipboard::{
     ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
     ClipboardRequestId, ClipboardSelection, ClipboardService, DEFAULT_READ_TIMEOUT,
+    MAX_CLIPBOARD_IMAGE_RGBA_BYTES, MAX_CLIPBOARD_PNG_BYTES,
 };
 pub use drag_drop::{DragDrop, DragDropSupport};
 pub use host::{

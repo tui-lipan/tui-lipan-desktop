@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,7 +13,7 @@ use tui_lipan::style::{
 };
 use tui_lipan::{ClipboardContent as LipanClipboardContent, ImageContent, ImageFormat};
 use tui_lipan_desktop_window::{
-    Attention, ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
+    Attention, ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardOutcome,
     ClipboardRequestId, ClipboardSelection, ClipboardService, ColorScheme, Notification,
     NotificationEvent, NotificationOutcome, NotificationRequestId, NotificationTimeout,
     NotificationUrgency, PhysicalRect, PointerCursor, ServiceError as WindowServiceError, UrlEvent,
@@ -312,7 +311,7 @@ const fn map_selection(selection: HostClipboardSelection) -> ClipboardSelection 
 const fn map_format(format: HostClipboardFormat) -> ClipboardFormat {
     match format {
         HostClipboardFormat::Text => ClipboardFormat::Text,
-        HostClipboardFormat::Image => ClipboardFormat::Image,
+        HostClipboardFormat::Image => ClipboardFormat::Png,
         HostClipboardFormat::Files => ClipboardFormat::Files,
     }
 }
@@ -339,12 +338,12 @@ fn convert_clipboard_read(
         Ok(Some(ClipboardContent::Files(files))) => {
             Ok(Some(LipanClipboardContent::Files(files.clone())))
         }
-        Ok(Some(ClipboardContent::Image(image))) => {
-            let encoded = encode_png(image).map_err(HostServiceError::Failed)?;
-            Ok(Some(LipanClipboardContent::Image(
-                ImageContent::from_bytes(&encoded, ImageFormat::Png),
-            )))
-        }
+        Ok(Some(ClipboardContent::Png(bytes))) => Ok(Some(LipanClipboardContent::Image(
+            ImageContent::from_bytes(bytes, ImageFormat::Png),
+        ))),
+        Ok(Some(ClipboardContent::Image(_))) => Err(HostServiceError::Failed(String::from(
+            "unexpected unencoded RGBA image from PNG clipboard read",
+        ))),
         Err(err) => Err(map_service_error(err.clone())),
     }
 }
@@ -355,7 +354,7 @@ fn convert_clipboard_write(content: LipanClipboardContent) -> Result<ClipboardCo
         LipanClipboardContent::Files(files) => Ok(ClipboardContent::Files(files)),
         LipanClipboardContent::Image(image) => {
             let bytes = image.to_bytes().map_err(|err| err.to_string())?;
-            Ok(ClipboardContent::Image(decode_png(&bytes)?))
+            Ok(ClipboardContent::Png(bytes))
         }
     }
 }
@@ -372,55 +371,6 @@ fn caret_rect_to_physical(area: CellRect, cell_pixels: [u32; 2]) -> PhysicalRect
         width,
         height,
     }
-}
-
-fn encode_png(image: &ClipboardImage) -> Result<Vec<u8>, String> {
-    image.validate().map_err(|err| err.to_string())?;
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
-        writer
-            .write_image_data(&image.rgba)
-            .map_err(|err| err.to_string())?;
-    }
-    Ok(out)
-}
-
-fn decode_png(bytes: &[u8]) -> Result<ClipboardImage, String> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
-    let size = reader
-        .output_buffer_size()
-        .ok_or_else(|| String::from("PNG image buffer size overflow"))?;
-    let mut buf = vec![0u8; size];
-    let info = reader.next_frame(&mut buf).map_err(|err| err.to_string())?;
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgb => {
-            let src = &buf[..info.buffer_size()];
-            let mut dst = Vec::with_capacity((src.len() / 3) * 4);
-            for chunk in src.chunks_exact(3) {
-                dst.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-            }
-            dst
-        }
-        other => {
-            return Err(format!(
-                "unsupported PNG color type for clipboard: {other:?}"
-            ));
-        }
-    };
-    let image = ClipboardImage {
-        width: info.width,
-        height: info.height,
-        rgba,
-    };
-    image.validate().map_err(|err| err.to_string())?;
-    Ok(image)
 }
 
 #[cfg(test)]
@@ -581,21 +531,6 @@ mod tests {
             row0.contains("r=true u=true n=true"),
             "expected all async replies delivered, got: {row0:?}"
         );
-    }
-
-    #[test]
-    fn png_clipboard_roundtrip_preserves_rgba() {
-        let original = ClipboardImage {
-            width: 2,
-            height: 2,
-            rgba: vec![
-                255, 0, 0, 255, 0, 255, 0, 128, // row 0
-                0, 0, 255, 255, 255, 255, 255, 0, // row 1
-            ],
-        };
-        let encoded = encode_png(&original).expect("encode");
-        let decoded = decode_png(&encoded).expect("decode");
-        assert_eq!(decoded, original);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -10,6 +11,15 @@ use crate::services::ServiceError;
 
 /// Default deadline for reading from an external clipboard owner.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum uncompressed RGBA8 image size exchanged through the clipboard (64 MiB).
+pub const MAX_CLIPBOARD_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum compressed PNG image size exchanged through the clipboard (32 MiB).
+pub const MAX_CLIPBOARD_PNG_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum image width or height accepted for clipboard images.
+const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
 
 /// Maximum time `Drop` waits for the owner thread to flush and release the OS clipboard.
 const DEFAULT_DROP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -41,6 +51,8 @@ impl ClipboardSelection {
 pub enum ClipboardFormat {
     Text,
     Image,
+    /// PNG-encoded image bytes, encoded on the clipboard worker thread rather than the event loop.
+    Png,
     Files,
 }
 
@@ -54,12 +66,21 @@ pub struct ClipboardImage {
 }
 
 impl ClipboardImage {
-    /// Validates image dimensions and byte length before passing to the OS clipboard.
+    /// Validates image dimensions, byte length, and size limits before passing to the OS clipboard.
     pub fn validate(&self) -> Result<(), ServiceError> {
         if self.width == 0 || self.height == 0 {
             return Err(ServiceError::InvalidInput {
                 service: "clipboard",
                 reason: String::from("image dimensions must be non-zero"),
+            });
+        }
+        if self.width > MAX_CLIPBOARD_IMAGE_DIM || self.height > MAX_CLIPBOARD_IMAGE_DIM {
+            return Err(ServiceError::InvalidInput {
+                service: "clipboard",
+                reason: format!(
+                    "image dimensions {}x{} exceed maximum {}x{}",
+                    self.width, self.height, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_DIM
+                ),
             });
         }
         let expected = usize::try_from(self.width)
@@ -70,6 +91,15 @@ impl ClipboardImage {
                     .and_then(|h| w.checked_mul(h))
             })
             .and_then(|pixels| pixels.checked_mul(4));
+        if expected.is_some_and(|bytes| bytes > MAX_CLIPBOARD_IMAGE_RGBA_BYTES) {
+            return Err(ServiceError::InvalidInput {
+                service: "clipboard",
+                reason: format!(
+                    "image size {}x{} exceeds {} byte RGBA limit",
+                    self.width, self.height, MAX_CLIPBOARD_IMAGE_RGBA_BYTES
+                ),
+            });
+        }
         if expected != Some(self.rgba.len()) {
             return Err(ServiceError::InvalidInput {
                 service: "clipboard",
@@ -91,6 +121,9 @@ impl ClipboardImage {
 pub enum ClipboardContent {
     Text(String),
     Image(ClipboardImage),
+    /// PNG-encoded image bytes, decoded to RGBA8 on the clipboard worker thread on write and
+    /// encoded from RGBA8 on the clipboard worker thread on read.
+    Png(Vec<u8>),
     Files(Vec<PathBuf>),
 }
 
@@ -417,7 +450,13 @@ impl ClipboardService {
                 .name(String::from("clipboard-read"))
                 .spawn(move || {
                     let _guard = guard;
-                    let _ = reply_tx.send(reader(selection, format));
+                    let raw_format = match format {
+                        ClipboardFormat::Png => ClipboardFormat::Image,
+                        other => other,
+                    };
+                    let result = reader(selection, raw_format)
+                        .and_then(|content| finish_worker_read(selection, format, content));
+                    let _ = reply_tx.send(result);
                 })
                 .map_err(|_| ServiceError::Failed {
                     service: selection.service_name(),
@@ -605,7 +644,8 @@ fn spawn_owner_thread<B: ClipboardBackend>(
                         selection,
                         content,
                     } => {
-                        let result = backend.write(selection, content);
+                        let result = prepare_worker_write(selection, content)
+                            .and_then(|prepared| backend.write(selection, prepared));
                         let _ = owner_events.send(ClipboardEvent {
                             id,
                             selection,
@@ -627,7 +667,13 @@ fn spawn_owner_thread<B: ClipboardBackend>(
                         format,
                         reply,
                     } => {
-                        let result = backend.read(selection, format);
+                        let raw_format = match format {
+                            ClipboardFormat::Png => ClipboardFormat::Image,
+                            other => other,
+                        };
+                        let result = backend
+                            .read(selection, raw_format)
+                            .and_then(|content| finish_worker_read(selection, format, content));
                         let _ = reply.send(result);
                     }
                     OwnerCommand::Shutdown => break,
@@ -648,6 +694,7 @@ fn validate_content(content: &ClipboardContent) -> Result<(), ServiceError> {
     match content {
         ClipboardContent::Text(_) => Ok(()),
         ClipboardContent::Image(image) => image.validate(),
+        ClipboardContent::Png(bytes) => validate_png_bytes(bytes, "clipboard"),
         ClipboardContent::Files(paths) => {
             if paths.is_empty() {
                 Err(ServiceError::InvalidInput {
@@ -659,6 +706,172 @@ fn validate_content(content: &ClipboardContent) -> Result<(), ServiceError> {
             }
         }
     }
+}
+
+fn validate_png_bytes(bytes: &[u8], service: &'static str) -> Result<(), ServiceError> {
+    if bytes.is_empty() {
+        return Err(ServiceError::InvalidInput {
+            service,
+            reason: String::from("PNG image payload must not be empty"),
+        });
+    }
+    if bytes.len() > MAX_CLIPBOARD_PNG_BYTES {
+        return Err(ServiceError::InvalidInput {
+            service,
+            reason: format!(
+                "PNG image payload ({} bytes) exceeds {} byte limit",
+                bytes.len(),
+                MAX_CLIPBOARD_PNG_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn prepare_worker_write(
+    selection: ClipboardSelection,
+    content: ClipboardContent,
+) -> Result<ClipboardContent, ServiceError> {
+    match content {
+        ClipboardContent::Png(bytes) => {
+            decode_png(&bytes, selection.service_name()).map(ClipboardContent::Image)
+        }
+        other => Ok(other),
+    }
+}
+
+fn finish_worker_read(
+    selection: ClipboardSelection,
+    requested: ClipboardFormat,
+    content: Option<ClipboardContent>,
+) -> Result<Option<ClipboardContent>, ServiceError> {
+    let service = selection.service_name();
+    match (requested, content) {
+        (ClipboardFormat::Png, Some(ClipboardContent::Image(image))) => {
+            encode_png(&image, service).map(|bytes| Some(ClipboardContent::Png(bytes)))
+        }
+        (ClipboardFormat::Image, Some(ClipboardContent::Image(image))) => {
+            image.validate()?;
+            Ok(Some(ClipboardContent::Image(image)))
+        }
+        (_, other) => Ok(other),
+    }
+}
+
+fn encode_png(image: &ClipboardImage, service: &'static str) -> Result<Vec<u8>, ServiceError> {
+    image.validate()?;
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|err| ServiceError::Failed {
+            service,
+            detail: format!("PNG header encode failed: {err}"),
+        })?;
+        writer
+            .write_image_data(&image.rgba)
+            .map_err(|err| ServiceError::Failed {
+                service,
+                detail: format!("PNG encode failed: {err}"),
+            })?;
+    }
+    if out.len() > MAX_CLIPBOARD_PNG_BYTES {
+        return Err(ServiceError::Failed {
+            service,
+            detail: format!(
+                "encoded PNG ({} bytes) exceeds {} byte limit",
+                out.len(),
+                MAX_CLIPBOARD_PNG_BYTES
+            ),
+        });
+    }
+    Ok(out)
+}
+
+fn decode_png(bytes: &[u8], service: &'static str) -> Result<ClipboardImage, ServiceError> {
+    validate_png_bytes(bytes, service)?;
+    let limits = png::Limits {
+        bytes: MAX_CLIPBOARD_IMAGE_RGBA_BYTES,
+    };
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| ServiceError::InvalidInput {
+            service,
+            reason: format!("invalid PNG clipboard image: {err}"),
+        })?;
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 {
+        return Err(ServiceError::InvalidInput {
+            service,
+            reason: String::from("PNG image dimensions must be non-zero"),
+        });
+    }
+    if info.width > MAX_CLIPBOARD_IMAGE_DIM || info.height > MAX_CLIPBOARD_IMAGE_DIM {
+        return Err(ServiceError::InvalidInput {
+            service,
+            reason: format!(
+                "PNG image dimensions {}x{} exceed maximum {}x{}",
+                info.width, info.height, MAX_CLIPBOARD_IMAGE_DIM, MAX_CLIPBOARD_IMAGE_DIM
+            ),
+        });
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| ServiceError::InvalidInput {
+            service,
+            reason: String::from("PNG image buffer size overflow"),
+        })?;
+    if size > MAX_CLIPBOARD_IMAGE_RGBA_BYTES {
+        return Err(ServiceError::InvalidInput {
+            service,
+            reason: format!(
+                "decoded PNG buffer ({size} bytes) exceeds {MAX_CLIPBOARD_IMAGE_RGBA_BYTES} byte limit"
+            ),
+        });
+    }
+    let mut buf = vec![0u8; size];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|err| ServiceError::InvalidInput {
+            service,
+            reason: format!("invalid PNG clipboard frame: {err}"),
+        })?;
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => buf[..frame.buffer_size()].to_vec(),
+        png::ColorType::Rgb => {
+            let src = &buf[..frame.buffer_size()];
+            let rgba_len = (src.len() / 3).saturating_mul(4);
+            if rgba_len > MAX_CLIPBOARD_IMAGE_RGBA_BYTES {
+                return Err(ServiceError::InvalidInput {
+                    service,
+                    reason: format!(
+                        "decoded RGBA image ({rgba_len} bytes) exceeds {MAX_CLIPBOARD_IMAGE_RGBA_BYTES} byte limit"
+                    ),
+                });
+            }
+            let mut dst = Vec::with_capacity(rgba_len);
+            for chunk in src.chunks_exact(3) {
+                dst.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            dst
+        }
+        other => {
+            return Err(ServiceError::InvalidInput {
+                service,
+                reason: format!("unsupported PNG color type for clipboard: {other:?}"),
+            });
+        }
+    };
+    let image = ClipboardImage {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+    };
+    image.validate()?;
+    Ok(image)
 }
 
 fn check_selection_supported(selection: ClipboardSelection) -> Result<(), ServiceError> {
@@ -748,7 +961,7 @@ fn read_with_arboard(
     let get = configure_get(clipboard.get(), selection);
     let result = match format {
         ClipboardFormat::Text => get.text().map(ClipboardContent::Text),
-        ClipboardFormat::Image => get.image().and_then(|img| {
+        ClipboardFormat::Image | ClipboardFormat::Png => get.image().and_then(|img| {
             let width = u32::try_from(img.width).map_err(|_| arboard::Error::ConversionFailure)?;
             let height =
                 u32::try_from(img.height).map_err(|_| arboard::Error::ConversionFailure)?;
@@ -778,6 +991,26 @@ fn write_with_arboard(
     let result = match content {
         ClipboardContent::Text(text) => set.text(text),
         ClipboardContent::Image(image) => {
+            let Ok(width) = usize::try_from(image.width) else {
+                return Err(ServiceError::InvalidInput {
+                    service,
+                    reason: String::from("image width exceeds addressable size"),
+                });
+            };
+            let Ok(height) = usize::try_from(image.height) else {
+                return Err(ServiceError::InvalidInput {
+                    service,
+                    reason: String::from("image height exceeds addressable size"),
+                });
+            };
+            set.image(arboard::ImageData {
+                width,
+                height,
+                bytes: Cow::Owned(image.rgba),
+            })
+        }
+        ClipboardContent::Png(bytes) => {
+            let image = decode_png(&bytes, service)?;
             let Ok(width) = usize::try_from(image.width) else {
                 return Err(ServiceError::InvalidInput {
                     service,
@@ -1317,5 +1550,84 @@ mod tests {
             wake.wait_for_event(&service).outcome,
             ClipboardOutcome::Write(Ok(()))
         );
+    }
+
+    #[test]
+    fn png_encode_decode_runs_on_worker_and_enforces_size_limits() {
+        let wake = FakeWake::new();
+        let backend = FakeBackend::new();
+        let service = ClipboardService::from_backend(
+            backend,
+            wake.callback(),
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+        );
+
+        let original = ClipboardImage {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 128, // row 0
+                0, 0, 255, 255, 255, 255, 255, 0, // row 1
+            ],
+        };
+        let encoded = encode_png(&original, "clipboard").expect("encode");
+
+        // Write PNG -> worker decodes to RGBA8 -> read back as Image & Png.
+        service.write(
+            ClipboardSelection::Clipboard,
+            ClipboardContent::Png(encoded),
+        );
+        assert_eq!(
+            wake.wait_for_event(&service).outcome,
+            ClipboardOutcome::Write(Ok(()))
+        );
+
+        service.read(ClipboardSelection::Clipboard, ClipboardFormat::Image);
+        assert_eq!(
+            wake.wait_for_event(&service).outcome,
+            ClipboardOutcome::Read(Ok(Some(ClipboardContent::Image(original.clone()))))
+        );
+
+        service.read(ClipboardSelection::Clipboard, ClipboardFormat::Png);
+        let read_png = match wake.wait_for_event(&service).outcome {
+            ClipboardOutcome::Read(Ok(Some(ClipboardContent::Png(bytes)))) => bytes,
+            other => panic!("expected PNG read, got {other:?}"),
+        };
+        assert_eq!(
+            decode_png(&read_png, "clipboard").expect("decode"),
+            original
+        );
+
+        // Corrupt PNG is rejected asynchronously by the worker.
+        service.write(
+            ClipboardSelection::Clipboard,
+            ClipboardContent::Png(b"not a png".to_vec()),
+        );
+        assert!(matches!(
+            wake.wait_for_event(&service).outcome,
+            ClipboardOutcome::Write(Err(ServiceError::InvalidInput { .. }))
+        ));
+
+        // Oversized PNG payload is rejected before decoding.
+        service.write(
+            ClipboardSelection::Clipboard,
+            ClipboardContent::Png(vec![0u8; MAX_CLIPBOARD_PNG_BYTES + 1]),
+        );
+        assert!(matches!(
+            wake.wait_for_event(&service).outcome,
+            ClipboardOutcome::Write(Err(ServiceError::InvalidInput { .. }))
+        ));
+
+        // Oversized image dimensions are rejected.
+        let oversized = ClipboardImage {
+            width: MAX_CLIPBOARD_IMAGE_DIM + 1,
+            height: 1,
+            rgba: Vec::new(),
+        };
+        assert!(matches!(
+            oversized.validate(),
+            Err(ServiceError::InvalidInput { .. })
+        ));
     }
 }
