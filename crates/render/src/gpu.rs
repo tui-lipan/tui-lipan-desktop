@@ -47,6 +47,16 @@ fn lock(faults: &SharedFaults) -> MutexGuard<'_, Faults> {
     faults.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Creates an instance, one at a time in the whole process.
+///
+/// Drivers load and negotiate inside the Vulkan loader while it lists extensions, and another thread
+/// doing the same then crashed in a driver that was not loaded yet (seen with NVIDIA's).
+pub(crate) fn instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    static CREATING: Mutex<()> = Mutex::new(());
+    let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+    wgpu::Instance::new(descriptor)
+}
+
 pub(crate) struct Gpu {
     pub(crate) adapter: wgpu::Adapter,
     pub(crate) device: wgpu::Device,

@@ -7,7 +7,7 @@ use tui_lipan_desktop_text::Fonts;
 use crate::{
     damage::Tracker,
     error::RenderError,
-    gpu::{AdapterChoice, AdapterInfo, Gpu},
+    gpu::{self, AdapterChoice, AdapterInfo, Gpu},
     paint,
     pixels::{self, Pixels},
     scene::Scene,
@@ -200,7 +200,7 @@ impl Live {
                 wgpu::InstanceDescriptor::new_with_display_handle_from_env(handle.display())
             }
         };
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = gpu::instance(descriptor);
         let window = match output {
             Output::Offscreen => None,
             Output::Window(handle) => Some(WindowSurface::new(&instance, handle.as_ref())?),
