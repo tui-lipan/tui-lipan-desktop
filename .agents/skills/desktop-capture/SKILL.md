@@ -14,10 +14,35 @@ or sessions.
 
 ## Reference: the same app in Ghostty
 
-Use the global `ghostty-window-lab` skill (Hyprland); read it before launching. Its helper is in that
-skill's own `scripts/` directory, whatever path its examples show. Launch on an empty workspace with
-`--workspace`, and close with the helper. A physical capture needs that workspace visible, so ask
-before visiting it.
+For text and rendering, use `scripts/ghostty-reference`: Ghostty in a headless sway of its own, with
+nothing on the user's desktop. It writes the grid's physical pixels and a JSON file with what was run.
+It first has Ghostty draw a checkerboard and compares every pixel, so a wrong grid, cell size or
+origin, or a resampled frame, is an error and not a subtly wrong picture.
+
+```bash
+scripts/ghostty-reference --font "JetBrainsMono Nerd Font" --points 9 --grid 80x36 --scale 1.25 \
+  --fg e6ebef --bg 131a22 --output captures/ghostty.png \
+  -- "$PWD/target/release/examples/render_demo" --terminal
+target/release/examples/render_demo --offscreen captures/ours.png --grid 80x36 \
+  --font-family "JetBrainsMono Nerd Font" --font-size 12 --scale 1.25
+scripts/compare-captures captures/ghostty.png captures/ours.png --cell 9x20 \
+  --region body=1,8,28,1 --prefix captures/compare --sheet captures/sheet.png
+```
+
+- It needs Ghostty, sway, grim, `unshare` with unprivileged user namespaces, and Python with Pillow
+  and numpy. The command may exit or keep running; it is captured when the screen has not changed for
+  `--wait` seconds, so a blinking or moving screen never settles.
+- `--font-size` is in logical pixels: points times 4/3. The colors above are the demo's dark theme;
+  `--light` is `--fg 252d36 --bg f7f5f0`. The default palette is xterm's, as `Palette::default()`.
+- Windows smaller than GTK's minimum fail (30x6 cells at 9pt does).
+- Expected differences from Ghostty: body text, CJK and combining marks at most 5 levels. Emoji
+  (resampling), text under a block cursor, and some built-in glyphs (dashes, diagonals, rounded corners,
+  braille and half blocks in some cell sizes) differ more.
+
+For windows on the real desktop, use the global `ghostty-window-lab` skill (Hyprland); read it before
+launching. Its helper is in that skill's own `scripts/` directory, whatever path its examples show.
+Launch on an empty workspace with `--workspace`, and close with the helper. A physical capture needs
+that workspace visible, so ask before visiting it.
 
 For a deterministic image of the application's cells, without any host's pixels, set
 `TUI_LIPAN_SNAPSHOT` (see `tui-lipan-visual`). It proves content, not text quality.
@@ -32,8 +57,8 @@ cargo run --example render_demo -- --offscreen captures/demo.png --grid 80x36 \
 ```
 
 Add `--light` for the light theme. Run the same demo in Ghostty with
-`target/debug/examples/render_demo --terminal` and size the terminal to the same grid.
-Unset `NO_COLOR` for the terminal run if it is inherited.
+`target/debug/examples/render_demo --terminal` and size the terminal to the same grid, or use
+`scripts/ghostty-reference`. Unset `NO_COLOR` for a terminal run if it is inherited.
 
 `Renderer::offscreen` draws a scene, `Renderer::pixels` reads it, and `Pixels::to_png`
 makes the file. `Renderer::pixels` also reads what a window's renderer last drew. Adapters differ

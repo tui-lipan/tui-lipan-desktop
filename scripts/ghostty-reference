@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Capture a command in Ghostty, in a private headless compositor, as physical pixels.
+
+Writes a PNG cropped to the grid and a JSON file beside it. The grid, the cell size and that nothing
+was resampled are checked against a pattern Ghostty draws; a mismatch is an error.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+OUTPUT = "HEADLESS-1"
+PROBE_MODE = (1200, 900)
+PALETTE = (
+    "000000,cd0000,00cd00,cdcd00,0000ee,cd00cd,00cdcd,e5e5e5,"
+    "7f7f7f,ff0000,00ff00,ffff00,5c5cff,ff00ff,00ffff,ffffff"
+)
+# The pattern's colors, which the command's screen does not need to avoid.
+LIGHT, DARK = (255, 255, 255), (0, 0, 0)
+
+
+class CaptureError(Exception):
+    pass
+
+
+def color(value):
+    if not re.fullmatch(r"#?[0-9a-fA-F]{6}", value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not an RGB color")
+    return value.removeprefix("#").lower()
+
+
+def grid(value):
+    if not re.fullmatch(r"[1-9]\d{0,3}x[1-9]\d{0,3}", value):
+        raise argparse.ArgumentTypeError("expected COLSxROWS")
+    return tuple(map(int, value.split("x")))
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--font", required=True)
+    parser.add_argument("--points", required=True, type=float)
+    parser.add_argument("--grid", required=True, type=grid, metavar="COLSxROWS")
+    parser.add_argument("--scale", default="1", choices=["1", "1.25", "1.5", "2"])
+    parser.add_argument("--fg", default="ffffff", type=color)
+    parser.add_argument("--bg", default="000000", type=color)
+    parser.add_argument("--palette", default=PALETTE, help="16 comma-separated colors")
+    parser.add_argument("--option", action="append", default=[], metavar="KEY=VALUE",
+                        help="another Ghostty option; repeatable")
+    parser.add_argument("--wait", type=float, default=1.0,
+                        help="seconds the screen must not change before the capture")
+    parser.add_argument("--timeout", type=float, default=40.0)
+    parser.add_argument("--output", required=True, type=Path, metavar="FILE.png")
+    parser.add_argument("command", nargs="+", help="what to run, after --")
+    args = parser.parse_args(argv)
+    palette = [color(entry) for entry in args.palette.split(",")]
+    if len(palette) != 16:
+        parser.error("--palette needs 16 colors")
+    args.options = [
+        # A raised toolbar's shadow reaches the first and last rows at fractional scales.
+        "gtk-toolbar-style=flat", "config-default-files=false", "gtk-single-instance=false", "shell-integration=none",
+        "window-decoration=none", "window-padding-x=0", "window-padding-y=0",
+        "window-padding-balance=false", "resize-overlay=never", "cursor-style-blink=false",
+        "font-feature=-calt", "font-feature=-liga", f"font-family={args.font}",
+        f"font-size={args.points:g}", f"foreground={args.fg}", f"background={args.bg}",
+        *(f"palette={index}={entry}" for index, entry in enumerate(palette)), *args.option,
+    ]
+    return args
+
+
+def environment(root):
+    """The caller's environment without its desktop. The user's fonts stay available."""
+    hidden = {"WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "I3SOCK", "HYPRLAND_INSTANCE_SIGNATURE",
+              "NO_COLOR"}
+    env = {key: value for key, value in os.environ.items() if key not in hidden}
+    fonts = {"config": ("XDG_CONFIG_HOME", ".config", "fontconfig"),
+             "data": ("XDG_DATA_HOME", ".local/share", "fonts")}
+    for name in ("runtime", "config", "data", "state", "cache"):
+        (root / name).mkdir(mode=0o700)
+    for name, (variable, default, entry) in fonts.items():
+        source = Path(env.get(variable) or Path.home() / default) / entry
+        if source.exists():
+            (root / name / entry).symlink_to(source)
+    env |= {
+        "XDG_RUNTIME_DIR": str(root / "runtime"), "XDG_CONFIG_HOME": str(root / "config"),
+        "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"),
+        "XDG_CACHE_HOME": str(root / "cache"), "WLR_BACKENDS": "headless",
+        # No bus: nothing may start the user's portals or services.
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={root}/no-bus", "WLR_LIBINPUT_NO_DEVICES": "1", "GIO_USE_VFS": "local", "GTK_A11Y": "none",
+        "GTK_USE_PORTAL": "0", "GDK_DEBUG": "no-portals",
+    }
+    return env
+
+
+class Session:
+    """A headless sway with Ghostty in it."""
+
+    def __init__(self, root, args, env):
+        self.root, self.env, self.deadline = root, env, time.monotonic() + args.timeout
+        config = root / "sway.conf"
+        launch = root / "ghostty"
+        worker = [sys.executable, str(Path(__file__).resolve()), "--worker", str(root)]
+        launch.write_text(json.dumps(
+            ["ghostty", *(f"--{option}" for option in args.options), "-e", *worker, *args.command]))
+        config.write_text(
+            f"xwayland disable\nswaybg_command -\noutput {OUTPUT} mode --custom {PROBE_MODE[0]}x{PROBE_MODE[1]}\n"
+            f"output {OUTPUT} scale {args.scale}\ndefault_border none\n"
+            f"exec {sys.executable} {Path(__file__).resolve()} --launch {root}\n")
+        # The namespaces take every process and mount with them, however this ends.
+        namespaces = ["unshare", "--user", "--map-current-user", "--pid", "--mount-proc", "--fork"]
+        with (root / "sway.log").open("wb") as log:
+            self.process = subprocess.Popen(
+                [*namespaces, "sway", "--unsupported-gpu", "-c", config],
+                env=env, stdout=log, stderr=log)
+
+    def wait(self, what, probe):
+        while time.monotonic() < self.deadline:
+            if (result := probe()) is not None:
+                return result
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.05)
+        raise CaptureError(f"{what}: no result. {self.log_tail()}")
+
+    def socket(self, pattern):
+        runtime = self.root / "runtime"
+        return self.wait(f"starting sway ({pattern})", lambda: next(
+            (path for path in runtime.glob(pattern) if path.is_socket()), None))
+
+    def connect(self):
+        self.env["SWAYSOCK"] = str(self.socket("sway-ipc.*.sock"))
+        self.env["WAYLAND_DISPLAY"] = self.socket("wayland-?").name
+
+    def resize(self, mode):
+        subprocess.run(["swaymsg", f"output {OUTPUT} mode --custom {mode[0]}x{mode[1]}"],
+                       env=self.env, check=True, stdout=subprocess.DEVNULL)
+
+    def screenshot(self):
+        image = subprocess.run(["grim", "-o", OUTPUT, "-t", "ppm", "-"], env=self.env, check=True,
+                               stdout=subprocess.PIPE).stdout
+        return np.asarray(Image.open(io.BytesIO(image)).convert("RGB"))
+
+    def read(self, name):
+        """What the worker reported, if it has."""
+        path = self.root / name
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def log_tail(self):
+        lines = []
+        for name in ("sway.log", "ghostty.log"):
+            path = self.root / name
+            if path.exists():
+                lines += [f"{name}:", *path.read_text(errors="replace").splitlines()[-8:]]
+        return f"Terminal grid: {self.read('grid')}\n" + "\n".join(lines)
+
+    def close(self):
+        # The first process of a PID namespace takes the others with it. `--kill-child` does not work
+        # together with a user namespace.
+        launcher = self.process.pid
+        children = Path(f"/proc/{launcher}/task/{launcher}/children")
+        with contextlib.suppress(OSError):
+            for child in children.read_text().split():
+                os.kill(int(child), signal.SIGKILL)
+        self.process.kill()
+        self.process.wait()
+
+
+def mode_for(grid_pixels, scale):
+    """The smallest output that holds the grid and is a whole number of logical pixels."""
+    step = scale.numerator
+    return tuple((pixels + step - 1) // step * step for pixels in grid_pixels)
+
+
+def checkerboard(columns, rows, cell):
+    board = np.indices((rows, columns)).sum(axis=0) % 2 == 0
+    board = np.kron(board, np.ones((cell[1], cell[0]), dtype=bool))
+    return np.where(board[..., None], LIGHT, DARK).astype(np.uint8)
+
+
+def capture(args):
+    with tempfile.TemporaryDirectory(prefix="gref-") as directory:
+        root = Path(directory)
+        session = Session(root, args, environment(root))
+        try:
+            session.connect()
+            image, cell = take(session, args)
+            log = (root / "ghostty.log").read_text(errors="replace")
+            return image, cell, describe(args, cell, log)
+        finally:
+            session.close()
+
+
+def take(session, args):
+    columns, rows = args.grid
+    scale = Fraction(args.scale)
+    cell = tuple(session.wait("measuring cells", lambda: session.read("cell")))
+    size = columns * cell[0], rows * cell[1]
+    mode = mode_for(size, scale)
+    session.resize(mode)
+    session.wait(f"getting a {columns}x{rows} grid in {mode} (GTK has a minimum window size)",
+                 lambda: True if session.read("grid") == [columns, rows] else None)
+    # Ghostty draws every cell; only native, unscaled rendering matches each pixel.
+    (session.root / "pattern").touch()
+    pattern = checkerboard(columns, rows, cell)
+    crop = np.s_[:size[1], :size[0]]
+    try:
+        session.wait("checking the pattern", lambda: True if np.array_equal(
+            session.screenshot()[crop], pattern) else None)
+    except CaptureError as error:
+        Image.fromarray(session.screenshot()).save(args.output.with_suffix(".failed.png"))
+        raise CaptureError(f"cells are not on the pixel grid, or were resampled. {error}") from None
+    (session.root / "run").touch()
+    session.wait("starting the command", lambda: True if (session.root / "running").exists() else None)
+    image = settled(session, args.wait, crop, pattern)
+    if session.read("grid") != [columns, rows]:
+        raise CaptureError(f"the grid changed to {session.read('grid')}")
+    return image, cell
+
+
+def settled(session, quiet, crop, pattern):
+    previous, since = None, time.monotonic()
+
+    def probe():
+        nonlocal previous, since
+        image = session.screenshot()[crop]
+        if previous is None or not np.array_equal(image, previous):
+            previous, since = image, time.monotonic()
+        changed = not np.array_equal(image, pattern)
+        return image if changed and time.monotonic() - since >= quiet else None
+
+    return session.wait("waiting for the screen to settle", probe)
+
+
+def describe(args, cell, log):
+    def found(pattern):
+        match = re.search(pattern, log, re.MULTILINE)
+        return match[1].strip() if match else None
+
+    version = subprocess.run(["ghostty", "--version"], check=True, capture_output=True, text=True)
+    return {
+        "ghostty": version.stdout.strip().splitlines()[0],
+        "options": args.options,
+        "command": args.command,
+        "grid": list(args.grid),
+        "cell": list(cell),
+        "scale": args.scale,
+        "renderer": found(r"renderer=(.+)$"),
+        "gpu": found(r"(?:GL_RENDERER|EGL vendor|OpenGL renderer)[=: ]+(.+)$"),
+    }
+
+
+# What runs inside the session.
+
+def launch(root):
+    with (root / "ghostty.log").open("wb") as log:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+    command = json.loads((root / "ghostty").read_text())
+    os.execvp(command[0], command)
+
+
+def query_cell():
+    """The cell size in pixels, as the terminal answers for it."""
+    settings = termios.tcgetattr(0)
+    try:
+        tty.setraw(0, termios.TCSANOW)
+        os.write(1, b"\x1b[16t")
+        answer = b""
+        while (match := re.search(rb"\x1b\[6;(\d+);(\d+)t", answer)) is None:
+            answer += os.read(0, 64)
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, settings)
+    return [int(match[2]), int(match[1])]
+
+
+def worker(root, command):
+    """Reports the terminal's size, draws the pattern, then runs the command."""
+    out = sys.stdout
+
+    def report(name, value):
+        pending = root / f"{name}.pending"
+        pending.write_text(json.dumps(value))
+        pending.replace(root / name)
+
+    def report_grid(*_):
+        rows, columns = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8)))[:2]
+        report("grid", [columns, rows])
+        return rows, columns
+
+    signal.signal(signal.SIGWINCH, report_grid)
+    report_grid()
+    report("cell", query_cell())
+    out.write("\x1b[?25l")
+    out.flush()
+    while not (root / "pattern").exists():
+        time.sleep(0.05)
+    rows, columns = report_grid()
+    out.write("\x1b[?7l")
+    for row in range(rows):
+        out.write(f"\x1b[{row + 1};1H")
+        for column in range(columns):
+            shade = LIGHT if (row + column) % 2 == 0 else DARK
+            out.write("\x1b[48;2;{};{};{}m ".format(*shade))
+    out.flush()
+    while not (root / "run").exists():
+        time.sleep(0.05)
+    out.write("\x1b[0m\x1b[?7h\x1b[2J\x1b[H\x1b[?25h")
+    out.flush()
+    child = subprocess.Popen(command)
+    (root / "running").touch()
+    child.wait()
+    # Keep the screen of a command that only prints.
+    while True:
+        signal.pause()
+
+
+def main(argv):
+    if argv[:1] == ["--launch"]:
+        launch(Path(argv[1]))
+    if argv[:1] == ["--worker"]:
+        worker(Path(argv[1]), argv[2:])
+    args = parse(argv)
+    for program in ("unshare", "sway", "swaymsg", "grim", "ghostty"):
+        if shutil.which(program) is None:
+            raise CaptureError(f"{program} is not installed")
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda *_: sys.exit(1))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    image, cell, details = capture(args)
+    Image.fromarray(image).save(args.output)
+    args.output.with_suffix(".json").write_text(json.dumps(details, indent=2) + "\n")
+    print(f"{args.output}: {args.grid[0]}x{args.grid[1]} cells of {cell[0]}x{cell[1]}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (CaptureError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"ghostty-reference: {error}")
