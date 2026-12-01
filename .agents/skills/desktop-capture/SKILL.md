@@ -35,9 +35,10 @@ scripts/compare-captures captures/ghostty.png captures/ours.png --cell 9x20 \
 - `--font-size` is in logical pixels: points times 4/3. The colors above are the demo's dark theme;
   `--light` is `--fg 252d36 --bg f7f5f0`. The default palette is xterm's, as `Palette::default()`.
 - Windows smaller than GTK's minimum fail (30x6 cells at 9pt does).
-- Expected differences from Ghostty: body text, CJK and combining marks at most 5 levels. Emoji
-  (resampling), text under a block cursor, and some built-in glyphs (dashes, diagonals, rounded corners,
-  braille and half blocks in some cell sizes) differ more.
+- Expected differences from Ghostty, each traced: body text, CJK and combining marks at most 5 levels;
+  emoji edges (Ghostty darkens them, taking premultiplied colors as linear); antialiased text under a
+  block cursor (it corrects for the cell's background instead of the cursor); slopes and diagonals (it
+  samples coarser); rounded corners (ours are circles); half blocks in odd cells and dashes.
 
 For windows on the real desktop, use the global `ghostty-window-lab` skill (Hyprland); read it before
 launching. Its helper is in that skill's own `scripts/` directory, whatever path its examples show.

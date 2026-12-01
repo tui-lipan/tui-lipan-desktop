@@ -44,7 +44,20 @@ pub fn sprite_supported(ch: char) -> bool {
     drawer(ch).is_some()
 }
 
-/// Rasterize a built-in glyph over `width` cells. The mask starts at the cell origin.
+/// How far a glyph's strokes reach past the corners of its cell, so that the ends of diagonals in
+/// neighboring cells overlap instead of leaving a notch.
+fn overhang(ch: char, thickness: u32) -> u32 {
+    match ch as u32 {
+        0x2571..=0x2573 | 0xE0B9 | 0xE0BB | 0xE0BD | 0xE0BF | 0x1FBD0..=0x1FBDF => {
+            thickness.max(1).saturating_add(1).div_ceil(2)
+        }
+        _ => 0,
+    }
+}
+
+/// Rasterize a built-in glyph over `width` cells.
+///
+/// The image covers the cells exactly, except that diagonals reach past them on every side.
 ///
 /// Returns `None` if the character has no sprite or its image dimensions are invalid.
 pub fn rasterize_sprite(ch: char, width: u8, metrics: &CellMetrics) -> Option<GlyphImage> {
@@ -53,12 +66,20 @@ pub fn rasterize_sprite(ch: char, width: u8, metrics: &CellMetrics) -> Option<Gl
         width: metrics.cell.width.checked_mul(u32::from(width))?,
         height: metrics.cell.height,
     };
-    let mut mask = Mask::new(size, metrics.box_thickness)?;
+    let pad = overhang(ch, metrics.box_thickness);
+    let mut mask = Mask::new(size, pad, metrics.box_thickness)?;
     draw(&mut mask, ch as u32);
+    let outset = i32::try_from(pad).ok()?;
     Some(GlyphImage {
         format: GlyphFormat::Mask,
-        size,
-        offset: PixelOffset::default(),
+        size: PixelSize {
+            width: size.width + 2 * pad,
+            height: size.height + 2 * pad,
+        },
+        offset: PixelOffset {
+            x: -outset,
+            y: -outset,
+        },
         pixels: mask.pixels,
     })
 }
@@ -186,6 +207,68 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn diagonals_continue_through_the_corner() {
+        for (width, height, thickness) in [(7, 16, 1), (10, 21, 1), (14, 32, 2), (19, 42, 2)] {
+            let image = rasterize_sprite('╲', 1, &metrics(width, height, thickness)).unwrap();
+            // The line in one cell and in the next one, down and to the right.
+            let mut rows = vec![0_u32; 2 * height as usize];
+            for cell in 0..2 {
+                let top = i64::from(cell * height) + i64::from(image.offset.y);
+                for (y, row) in image.pixels.chunks(image.size.width as usize).enumerate() {
+                    let y = usize::try_from(top + i64::try_from(y).unwrap());
+                    if let Some(total) = y.ok().and_then(|y| rows.get_mut(y)) {
+                        *total += row.iter().map(|&pixel| u32::from(pixel)).sum::<u32>();
+                    }
+                }
+            }
+            // No row around the corner has less ink than the line elsewhere.
+            let middle = rows[height as usize / 4..height as usize / 2]
+                .iter()
+                .min()
+                .unwrap();
+            for row in height as usize - 2..height as usize + 2 {
+                assert!(
+                    rows[row] * 10 >= middle * 9,
+                    "row {row} at {width}×{height}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_branch_of_a_double_line_leaves_its_gap_open() {
+        let metrics = metrics(7, 16, 1);
+        for (ch, gap, branch) in [
+            ('╟', [3, 7], [4, 7]),
+            ('╢', [3, 7], [2, 7]),
+            ('╤', [3, 7], [3, 8]),
+            ('╧', [3, 7], [3, 6]),
+        ] {
+            let image = rasterize_sprite(ch, 1, &metrics).unwrap();
+            let at = |[x, y]: [usize; 2]| image.pixels[y * 7 + x];
+            assert_eq!([at(gap), at(branch)], [0, 255], "{ch}");
+        }
+    }
+
+    #[test]
+    fn braille_dots_are_evenly_spaced() {
+        for (cell, side, columns, rows) in [
+            ((9, 20), 2, [1, 6], [1, 6, 11, 16]),
+            ((12, 26), 3, [1, 8], [1, 8, 15, 22]),
+            ((19, 42), 4, [3, 12], [3, 13, 23, 33]),
+        ] {
+            let image = rasterize_sprite('⣿', 1, &metrics(cell.0, cell.1, 1)).unwrap();
+            for (index, &pixel) in image.pixels.iter().enumerate() {
+                let (x, y) = (index % cell.0 as usize, index / cell.0 as usize);
+                let within = |start: &usize, at| (*start..*start + side).contains(&at);
+                let dot = columns.iter().any(|column| within(column, x))
+                    && rows.iter().any(|row| within(row, y));
+                assert_eq!(pixel == 255, dot, "{x},{y} in {cell:?}");
             }
         }
     }

@@ -39,6 +39,21 @@ const STEPS: &[Step] = &[
             scene.surfaces[0].damage = Damage::Rows(vec![2]);
         },
     ),
+    (
+        "diagonals come, reaching into both rows beside them",
+        |scene, fonts| {
+            scene.surfaces[0].rows[3] = line(fonts, "\u{2571}\u{2572}\u{2573}", rgb(0x00f9_e2af)).0;
+            scene.surfaces[0].damage = Damage::Rows(vec![3]);
+        },
+    ),
+    ("a row beside diagonals changes", |scene, fonts| {
+        scene.surfaces[0].rows[4] = line(fonts, "under", rgb(0x0094_e2d5)).0;
+        scene.surfaces[0].damage = Damage::Rows(vec![4]);
+    }),
+    ("diagonals go", |scene, fonts| {
+        scene.surfaces[0].rows[3] = line(fonts, "four", rgb(0x00cd_d6f4)).0;
+        scene.surfaces[0].damage = Damage::Rows(vec![3]);
+    }),
     ("separate rows", |scene, fonts| {
         for row in [0, 4] {
             scene.surfaces[0].rows[row] = line(fonts, "\u{c5}gj", rgb(0x00fa_b387)).0;

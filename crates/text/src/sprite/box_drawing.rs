@@ -31,10 +31,10 @@ pub(super) fn draw(mask: &mut Mask, cp: u32) {
 
 pub(super) fn arms(mask: &mut Mask, weights: [u8; 4]) {
     let [up, right, down, left] = weights;
-    ray(mask, false, false, up, [left, right]);
-    ray(mask, false, true, down, [left, right]);
-    ray(mask, true, false, left, [up, down]);
-    ray(mask, true, true, right, [up, down]);
+    ray(mask, false, false, [up, down], [left, right]);
+    ray(mask, false, true, [down, up], [left, right]);
+    ray(mask, true, false, [left, right], [up, down]);
+    ray(mask, true, true, [right, left], [up, down]);
 }
 
 struct Bands {
@@ -70,7 +70,13 @@ impl Bands {
     }
 }
 
-fn ray(mask: &mut Mask, horizontal: bool, far: bool, weight: u8, crossing: [u8; 2]) {
+fn ray(
+    mask: &mut Mask,
+    horizontal: bool,
+    far: bool,
+    [weight, opposite]: [u8; 2],
+    crossing: [u8; 2],
+) {
     if weight == 0 {
         return;
     }
@@ -91,7 +97,13 @@ fn ray(mask: &mut Mask, horizontal: bool, far: bool, weight: u8, crossing: [u8; 
             line_rect(mask, horizontal, run, lateral.rails[lane]);
         }
     } else {
-        let run = edge_to(along, full, far);
+        // A branch off a double line starts at the nearer rail. It does not cross the gap.
+        let limits = if crossing == [3, 3] && opposite == 0 {
+            longitudinal.rails[usize::from(far)]
+        } else {
+            full
+        };
+        let run = edge_to(along, limits, far);
         line_rect(mask, horizontal, run, lateral.extent(weight));
     }
 }
@@ -145,12 +157,20 @@ fn dashes(mask: &mut Mask, cp: u32) {
     }
 }
 
+/// Lines between opposite corners, half a pixel longer at each end along their steeper axis.
 pub(super) fn diagonal(mask: &mut Mask, cp: u32) {
     let [w, h] = mask.dimensions();
-    let reach = f64::from(mask.thickness) * w.hypot(h) / 2.0;
+    let length = w.hypot(h);
+    let half = f64::from(mask.thickness) / 2.0;
+    let extra = 0.5 * length / w.max(h);
+    let on_line = |x: f64, y: f64| {
+        let along = (x * w + y * h) / length;
+        let across = (x * h - y * w) / length;
+        across.abs() <= half && (-extra..=length + extra).contains(&along)
+    };
     mask.sample(|x, y| {
-        let rising = cp != 0x2572 && (x * h + y * w - w * h).abs() <= reach;
-        let falling = cp != 0x2571 && (x * h - y * w).abs() <= reach;
+        let rising = cp != 0x2572 && on_line(w - x, y);
+        let falling = cp != 0x2571 && on_line(x, y);
         rising || falling
     });
 }

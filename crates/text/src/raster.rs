@@ -144,9 +144,13 @@ impl Rasterizer {
         let mut rule = Rule::EMOJI;
         rule.max_width = width;
         let place = rule.place(natural, target.frame, width);
+        // Each edge goes to its nearest pixel edge, as in Ghostty.
+        let (left, right) = (place.x.round(), (place.x + place.width).round());
+        let bottom = place.y.round();
+        let top = (place.y + place.height).round();
         let size = PixelSize {
-            width: place.width.round().max(1.0) as u32,
-            height: place.height.round().max(1.0) as u32,
+            width: (right - left).max(1.0) as u32,
+            height: (top - bottom).max(1.0) as u32,
         };
         // Layers are redrawn at their final size; bitmaps are resampled.
         let source = match source.source {
@@ -155,13 +159,12 @@ impl Rasterizer {
             }
             _ => source,
         };
-        let top = target.frame.cell_height - place.y - place.height;
         Some(GlyphImage {
             format: GlyphFormat::Color,
             size,
             offset: PixelOffset {
-                x: place.x.round() as i32,
-                y: top.round() as i32,
+                x: left as i32,
+                y: (target.frame.cell_height - top) as i32,
             },
             pixels: resample(&source, size),
         })
@@ -364,23 +367,66 @@ impl Kernel {
     }
 }
 
-/// Triangle filters as wide as the scale needs.
+/// Cubic filters as wide as the scale needs. Edge pixels repeat outwards.
 fn weights(source: u32, target: u32) -> Vec<Kernel> {
     let scale = f64::from(source) / f64::from(target);
-    let radius = scale.max(1.0);
+    let stretch = scale.max(1.0);
+    // Mitchell-Netravali blurs least without ringing when shrinking; Catmull-Rom is sharper when
+    // growing. The same choice as Ghostty's.
+    let cubic = if scale > 1.0 {
+        Cubic {
+            b: 1.0 / 3.0,
+            c: 1.0 / 3.0,
+        }
+    } else {
+        Cubic { b: 0.0, c: 0.5 }
+    };
+    let last_pixel = i64::from(source) - 1;
     (0..target)
         .map(|index| {
             let center = (f64::from(index) + 0.5) * scale - 0.5;
-            let first = (center - radius).ceil().max(0.0) as usize;
-            let last = ((center + radius).floor() as usize).min(source as usize - 1);
-            let mut weights: Vec<f32> = (first..=last)
-                .map(|pixel| (1.0 - (pixel as f64 - center).abs() / radius).max(0.0) as f32)
-                .collect();
+            let start = (center - 2.0 * stretch).ceil() as i64;
+            let end = (center + 2.0 * stretch).floor() as i64;
+            let first = start.clamp(0, last_pixel);
+            let last = end.clamp(0, last_pixel);
+            let mut weights = vec![0.0; (last - first + 1) as usize];
+            for pixel in start..=end {
+                let weight = cubic.at((pixel as f64 - center) / stretch);
+                weights[(pixel.clamp(0, last_pixel) - first) as usize] += weight as f32;
+            }
             let total: f32 = weights.iter().sum();
             for weight in &mut weights {
                 *weight /= total;
             }
-            Kernel { first, weights }
+            Kernel {
+                first: first as usize,
+                weights,
+            }
         })
         .collect()
+}
+
+/// A filter of the Mitchell-Netravali family, two pixels wide to each side.
+struct Cubic {
+    b: f64,
+    c: f64,
+}
+
+impl Cubic {
+    fn at(&self, distance: f64) -> f64 {
+        let Self { b, c } = *self;
+        let x = distance.abs();
+        let value = if x < 1.0 {
+            (12.0 - 9.0 * b - 6.0 * c) * x.powi(3)
+                + (12.0 * b + 6.0 * c - 18.0) * x.powi(2)
+                + (6.0 - 2.0 * b)
+        } else if x < 2.0 {
+            -(b + 6.0 * c) * x.powi(3) + (6.0 * b + 30.0 * c) * x.powi(2)
+                - (12.0 * b + 48.0 * c) * x
+                + (8.0 * b + 24.0 * c)
+        } else {
+            0.0
+        };
+        value / 6.0
+    }
 }

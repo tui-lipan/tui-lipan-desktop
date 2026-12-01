@@ -1,23 +1,29 @@
 use crate::PixelSize;
 
-/// A tightly packed cell mask. Straight geometry uses half-open physical pixel bounds.
+/// A tightly packed cell mask, with `pad` pixels around the cell for strokes that reach past it.
+/// Coordinates count from the corner of the cell; straight geometry uses half-open pixel bounds.
 pub(super) struct Mask {
+    /// The cell.
     pub(super) size: PixelSize,
+    pub(super) pad: u32,
     pub(super) pixels: Vec<u8>,
     pub(super) thickness: u32,
 }
 
 impl Mask {
-    pub(super) fn new(size: PixelSize, thickness: u32) -> Option<Self> {
+    pub(super) fn new(size: PixelSize, pad: u32, thickness: u32) -> Option<Self> {
         if size.width == 0 || size.height == 0 {
             return None;
         }
-        let count = (size.width as usize).checked_mul(size.height as usize)?;
+        let [width, height] = [size.width, size.height]
+            .map(|length| length.checked_add(pad.checked_mul(2)?).map(|n| n as usize));
+        let count = width?.checked_mul(height?)?;
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(count).ok()?;
         pixels.resize(count, 0);
         Some(Self {
             size,
+            pad,
             pixels,
             thickness: thickness.max(1),
         })
@@ -26,12 +32,14 @@ impl Mask {
     pub(super) fn rect(&mut self, x: [u32; 2], y: [u32; 2], coverage: u8) {
         let [left, right] = x.map(|p| p.min(self.size.width) as usize);
         let [top, bottom] = y.map(|p| p.min(self.size.height) as usize);
-        let stride = self.size.width as usize;
+        let pad = self.pad as usize;
+        let stride = self.size.width as usize + 2 * pad;
         if left >= right {
             return;
         }
         for row in top..bottom {
-            self.pixels[row * stride + left..row * stride + right].fill(coverage);
+            let start = (row + pad) * stride + pad;
+            self.pixels[start + left..start + right].fill(coverage);
         }
     }
     pub(super) fn dimensions(&self) -> [f64; 2] {
@@ -53,17 +61,19 @@ impl Mask {
     pub(super) fn sample_shade(&mut self, shade: u8, contains: impl Fn(f64, f64) -> bool) {
         const SIDE: u32 = 8;
         const COUNT: u32 = SIDE * SIDE;
-        for row in 0..self.size.height {
-            for col in 0..self.size.width {
-                let index = row as usize * self.size.width as usize + col as usize;
+        let pad = f64::from(self.pad);
+        let width = self.size.width + 2 * self.pad;
+        for row in 0..self.size.height + 2 * self.pad {
+            for col in 0..width {
+                let index = row as usize * width as usize + col as usize;
                 if self.pixels[index] == 255 {
                     continue;
                 }
                 let mut covered = 0;
                 for sy in 0..SIDE {
-                    let y = f64::from(row) + (f64::from(sy) + 0.5) / f64::from(SIDE);
+                    let y = f64::from(row) - pad + (f64::from(sy) + 0.5) / f64::from(SIDE);
                     for sx in 0..SIDE {
-                        let x = f64::from(col) + (f64::from(sx) + 0.5) / f64::from(SIDE);
+                        let x = f64::from(col) - pad + (f64::from(sx) + 0.5) / f64::from(SIDE);
                         covered += u32::from(contains(x, y));
                     }
                 }
