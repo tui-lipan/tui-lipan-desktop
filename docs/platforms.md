@@ -23,4 +23,14 @@ Wayland clipboard access currently requires a compositor exposing `zwlr_data_con
 or `ext_data_control_manager_v1` (such as wlroots compositors and KWin); compositors without it
 fall back to X11 when available.
 
+## Linux Vulkan startup
+
+An installed Vulkan ICD for hardware that is not present in the machine slows startup for every
+Vulkan program while the loader probes and unloads it (for example, an unused vendor driver
+spawning a kernel-module helper on every scan). To check whether this affects your system, time
+`vulkaninfo --summary`; on healthy drivers it finishes in tens of milliseconds rather than hundreds
+of milliseconds or seconds. Removing the unused Vulkan driver package, or restricting the loader
+with its own environment variables (`VK_DRIVER_FILES` or `VK_LOADER_DRIVERS_DISABLE`), eliminates
+the delay.
+
 GPU requirements and packaging are not finalized yet.
