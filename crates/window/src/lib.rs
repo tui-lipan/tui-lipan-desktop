@@ -1,3 +1,10 @@
-//! The native event loop, window lifecycle, input translation and IME.
-//!
-//! Translates between winit and tui-lipan. It never draws.
+//! The native event loop and input translation.
+
+mod host;
+mod input;
+
+pub use host::{
+    Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp, WindowError, WindowOptions, run,
+};
+pub use input::{CellPointer, Input, NativeKey, Pointer, ScrollDelta};
+pub use winit::event::ElementState as KeyState;

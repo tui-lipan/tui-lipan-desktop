@@ -1,0 +1,345 @@
+use std::error::Error;
+use std::sync::Arc;
+use std::time::Instant;
+
+use thiserror::Error;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::error::{EventLoopError, OsError};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+};
+use winit::window::{Window, WindowId};
+
+use crate::input::{Input, InputTranslator};
+
+/// A window renderer can own this handle for as long as it uses the surface.
+#[derive(Clone, Debug)]
+pub struct SurfaceTarget(Arc<Window>);
+
+impl HasWindowHandle for SurfaceTarget {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        self.0.window_handle()
+    }
+}
+
+impl HasDisplayHandle for SurfaceTarget {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        self.0.display_handle()
+    }
+}
+
+/// Wakes the host from any thread. Calls can be batched in one application update.
+#[derive(Clone, Debug)]
+pub struct Waker(EventLoopProxy<()>);
+
+impl Waker {
+    /// Returns false once the event loop has closed.
+    pub fn wake(&self) -> bool {
+        self.0.send_event(()).is_ok()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowOptions {
+    pub title: String,
+    /// Initial width and height in logical pixels.
+    pub logical_size: [f64; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    /// Current width and height in physical pixels.
+    pub physical_size: [u32; 2],
+    /// Physical pixels per logical pixel.
+    pub scale: f64,
+}
+
+pub struct Update<'a> {
+    pub viewport: Viewport,
+    pub now: Instant,
+    pub input: &'a [Input],
+}
+
+/// What should happen after an application update.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Schedule {
+    #[default]
+    Wait,
+    UpdateAt(Instant),
+    Redraw {
+        deadline: Option<Instant>,
+    },
+    Exit,
+}
+
+/// Callbacks for a one-window host. All callbacks run on the event-loop thread.
+pub trait WindowApp {
+    type Error: Error + 'static;
+
+    fn resume(&mut self, target: SurfaceTarget, waker: Waker) -> Result<(), Self::Error>;
+
+    /// Release any surface tied to the old window.
+    fn suspend(&mut self);
+
+    /// Advance application state and request drawing only when there is damage.
+    fn update(&mut self, update: Update<'_>) -> Result<Schedule, Self::Error>;
+
+    /// Draw the current state, including on an OS redraw request after an expose.
+    fn draw(&mut self, viewport: Viewport) -> Result<(), Self::Error>;
+}
+
+#[derive(Debug, Error)]
+pub enum WindowError<E: Error + 'static> {
+    #[error("event loop failed: {0}")]
+    EventLoop(#[from] EventLoopError),
+    #[error("could not create window: {0}")]
+    Create(#[from] OsError),
+    #[error("window application failed: {0}")]
+    App(#[source] E),
+}
+
+/// Starts the event loop on the calling thread.
+pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowError<A::Error>> {
+    let events = EventLoop::with_user_event().build()?;
+    let mut host = Host {
+        options,
+        app,
+        waker: Waker(events.create_proxy()),
+        window: None,
+        error: None,
+    };
+    events.run_app(&mut host)?;
+    host.error.map_or(Ok(()), Err)
+}
+
+struct Host<A: WindowApp> {
+    options: WindowOptions,
+    app: A,
+    waker: Waker,
+    window: Option<OpenWindow>,
+    error: Option<WindowError<A::Error>>,
+}
+
+struct OpenWindow {
+    window: Arc<Window>,
+    viewport: Viewport,
+    translator: InputTranslator,
+    input: Vec<Input>,
+    motion: Option<Input>,
+    deadline: Option<Instant>,
+    update_pending: bool,
+    redraw_pending: bool,
+    occluded: bool,
+}
+
+impl OpenWindow {
+    fn new(window: Arc<Window>) -> Self {
+        let size = window.inner_size();
+        Self {
+            viewport: Viewport {
+                physical_size: [size.width, size.height],
+                scale: window.scale_factor(),
+            },
+            window,
+            translator: InputTranslator::default(),
+            input: Vec::new(),
+            motion: None,
+            deadline: None,
+            update_pending: true,
+            redraw_pending: true,
+            occluded: false,
+        }
+    }
+
+    fn set_viewport(&mut self, viewport: Viewport) {
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.update_pending = true;
+            self.redraw_pending = true;
+        }
+    }
+
+    fn flush_motion(&mut self) {
+        self.input.extend(self.motion.take());
+    }
+
+    fn enqueue(&mut self, input: Input) {
+        self.flush_motion();
+        self.input.push(input);
+    }
+
+    fn can_draw(&self) -> bool {
+        !self.occluded && !self.viewport.physical_size.contains(&0)
+    }
+
+    fn queue_event(&mut self, event: WindowEvent) {
+        let input = match event {
+            WindowEvent::KeyboardInput { event, .. } => Some(self.translator.key(event)),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.translator.modifiers_changed(modifiers);
+                None
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.motion = Some(self.translator.motion(position.into()));
+                None
+            }
+            WindowEvent::CursorLeft { .. } => Some(self.translator.leave()),
+            WindowEvent::Focused(focused) => Some(self.translator.focus(focused)),
+            WindowEvent::CloseRequested => Some(Input::CloseRequested),
+            WindowEvent::MouseInput { state, button, .. } => self.translator.button(button, state),
+            WindowEvent::MouseWheel { delta, .. } => self.translator.scroll(delta.into()),
+            _ => None,
+        };
+        if let Some(input) = input {
+            self.enqueue(input);
+        }
+    }
+
+    fn prepare<A: WindowApp>(
+        &mut self,
+        app: &mut A,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), A::Error> {
+        self.flush_motion();
+        let now = Instant::now();
+        let due = self.deadline.is_some_and(|deadline| deadline <= now);
+        if !self.update_pending && !due && self.input.is_empty() {
+            return Ok(());
+        }
+        let schedule = app.update(Update {
+            viewport: self.viewport,
+            now,
+            input: &self.input,
+        })?;
+        self.input.clear();
+        self.update_pending = false;
+        self.deadline = match schedule {
+            Schedule::Wait => None,
+            Schedule::UpdateAt(deadline) => Some(deadline),
+            Schedule::Redraw { deadline } => {
+                self.redraw_pending = true;
+                deadline
+            }
+            Schedule::Exit => {
+                event_loop.exit();
+                None
+            }
+        };
+        Ok(())
+    }
+}
+
+impl<A: WindowApp> Host<A> {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: WindowError<A::Error>) {
+        self.error = Some(error);
+        event_loop.exit();
+    }
+
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<OpenWindow, WindowError<A::Error>> {
+        let [width, height] = self.options.logical_size;
+        let attributes = Window::default_attributes()
+            .with_title(&self.options.title)
+            .with_inner_size(LogicalSize::new(width, height));
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        self.app
+            .resume(SurfaceTarget(Arc::clone(&window)), self.waker.clone())
+            .map_err(WindowError::App)?;
+        Ok(OpenWindow::new(window))
+    }
+}
+
+impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            match self.open_window(event_loop) {
+                Ok(window) => self.window = Some(window),
+                Err(error) => self.fail(event_loop, error),
+            }
+        }
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.app.suspend();
+            self.window = None;
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
+        if let Some(window) = &mut self.window {
+            window.update_pending = true;
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(window) = self
+            .window
+            .as_mut()
+            .filter(|window| window.window.id() == id)
+        else {
+            return;
+        };
+        match event {
+            WindowEvent::Resized(size) => window.set_viewport(Viewport {
+                physical_size: [size.width, size.height],
+                ..window.viewport
+            }),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => window.set_viewport(Viewport {
+                scale: scale_factor,
+                ..window.viewport
+            }),
+            WindowEvent::Occluded(value) => {
+                window.occluded = value;
+                window.redraw_pending |= !value;
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(error) = draw(&mut self.app, window, event_loop) {
+                    self.fail(event_loop, WindowError::App(error));
+                }
+            }
+            WindowEvent::Destroyed => event_loop.exit(),
+            input => window.queue_event(input),
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &mut self.window else {
+            return;
+        };
+        if let Err(error) = window.prepare(&mut self.app, event_loop) {
+            self.fail(event_loop, WindowError::App(error));
+            return;
+        }
+        if event_loop.exiting() {
+            return;
+        }
+        if window.redraw_pending && window.can_draw() {
+            window.window.request_redraw();
+        }
+        event_loop.set_control_flow(
+            window
+                .deadline
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
+    }
+}
+
+fn draw<A: WindowApp>(
+    app: &mut A,
+    window: &mut OpenWindow,
+    event_loop: &ActiveEventLoop,
+) -> Result<(), A::Error> {
+    window.prepare(app, event_loop)?;
+    if window.can_draw() && !event_loop.exiting() {
+        window.redraw_pending = false;
+        app.draw(window.viewport)?;
+    }
+    Ok(())
+}
