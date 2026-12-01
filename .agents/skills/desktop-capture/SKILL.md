@@ -27,6 +27,20 @@ For a deterministic image of the application's cells, without any host's pixels,
 The renderer's offscreen capture and the running window's capture are milestone 1 and 4 items. Add
 their commands here in the commit that lands them, after running them.
 
+## Built-in glyphs
+
+Run the text crate's ignored contact-sheet test to write grayscale masks and the matching terminal
+sample to `captures/`.
+
+```bash
+cargo test --locked -p tui-lipan-desktop-text sprite_contact_sheets -- --ignored
+magick captures/sprite-joins-11x25.pgm captures/sprite-joins-11x25.png
+```
+
+Print `captures/sprite-joins.txt` in the reference terminal. Measure its physical cell grid and
+crop the capture to the same cells before comparing. The mask sheet uses one sample size per
+file. Open a nearest-neighbor 8× crop of the joins as well as the full sample.
+
 ## Comparing
 
 - Same font file, size, grid, scale factor, theme and content. Check the grid in the application, not

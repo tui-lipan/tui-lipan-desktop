@@ -1,4 +1,4 @@
-use super::mask::{Mask, centered, split};
+use super::mask::Mask;
 
 pub(super) fn draw(mask: &mut Mask, cp: u32) {
     // Unicode numbers the first three dots down each column, then the two bottom dots.
@@ -23,8 +23,9 @@ pub(super) fn draw(mask: &mut Mask, cp: u32) {
 }
 
 fn dot(length: u32, index: u32, count: u32, side: u32) -> [u32; 2] {
-    let start = split(length, index, count);
-    let end = split(length, index + 1, count);
+    let pitch = (length / count).max(1);
+    let margin = length.saturating_sub(side + (count - 1) * pitch) / 2;
     // When the cell is smaller than the dot grid, nearby dots can share a pixel.
-    centered((end - start).max(1), side).map(|p| start.min(length - 1) + p)
+    let start = (margin + index * pitch).min(length - side);
+    [start, start + side]
 }

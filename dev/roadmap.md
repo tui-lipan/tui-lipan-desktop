@@ -37,7 +37,8 @@ The final `text` and `render` crates, fed by captured frames until the contract 
 
 - Cell metrics at any scale factor; font discovery, fallback, bold and italic faces.
 - Shaping on cells, emoji, Nerd Font fitting, all underline styles, strikethrough.
-- Built-in box drawing, blocks, braille, legacy computing and powerline glyphs.
+- Built-in box drawing, blocks, braille, legacy computing, Powerline and git graph glyphs. Done in
+  the text crate.
 - Bounded atlas; scene types; cell, glyph, decoration and cursor passes; damage.
 - Offscreen rendering to PNG, with reference scenes in CI on a software adapter.
 - Window example: a tui-lipan demo driven by `TestBackend`, live and interactive. Then rozi on a

@@ -21,7 +21,7 @@ pub(super) fn draw(mask: &mut Mask, cp: u32) {
     }
 }
 
-/// Draw a row-major bit pattern. Separated tiles leave a gap before each tile.
+/// Draw a row-major bit pattern. Separated tiles leave a margin around each tile.
 pub(super) fn mosaic(mask: &mut Mask, columns: u32, rows: u32, bits: u16, gap: u32) {
     for index in 0..columns * rows {
         if bits & (1 << index) != 0 {
@@ -35,5 +35,6 @@ pub(super) fn mosaic(mask: &mut Mask, columns: u32, rows: u32, bits: u16, gap: u
 fn tile(length: u32, index: u32, count: u32, gap: u32) -> [u32; 2] {
     let end = split(length, index + 1, count);
     let start = split(length, index, count);
-    [start + gap.min((end - start).saturating_sub(1)), end]
+    let inset = gap.min((end - start).saturating_sub(1) / 2);
+    [start + inset, end - inset]
 }
