@@ -1,13 +1,25 @@
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+#[cfg(unix)]
+use std::time::Duration;
 
 use crate::host::Waker;
 use crate::services::ServiceError;
 
 const MAX_URL_BYTES: usize = 8192;
+
+/// How long a Unix URL launcher is observed for immediate failure before reporting hand-off.
+///
+/// Misconfigured launchers (`xdg-open` exit codes 1–4, missing handler in `/usr/bin/open`) exit
+/// within milliseconds, whereas `xdg-open` may remain alive for the browser's entire lifetime.
+/// After this grace period, success is reported while a detached reaper thread still reaps it.
+#[cfg(unix)]
+const LAUNCHER_GRACE: Duration = Duration::from_millis(300);
 
 /// Monotonic identifier correlating a URL-open request with its completion event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,6 +108,8 @@ fn invalid_url(reason: &str) -> ServiceError {
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Launches validated URLs without a shell, never blocks the event loop, and reaps child processes.
+///
+/// No background threads exist until `open` is called.
 pub struct UrlOpener {
     next_id: AtomicU64,
     events_tx: mpsc::Sender<UrlEvent>,
@@ -124,7 +138,7 @@ impl UrlOpener {
     /// Validates `url` and launches the platform handler off-thread without a shell.
     ///
     /// Returns `Err(ServiceError::InvalidInput)` immediately if `url` is malformed.
-    /// Spawn or exit failures are delivered asynchronously as a `UrlEvent`.
+    /// Spawn or launch failures are delivered asynchronously as a `UrlEvent`.
     pub fn open(&self, url: &str) -> Result<UrlOpenId, ServiceError> {
         let valid = validate_url(url)?.to_owned();
         Ok(self.spawn_handler(valid, launch_platform_url))
@@ -173,19 +187,24 @@ impl UrlOpener {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn launch_platform_url(url: &str) -> Result<(), ServiceError> {
-    spawn_and_reap(OsStr::new("xdg-open"), url, true)
+    spawn_detached_and_reap(OsStr::new("xdg-open"), &[OsStr::new(url)], LAUNCHER_GRACE)
 }
 
 #[cfg(target_os = "macos")]
 fn launch_platform_url(url: &str) -> Result<(), ServiceError> {
-    spawn_and_reap(OsStr::new("/usr/bin/open"), url, true)
+    spawn_detached_and_reap(
+        OsStr::new("/usr/bin/open"),
+        &[OsStr::new(url)],
+        LAUNCHER_GRACE,
+    )
 }
 
 #[cfg(windows)]
 fn launch_platform_url(url: &str) -> Result<(), ServiceError> {
-    // Explorer hands off the validated URL without invoking cmd.exe or PowerShell;
-    // it routinely exits with status 1 even on success, so we reap it without failing on exit code.
-    spawn_and_reap(OsStr::new("explorer.exe"), url, false)
+    open::that_detached(url).map_err(|err| ServiceError::Failed {
+        service: "open URL",
+        detail: format!("ShellExecute failed: {err}"),
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -195,44 +214,75 @@ fn launch_platform_url(_url: &str) -> Result<(), ServiceError> {
     })
 }
 
-fn spawn_and_reap(program: &OsStr, url: &str, check_exit_status: bool) -> Result<(), ServiceError> {
+#[cfg(unix)]
+fn spawn_detached_and_reap(
+    program: &OsStr,
+    args: &[&OsStr],
+    grace: Duration,
+) -> Result<(), ServiceError> {
+    use std::os::unix::process::CommandExt as _;
+
     let mut command = Command::new(program);
     command
-        .arg(url)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+        .stderr(Stdio::null())
+        // Put the launcher in its own process group so Ctrl+C in a terminal that started our
+        // app does not deliver SIGINT to the browser it launches.
+        .process_group(0);
 
     let mut child = command.spawn().map_err(|err| ServiceError::Failed {
         service: "open URL",
         detail: format!("failed to launch {}: {err}", program.to_string_lossy()),
     })?;
 
-    let status = child.wait().map_err(|err| ServiceError::Failed {
-        service: "open URL",
-        detail: format!("failed to wait for {}: {err}", program.to_string_lossy()),
-    })?;
-
-    if check_exit_status && !status.success() {
+    let (status_tx, status_rx) = mpsc::channel();
+    if thread::Builder::new()
+        .name(String::from("url-reaper"))
+        .spawn(move || {
+            let _ = status_tx.send(child.wait());
+        })
+        .is_err()
+    {
         return Err(ServiceError::Failed {
             service: "open URL",
-            detail: format!("{} exited with {status}", program.to_string_lossy()),
+            detail: format!(
+                "could not spawn reaper thread for {}",
+                program.to_string_lossy()
+            ),
         });
     }
-    Ok(())
+
+    match status_rx.recv_timeout(grace) {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(ServiceError::Failed {
+            service: "open URL",
+            detail: format!("{} exited with {status}", program.to_string_lossy()),
+        }),
+        Ok(Err(err)) => Err(ServiceError::Failed {
+            service: "open URL",
+            detail: format!("failed to wait for {}: {err}", program.to_string_lossy()),
+        }),
+        // Still running after the grace period: treat as handed off to the browser while the
+        // detached reaper thread continues waiting independently of the window lifecycle.
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ServiceError::Failed {
+            service: "open URL",
+            detail: format!(
+                "reaper for {} exited unexpectedly",
+                program.to_string_lossy()
+            ),
+        }),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Condvar;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     #[test]
     fn validates_well_formed_urls_and_rejects_malformed_or_injectable_inputs() {
@@ -305,8 +355,9 @@ mod tests {
 
         // Pass shell metacharacters inside a valid URL to a non-shell binary (`true` / `false`).
         let url = String::from("https://example.com/?a=1&b=$(id);`uname`");
-        let ok_id =
-            opener.spawn_handler(url.clone(), |u| spawn_and_reap(OsStr::new("true"), u, true));
+        let ok_id = opener.spawn_handler(url.clone(), |u| {
+            spawn_detached_and_reap(OsStr::new("true"), &[OsStr::new(u)], LAUNCHER_GRACE)
+        });
         assert_eq!(
             wait_event(&opener),
             UrlEvent {
@@ -315,12 +366,36 @@ mod tests {
             }
         );
 
-        let fail_id = opener.spawn_handler(url, |u| spawn_and_reap(OsStr::new("false"), u, true));
+        let fail_id = opener.spawn_handler(url, |u| {
+            spawn_detached_and_reap(OsStr::new("false"), &[OsStr::new(u)], LAUNCHER_GRACE)
+        });
         let fail_event = wait_event(&opener);
         assert_eq!(fail_event.id, fail_id);
         assert!(matches!(
             fail_event.outcome,
             Err(ServiceError::Failed { .. })
         ));
+
+        // A long-lived launcher (like xdg-open waiting on a browser) reports success once it
+        // outlives the grace period, without blocking the outcome or window teardown.
+        let started = Instant::now();
+        let slow_id = opener.spawn_handler(String::from("0.25"), |duration| {
+            spawn_detached_and_reap(
+                OsStr::new("sleep"),
+                &[OsStr::new(duration)],
+                Duration::from_millis(30),
+            )
+        });
+        assert_eq!(
+            wait_event(&opener),
+            UrlEvent {
+                id: slow_id,
+                outcome: Ok(()),
+            }
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "long-lived launcher should report success at grace deadline, not wait for exit"
+        );
     }
 }

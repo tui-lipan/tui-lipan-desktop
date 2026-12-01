@@ -24,6 +24,7 @@ objc2-foundation.workspace = true
 objc2-user-notifications.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+open.workspace = true
 windows.workspace = true
 
 [lints]

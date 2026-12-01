@@ -16,7 +16,7 @@ Supported operating systems, display servers and native window services.
 | Primary selection | Wayland (`data-control` v2+) and X11 | Unsupported | Unsupported |
 | Drag and drop (files) | X11 only (Wayland unsupported) | Supported | Supported |
 | Drag and drop (text) | Unsupported | Unsupported | Unsupported |
-| Open URL | `xdg-open` (no shell) | `/usr/bin/open` (no shell) | `explorer.exe` (no shell) |
+| Open URL | `xdg-open` (no shell) | `/usr/bin/open` (no shell) | `ShellExecuteExW` (no shell) |
 | Desktop notifications | Freedesktop D-Bus (`org.freedesktop.Notifications`) | `UNUserNotificationCenter` (app bundle required) | Windows Toast (`ToastNotificationManager`) |
 
 Wayland clipboard access currently requires a compositor exposing `zwlr_data_control_manager_v1`
