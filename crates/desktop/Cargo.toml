@@ -9,9 +9,13 @@ publish.workspace = true
 
 [dependencies]
 tui-lipan.workspace = true
+unicode-width = "0.2"
 tui-lipan-desktop-text.workspace = true
 tui-lipan-desktop-render.workspace = true
 tui-lipan-desktop-window.workspace = true
+
+[dev-dependencies]
+thiserror = "2"
 
 [lints]
 workspace = true

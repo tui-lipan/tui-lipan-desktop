@@ -41,8 +41,9 @@ The final `text` and `render` crates, fed by captured frames until the contract 
   the text crate.
 - Bounded atlas; scene types; cell, glyph, decoration and cursor passes; damage.
 - Offscreen rendering to PNG, with reference scenes in CI on a software adapter.
-- Window example: a tui-lipan demo driven by `TestBackend`, live and interactive. Then rozi on a
-  throwaway branch, mounting `AppRoot` in `TestBackend`. The example goes away in milestone 4.
+- The interactive [renderer demo](../docs/getting-started.md) runs in a window, in a terminal,
+  and offscreen. The example goes away in milestone 4.
+- Mount rozi's `AppRoot` in `TestBackend` on a throwaway branch.
 - Side-by-side captures with Ghostty for gate A.
 
 ## 2. Presentation contract

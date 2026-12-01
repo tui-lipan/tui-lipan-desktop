@@ -3378,10 +3378,12 @@ dependencies = [
 name = "tui-lipan-desktop"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.21",
  "tui-lipan",
  "tui-lipan-desktop-render",
  "tui-lipan-desktop-text",
  "tui-lipan-desktop-window",
+ "unicode-width",
 ]
 
 [[package]]

@@ -49,8 +49,8 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
   only to track modifiers. There is no preedit event.
 - `render` paints into one `ratatui::Frame` in painter's order, overlays last. Nothing keeps the cells
   an overlay covers.
-- A UI frame has one underline flag per cell; capture reports `Single` for all of them. The terminal
-  engines know double, curly, dotted and dashed.
+- A UI frame has one underline flag per cell. Capture reports `Single` for those cells and drops
+  ratatui's hidden-text modifier. Terminal engine captures retain all five underline styles.
 - `DesiredScene` is staged in thread-locals, and more than 512 regions switches Kitty rendering to
   composition. A scene is committed only after a successful flush.
 - Image occlusions, backdrops and several style scopes are thread-local guards around `render`.
@@ -63,11 +63,14 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 `set_viewport`, `pump`, `advance`, `render`, `capture_frame`. Limits:
 
 - The public constructors use a controlled clock: call `advance` with real elapsed time.
-- No public waker: poll `pump`. So idle and wakeup numbers mean nothing.
+- No public waker for background commands. The renderer demo only pumps on host events and its
+  animation deadline. A general app with background commands would need to poll `pump`.
 - `capture_frame` repaints everything and allocates a `String` per cell.
 - Blink, spinner and image cycles of the live runner do not run, and framework side effects such as
   clipboard writes are not all applied.
 - The cells under a visible `CapturedImage` hold half blocks; use its `underlying_cells`.
+- `CaptureScene` owns the native row diff and font cache. It converts at draw time, so damage
+  is relative to the last scene submitted to the renderer.
 
 ## Dependency facts
 

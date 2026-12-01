@@ -24,12 +24,20 @@ For a deterministic image of the application's cells, without any host's pixels,
 
 ## Native window
 
-The running window's capture is a milestone 4 item. Add its commands here in the commit that lands
-them, after running them.
+Run the renderer demo's offscreen mode for a PNG of an exact grid:
 
-Offscreen, `Renderer::offscreen` draws a scene and `Renderer::pixels` reads it; `Pixels::to_png`
-makes the file. `Renderer::pixels` also reads what a window's renderer last drew. Adapters differ by
-at most 1 per channel (lavapipe against RADV).
+```bash
+cargo run --example render_demo -- --offscreen captures/demo.png --grid 80x36 \
+  --font-family "JetBrainsMono Nerd Font" --font-size 16 --scale 1.25
+```
+
+Add `--light` for the light theme. Run the same demo in Ghostty with
+`target/debug/examples/render_demo --terminal` and size the terminal to the same grid.
+Unset `NO_COLOR` for the terminal run if it is inherited.
+
+`Renderer::offscreen` draws a scene, `Renderer::pixels` reads it, and `Pixels::to_png`
+makes the file. `Renderer::pixels` also reads what a window's renderer last drew. Adapters differ
+by at most 1 per channel (lavapipe against RADV).
 
 ## Reference scenes
 
@@ -43,7 +51,11 @@ every one. Rewriting needs a software adapter (Arch: `vulkan-swrast`, Debian:
 
 A headless sway shows real windows without touching the user's: an own `XDG_RUNTIME_DIR` and
 `XDG_CONFIG_HOME`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK` unset, `WLR_BACKENDS=headless`,
-`WLR_LIBINPUT_NO_DEVICES=1`. Then `swaymsg` resizes windows and `grim` captures them.
+`WLR_LIBINPUT_NO_DEVICES=1`. Launch `target/debug/examples/render_demo` with that compositor's
+`XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`. Get the window's rectangle from
+`swaymsg -s "$socket" -t get_tree` and capture it with
+`grim -g 'X,Y WIDTHxHEIGHT' captures/window.png`. Use the default GPU selection there. A headless
+Sway output using pixman can reject Vulkan window surfaces.
 
 ## Built-in glyphs
 

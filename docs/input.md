@@ -1,10 +1,8 @@
 # Input
 
-How keyboard, mouse, input methods, clipboard and drag and drop reach an application in a native
-window.
+The native renderer demo forwards keys, repeats, clicks, drags and scrolling to tui-lipan.
+The window host supplies the logical key, physical key and modifiers. It keeps both scroll
+axes in the platform's units and can report the pointer's position within a cell.
 
-Not available yet.
-
-The milestone 1 window demo forwards keys, repeats, clicks, drags and scrolling to tui-lipan.
-The window host keeps physical key data, pixel scroll deltas and pointer offsets within cells
-for runtimes that can use them.
+The demo sends vertical wheel steps to tui-lipan. With a precision touchpad, it accumulates
+pixel movement until it crosses a cell height.

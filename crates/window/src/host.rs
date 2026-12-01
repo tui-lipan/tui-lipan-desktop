@@ -75,6 +75,15 @@ pub enum Schedule {
     Exit,
 }
 
+/// Result of a redraw request.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DrawStatus {
+    #[default]
+    Complete,
+    /// The surface is temporarily busy. Retry on this deadline.
+    RetryAt(Instant),
+}
+
 /// Callbacks for a one-window host. All callbacks run on the event-loop thread.
 pub trait WindowApp {
     type Error: Error + 'static;
@@ -87,8 +96,12 @@ pub trait WindowApp {
     /// Advance application state and request drawing only when there is damage.
     fn update(&mut self, update: Update<'_>) -> Result<Schedule, Self::Error>;
 
-    /// Draw the current state, including on an OS redraw request after an expose.
-    fn draw(&mut self, viewport: Viewport) -> Result<(), Self::Error>;
+    /// Draw the current state. Call `before_present` immediately before presenting it.
+    fn draw(
+        &mut self,
+        viewport: Viewport,
+        before_present: impl FnOnce(),
+    ) -> Result<DrawStatus, Self::Error>;
 }
 
 #[derive(Debug, Error)]
@@ -130,6 +143,7 @@ struct OpenWindow {
     input: Vec<Input>,
     motion: Option<Input>,
     deadline: Option<Instant>,
+    retry: Option<Instant>,
     update_pending: bool,
     redraw_pending: bool,
     occluded: bool,
@@ -148,6 +162,7 @@ impl OpenWindow {
             input: Vec::new(),
             motion: None,
             deadline: None,
+            retry: None,
             update_pending: true,
             redraw_pending: true,
             occluded: false,
@@ -320,14 +335,16 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
         if event_loop.exiting() {
             return;
         }
+        let retry = window
+            .retry
+            .filter(|retry| window.can_draw() && *retry > Instant::now());
+        window.redraw_pending |= window.retry.is_some() && retry.is_none();
+        window.retry = retry;
         if window.redraw_pending && window.can_draw() {
             window.window.request_redraw();
         }
-        event_loop.set_control_flow(
-            window
-                .deadline
-                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-        );
+        let deadline = window.deadline.into_iter().chain(window.retry).min();
+        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -339,7 +356,10 @@ fn draw<A: WindowApp>(
     window.prepare(app, event_loop)?;
     if window.can_draw() && !event_loop.exiting() {
         window.redraw_pending = false;
-        app.draw(window.viewport)?;
+        window.retry = match app.draw(window.viewport, || window.window.pre_present_notify())? {
+            DrawStatus::Complete => None,
+            DrawStatus::RetryAt(deadline) => Some(deadline),
+        };
     }
     Ok(())
 }
