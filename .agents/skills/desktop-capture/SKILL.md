@@ -24,8 +24,26 @@ For a deterministic image of the application's cells, without any host's pixels,
 
 ## Native window
 
-The renderer's offscreen capture and the running window's capture are milestone 1 and 4 items. Add
-their commands here in the commit that lands them, after running them.
+The running window's capture is a milestone 4 item. Add its commands here in the commit that lands
+them, after running them.
+
+Offscreen, `Renderer::offscreen` draws a scene and `Renderer::pixels` reads it; `Pixels::to_png`
+makes the file. `Renderer::pixels` also reads what a window's renderer last drew. Adapters differ by
+at most 1 per channel (lavapipe against RADV).
+
+## Reference scenes
+
+`crates/render/tests/references/` holds lavapipe's images. After an intended change, rewrite them
+with `UPDATE_REFERENCES=1 cargo test -p tui-lipan-desktop-render --test references` and look at
+every one. Rewriting needs a software adapter (Arch: `vulkan-swrast`, Debian:
+`mesa-vulkan-drivers`). Without root, unpack that package anywhere, write an ICD file whose
+`library_path` is the absolute path of its `libvulkan_lvp.so`, and set `VK_DRIVER_FILES` to it.
+
+## Presenting without a desktop
+
+A headless sway shows real windows without touching the user's: an own `XDG_RUNTIME_DIR` and
+`XDG_CONFIG_HOME`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK` unset, `WLR_BACKENDS=headless`,
+`WLR_LIBINPUT_NO_DEVICES=1`. Then `swaymsg` resizes windows and `grim` captures them.
 
 ## Built-in glyphs
 

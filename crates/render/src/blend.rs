@@ -1,0 +1,100 @@
+//! The color space everything is blended in.
+//!
+//! Blending happens in linear light: targets are sRGB encoded, so the GPU decodes what is there,
+//! blends and encodes the result. Coverage (glyph masks, the curly underline) is corrected first, so
+//! that text weighs what it would if blended in encoded sRGB. This is Ghostty's `linear-corrected`,
+//! its default on Linux, and `corrected` in `cells.wgsl` is the same formula. The other platforms
+//! use it too, so text weighs the same everywhere.
+//!
+//! The correction needs to know what the text is drawn over: the background of the glyph's first
+//! cell, down through the surfaces below.
+
+use crate::{
+    area::Area,
+    layout,
+    scene::{Rgba, Scene},
+};
+
+/// A color being composited, in linear light. Always opaque.
+#[derive(Debug, Clone, Copy)]
+struct Linear([f32; 3]);
+
+impl Linear {
+    fn new(color: Rgba) -> Self {
+        let [red, green, blue, _] = color.0;
+        Self([red, green, blue].map(|channel| {
+            let value = f32::from(channel) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }))
+    }
+
+    fn under(self, color: Rgba, opacity: f32) -> Self {
+        let alpha = f32::from(color.0[3]) / 255.0 * opacity;
+        let over = Self::new(color).0;
+        Self([0, 1, 2].map(|index| over[index] * alpha + self.0[index] * (1.0 - alpha)))
+    }
+
+    fn encode(self) -> Rgba {
+        let [red, green, blue] = self.0.map(|value| {
+            let value = if value <= 0.003_130_8 {
+                value * 12.92
+            } else {
+                value.powf(1.0 / 2.4) * 1.055 - 0.055
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a float cast saturates"
+            )]
+            let byte = (value * 255.0).round() as u8;
+            byte
+        });
+        Rgba([red, green, blue, u8::MAX])
+    }
+}
+
+/// `top` over an opaque `bottom`.
+pub(crate) fn over(bottom: Rgba, top: Rgba) -> Rgba {
+    match top.0[3] {
+        0 => bottom,
+        u8::MAX => top,
+        _ => Linear::new(bottom).under(top, 1.0).encode(),
+    }
+}
+
+/// What text in a cell of `scene.surfaces[surface]` is drawn over.
+pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16) -> Rgba {
+    let Some(top) = scene.surfaces.get(surface) else {
+        return scene.background;
+    };
+    let own = top.rows.get(row).and_then(|row| row.background(column));
+    if let Some(color) = own
+        && color.0[3] == u8::MAX
+    {
+        return color;
+    }
+    let cell = layout::cells(
+        top,
+        row,
+        &(column..column.saturating_add(1)),
+        &scene.metrics,
+    );
+    let x = i32::midpoint(cell.left, cell.right);
+    let y = i32::midpoint(cell.top, cell.bottom);
+    let mut below = Linear::new(scene.background);
+    for surface in scene.surfaces.iter().take(surface) {
+        if !Area::from(surface.clip).contains(x, y) {
+            continue;
+        }
+        let covering = layout::cell_at(surface, x, y, &scene.metrics)
+            .and_then(|(row, column)| surface.rows.get(row)?.background(column));
+        if let Some(color) = covering {
+            below = below.under(color, layout::opacity(surface));
+        }
+    }
+    own.map_or(below, |color| below.under(color, 1.0)).encode()
+}

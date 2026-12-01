@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 tui-lipan-desktop-text.workspace = true
+png.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
 wgpu.workspace = true
 
 [lints]

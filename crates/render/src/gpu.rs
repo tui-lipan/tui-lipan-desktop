@@ -1,0 +1,582 @@
+//! The device and everything that lives and dies with it.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tui_lipan_desktop_text::{CellMetrics, PixelSize};
+
+use crate::{
+    error::RenderError,
+    glyphs::{Budget, Glyphs},
+    quads::{ATTRIBUTES, STRIDE},
+};
+
+/// What scenes are drawn into: encoded sRGB, blended in linear light. See `blend.rs`.
+const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// A surface drawn on its own, linear and premultiplied. Half floats keep faint edges smooth.
+const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Which GPU to draw with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdapterChoice {
+    /// The system's first choice. `WGPU_BACKEND` narrows it down.
+    #[default]
+    System,
+    /// A CPU implementation, such as lavapipe or WARP.
+    Software,
+}
+
+/// The GPU being drawn with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub driver: String,
+    pub backend: String,
+    pub software: bool,
+}
+
+/// What the device reported since it was last asked. Callbacks may run on any thread.
+#[derive(Debug, Default)]
+struct Faults {
+    lost: Option<String>,
+    error: Option<RenderError>,
+}
+
+type SharedFaults = Arc<Mutex<Faults>>;
+
+fn lock(faults: &SharedFaults) -> MutexGuard<'_, Faults> {
+    faults.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct Gpu {
+    pub(crate) adapter: wgpu::Adapter,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) glyphs: Glyphs,
+    pub(crate) target: Option<Target>,
+    faults: SharedFaults,
+    pipelines: Pipelines,
+    frame: wgpu::Buffer,
+    frame_bindings: wgpu::BindGroup,
+    layer: Option<Layer>,
+    quads: wgpu::Buffer,
+}
+
+/// The finished scene, kept between frames.
+pub(crate) struct Target {
+    pub(crate) size: PixelSize,
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+}
+
+struct Layer {
+    view: wgpu::TextureView,
+    bindings: wgpu::BindGroup,
+}
+
+struct Pipelines {
+    frame_layout: wgpu::BindGroupLayout,
+    layer_layout: wgpu::BindGroupLayout,
+    target: wgpu::RenderPipeline,
+    layer: wgpu::RenderPipeline,
+    composite: wgpu::RenderPipeline,
+}
+
+/// Where a pass draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Into {
+    Target,
+    /// A surface with its own opacity, until it is composited.
+    Layer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Draw {
+    Cells,
+    Composite,
+}
+
+/// Quads drawn one after another into one target.
+#[derive(Debug)]
+pub(crate) struct Pass {
+    pub(crate) into: Into,
+    /// Starts transparent instead of with what is there.
+    pub(crate) clear: bool,
+    pub(crate) draws: Vec<(Draw, std::ops::Range<u32>)>,
+}
+
+impl Gpu {
+    pub(crate) fn new(
+        instance: &wgpu::Instance,
+        choice: AdapterChoice,
+        surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<Self, RenderError> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            // The loader's order knows which GPU the display hangs off; a preference does not.
+            power_preference: wgpu::PowerPreference::None,
+            force_fallback_adapter: choice == AdapterChoice::Software,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|error| RenderError::NoAdapter(error.to_string()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("tui-lipan-desktop"),
+            required_limits:
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .map_err(|error| RenderError::NoDevice(error.to_string()))?;
+
+        let faults = SharedFaults::default();
+        let seen = Arc::clone(&faults);
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            let error = match error {
+                wgpu::Error::OutOfMemory { .. } => RenderError::OutOfMemory,
+                error => RenderError::Internal(error.to_string()),
+            };
+            // The first error is the cause of the others.
+            lock(&seen).error.get_or_insert(error);
+        }));
+        let seen = Arc::clone(&faults);
+        device.set_device_lost_callback(move |reason, message| {
+            lock(&seen).lost = Some(format!("{reason:?}: {message}"));
+        });
+
+        let pipelines = Pipelines::new(&device);
+        let frame = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let glyphs = Glyphs::new(&device, Budget::DEFAULT);
+        let frame_bindings = pipelines.bind_frame(&device, &frame, &glyphs);
+        let quads = quad_buffer(&device, 1024 * STRIDE);
+        let gpu = Self {
+            adapter,
+            device,
+            queue,
+            glyphs,
+            target: None,
+            faults,
+            pipelines,
+            frame,
+            frame_bindings,
+            layer: None,
+            quads,
+        };
+        gpu.check()?;
+        Ok(gpu)
+    }
+
+    pub(crate) fn info(&self) -> AdapterInfo {
+        let info = self.adapter.get_info();
+        AdapterInfo {
+            name: info.name,
+            driver: format!("{} {}", info.driver, info.driver_info),
+            backend: info.backend.to_string(),
+            software: info.device_type == wgpu::DeviceType::Cpu,
+        }
+    }
+
+    /// Reports what went wrong since the last check.
+    pub(crate) fn check(&self) -> Result<(), RenderError> {
+        // Runs pending callbacks. A failed poll is a lost device, which the callback reports.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let mut faults = lock(&self.faults);
+        if let Some(reason) = faults.lost.take() {
+            return Err(RenderError::DeviceLost(reason));
+        }
+        faults.error.take().map_or(Ok(()), Err)
+    }
+
+    /// Makes the target fit the scene. Returns whether it starts over.
+    pub(crate) fn resize(&mut self, size: PixelSize) -> Result<bool, RenderError> {
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.size == size)
+        {
+            return Ok(false);
+        }
+        let max = self.device.limits().max_texture_dimension_2d;
+        if size.width > max || size.height > max {
+            return Err(RenderError::TooLarge { size, max });
+        }
+        // Freed first, so a resize never needs room for both.
+        self.target = None;
+        self.layer = None;
+        let texture = self.device.create_texture(&texture_descriptor(
+            "target",
+            size,
+            TARGET_FORMAT,
+            wgpu::TextureUsages::COPY_SRC,
+        ));
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.target = Some(Target {
+            size,
+            texture,
+            view,
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn begin_frame(&mut self, size: PixelSize, metrics: &CellMetrics) {
+        if self.glyphs.fit(&self.device, metrics) {
+            self.bind();
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "texture sizes and cells are far below 2^24"
+        )]
+        let values = [
+            size.width as f32,
+            size.height as f32,
+            metrics.cell.width as f32,
+            0.0,
+        ];
+        let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_ne_bytes).collect();
+        self.queue.write_buffer(&self.frame, 0, &bytes);
+        self.glyphs.begin();
+    }
+
+    /// Draws a batch. Later batches of the same frame draw over it.
+    pub(crate) fn submit(&mut self, quads: &[u8], passes: &[Pass]) {
+        if self.glyphs.upload(&self.device, &self.queue) {
+            self.bind();
+        }
+        let needed = quads.len() as u64;
+        if needed > self.quads.size() {
+            self.quads = quad_buffer(&self.device, needed.next_power_of_two());
+        }
+        self.queue.write_buffer(&self.quads, 0, quads);
+        if passes.iter().any(|pass| pass.into == Into::Layer) && self.layer.is_none() {
+            self.layer = self
+                .target
+                .as_ref()
+                .map(|target| self.new_layer(target.size));
+        }
+        let Some(target) = &self.target else {
+            return;
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("scene"),
+            });
+        for pass in passes {
+            let (view, cells) = match (pass.into, &self.layer) {
+                (Into::Target, _) => (&target.view, &self.pipelines.target),
+                (Into::Layer, Some(layer)) => (&layer.view, &self.pipelines.layer),
+                (Into::Layer, None) => continue,
+            };
+            let load = if pass.clear {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let mut commands = begin_pass(&mut encoder, view, load);
+            commands.set_bind_group(0, &self.frame_bindings, &[]);
+            commands.set_vertex_buffer(0, self.quads.slice(..));
+            for (draw, range) in &pass.draws {
+                match (draw, &self.layer) {
+                    (Draw::Cells, _) => commands.set_pipeline(cells),
+                    (Draw::Composite, Some(layer)) => {
+                        commands.set_pipeline(&self.pipelines.composite);
+                        commands.set_bind_group(1, &layer.bindings, &[]);
+                    }
+                    (Draw::Composite, None) => continue,
+                }
+                commands.draw(0..4, range.clone());
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Frees the layer target once nothing on screen needs it.
+    pub(crate) fn drop_layer(&mut self) {
+        self.layer = None;
+    }
+
+    fn bind(&mut self) {
+        self.frame_bindings = (self.pipelines).bind_frame(&self.device, &self.frame, &self.glyphs);
+    }
+
+    fn new_layer(&self, size: PixelSize) -> Layer {
+        let texture = self.device.create_texture(&texture_descriptor(
+            "layer",
+            size,
+            LAYER_FORMAT,
+            wgpu::TextureUsages::empty(),
+        ));
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bindings = bind_texture(&self.device, &self.pipelines.layer_layout, &view);
+        Layer { view, bindings }
+    }
+}
+
+impl Pipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("frame"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1, wgpu::TextureViewDimension::D2Array),
+                texture_entry(2, wgpu::TextureViewDimension::D2Array),
+            ],
+        });
+        let layer_layout = texture_layout(device);
+        let cells_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cells"),
+            bind_group_layouts: &[Some(&frame_layout)],
+            immediate_size: 0,
+        });
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&layer_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |layout, entry, format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vertex"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: STRIDE,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &ATTRIBUTES,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            target: pipeline(&cells_layout, "fragment", TARGET_FORMAT),
+            layer: pipeline(&cells_layout, "fragment", LAYER_FORMAT),
+            composite: pipeline(&composite_layout, "composite", TARGET_FORMAT),
+            frame_layout,
+            layer_layout,
+        }
+    }
+
+    fn bind_frame(
+        &self,
+        device: &wgpu::Device,
+        frame: &wgpu::Buffer,
+        glyphs: &Glyphs,
+    ) -> wgpu::BindGroup {
+        let [masks, colors] = glyphs.views();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame"),
+            layout: &self.frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(masks),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(colors),
+                },
+            ],
+        })
+    }
+}
+
+/// Copies the target into a window's textures.
+pub(crate) struct Presenter {
+    format: wgpu::TextureFormat,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl Presenter {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::include_wgsl!("present.wgsl"));
+        let layout = texture_layout(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("present"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let encode = if format.is_srgb() { 0.0 } else { 1.0 };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vertex"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fragment"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("ENCODE", encode)],
+                    ..Default::default()
+                },
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            format,
+            layout,
+            pipeline,
+        }
+    }
+
+    pub(crate) fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    pub(crate) fn copy(&self, gpu: &Gpu, target: &Target, to: &wgpu::Texture) {
+        let view = to.create_view(&wgpu::TextureViewDescriptor::default());
+        let bindings = bind_texture(&gpu.device, &self.layout, &target.view);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("present"),
+            });
+        {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            let mut commands = begin_pass(&mut encoder, &view, clear);
+            commands.set_pipeline(&self.pipeline);
+            commands.set_bind_group(0, &bindings, &[]);
+            commands.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()]);
+    }
+}
+
+fn begin_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+fn texture_descriptor(
+    label: &'static str,
+    size: PixelSize,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: usage
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    }
+}
+
+fn texture_entry(
+    binding: u32,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("texture"),
+        entries: &[texture_entry(0, wgpu::TextureViewDimension::D2)],
+    })
+}
+
+fn bind_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("texture"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        }],
+    })
+}
+
+fn quad_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("quads"),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}

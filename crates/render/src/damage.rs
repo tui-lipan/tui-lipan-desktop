@@ -1,0 +1,340 @@
+//! Which pixels a scene changes, given the scene before it.
+//!
+//! Damage arrives as rows, but a row's ink reaches outside its cells, so what is tracked is the area
+//! each row actually drew. The damaged pixels are where it drew before and where it draws now.
+
+use tui_lipan_desktop_text::{CellMetrics, PixelOffset, PixelSize};
+
+use crate::{
+    area::Area,
+    layout::{self, Extent},
+    scene::{Cursor, Damage, Glyph, Rgba, Row, Scene, Surface, SurfaceId},
+};
+
+/// Past this many separate areas, one that covers them all is cheaper.
+const MAX_AREAS: usize = 16;
+
+/// Areas to redraw. They never overlap, so nothing is blended twice.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Region {
+    areas: Vec<Area>,
+}
+
+impl Region {
+    pub(crate) fn areas(&self) -> &[Area] {
+        &self.areas
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.areas.is_empty()
+    }
+
+    fn add(&mut self, mut area: Area) {
+        if area.is_empty() {
+            return;
+        }
+        // A merged area can reach others, so look again until it reaches none.
+        while let Some(index) = self.areas.iter().position(|other| other.intersects(area)) {
+            area = area.union(self.areas.swap_remove(index));
+        }
+        self.areas.push(area);
+        if self.areas.len() > MAX_AREAS {
+            let all = self.areas.drain(..).fold(Area::default(), Area::union);
+            self.areas.push(all);
+        }
+    }
+
+    fn intersects(&self, area: Area) -> bool {
+        self.areas.iter().any(|other| other.intersects(area))
+    }
+}
+
+/// What the retained target shows.
+#[derive(Debug)]
+pub(crate) struct Tracker {
+    shown: Option<Shown>,
+}
+
+#[derive(Debug)]
+struct Shown {
+    size: PixelSize,
+    metrics: CellMetrics,
+    background: Rgba,
+    surfaces: Vec<ShownSurface>,
+    cursor: Option<(Cursor, Area)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ShownSurface {
+    id: SurfaceId,
+    geometry: Geometry,
+    /// What each row drew, in window pixels.
+    pub(crate) rows: Vec<Area>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Geometry {
+    origin: PixelOffset,
+    clip: Area,
+    opacity: f32,
+    columns: u16,
+    rows: usize,
+}
+
+impl Geometry {
+    fn of(surface: &Surface) -> Self {
+        Self {
+            origin: layout::origin(surface),
+            clip: surface.clip.into(),
+            opacity: layout::opacity(surface),
+            columns: surface.columns,
+            rows: surface.rows.len(),
+        }
+    }
+}
+
+impl Tracker {
+    pub(crate) fn new() -> Self {
+        Self { shown: None }
+    }
+
+    /// Forgets what is shown: the next scene is drawn in full.
+    pub(crate) fn reset(&mut self) {
+        self.shown = None;
+    }
+
+    /// The areas the rows of each surface drew, in scene order.
+    pub(crate) fn surfaces(&self) -> &[ShownSurface] {
+        self.shown.as_ref().map_or(&[], |shown| &shown.surfaces)
+    }
+
+    /// Takes `scene` as shown and returns what must be redrawn for that to be true.
+    pub(crate) fn advance(
+        &mut self,
+        scene: &Scene,
+        extent: &mut dyn FnMut(&Glyph) -> Option<Extent>,
+    ) -> Region {
+        let window = Area::of_size(scene.size);
+        let previous = self.shown.take().filter(|shown| {
+            shown.size == scene.size
+                && shown.metrics == scene.metrics
+                && shown.background == scene.background
+                && same_stacking(&shown.surfaces, &scene.surfaces)
+        });
+        let full = previous.is_none();
+        let (mut old_surfaces, old_cursor) = previous
+            .map(|shown| (shown.surfaces, shown.cursor))
+            .unwrap_or_default();
+
+        let mut region = Region::default();
+        let mut surfaces = Vec::with_capacity(scene.surfaces.len());
+        for surface in &scene.surfaces {
+            let geometry = Geometry::of(surface);
+            let bounds = window.intersect(geometry.clip);
+            let mut measure = |index: usize, row: &Row| {
+                layout::row_area(surface, index, row, &scene.metrics, extent).intersect(bounds)
+            };
+            let old = old_surfaces
+                .iter()
+                .position(|old| old.id == surface.id)
+                .map(|index| old_surfaces.swap_remove(index));
+            let rows = match old {
+                Some(old) if old.geometry == geometry => {
+                    let mut rows = old.rows;
+                    let mut redraw = |index: usize| {
+                        if let (Some(area), Some(row)) =
+                            (rows.get_mut(index), surface.rows.get(index))
+                        {
+                            region.add(*area);
+                            *area = measure(index, row);
+                            region.add(*area);
+                        }
+                    };
+                    match &surface.damage {
+                        Damage::None => {}
+                        Damage::Rows(changed) => {
+                            for row in changed {
+                                redraw(usize::from(*row));
+                            }
+                        }
+                        Damage::Full => {
+                            for row in 0..surface.rows.len() {
+                                redraw(row);
+                            }
+                        }
+                    }
+                    rows
+                }
+                old => {
+                    let rows: Vec<Area> = (surface.rows.iter().enumerate())
+                        .map(|(index, row)| measure(index, row))
+                        .collect();
+                    let gone = old.into_iter().flat_map(|old| old.rows);
+                    gone.chain(rows.iter().copied())
+                        .for_each(|area| region.add(area));
+                    rows
+                }
+            };
+            surfaces.push(ShownSurface {
+                id: surface.id,
+                geometry,
+                rows,
+            });
+        }
+        for area in old_surfaces.into_iter().flat_map(|old| old.rows) {
+            region.add(area);
+        }
+
+        let cursor = scene.cursor.clone().and_then(|cursor| {
+            let surface = scene.surfaces.iter().find(|s| s.id == cursor.surface)?;
+            let area = layout::cells(
+                surface,
+                usize::from(cursor.row),
+                &cursor.columns,
+                &scene.metrics,
+            );
+            let area = area.intersect(window).intersect(surface.clip.into());
+            Some((cursor, area))
+        });
+        if cursor != old_cursor {
+            for (_, area) in old_cursor.iter().chain(&cursor) {
+                region.add(*area);
+            }
+        }
+
+        if full {
+            region = Region::default();
+            region.add(window);
+        } else {
+            add_text_over_changes(&mut region, scene, &surfaces);
+        }
+        self.shown = Some(Shown {
+            size: scene.size,
+            metrics: scene.metrics,
+            background: scene.background,
+            surfaces,
+            cursor,
+        });
+        region
+    }
+}
+
+/// Text on a cell without an opaque background is blended for whatever background is below (see
+/// [`crate::blend`]), so it changes with it, including the ink outside the changed cells.
+fn add_text_over_changes(region: &mut Region, scene: &Scene, surfaces: &[ShownSurface]) {
+    let mut affected = Vec::new();
+    for (surface, shown) in scene.surfaces.iter().zip(surfaces).skip(1) {
+        for (index, (row, ink)) in surface.rows.iter().zip(&shown.rows).enumerate() {
+            let cells = layout::cells(surface, index, &(0..surface.columns), &scene.metrics);
+            if region.intersects(cells.intersect(shown.geometry.clip))
+                && !layout::covers_glyphs(row)
+            {
+                affected.push(*ink);
+            }
+        }
+    }
+    for area in affected {
+        region.add(area);
+    }
+}
+
+fn same_stacking(old: &[ShownSurface], new: &[Surface]) -> bool {
+    let kept = |id: &SurfaceId| new.iter().any(|surface| surface.id == *id);
+    let known = |id: &SurfaceId| old.iter().any(|surface| surface.id == *id);
+    old.iter()
+        .map(|surface| surface.id)
+        .filter(kept)
+        .eq(new.iter().map(|surface| surface.id).filter(known))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use super::*;
+    use crate::scene::{BackgroundRun, CursorShape, PixelPoint};
+
+    const COLOR: Rgba = Rgba([1, 2, 3, 255]);
+
+    fn row(columns: Range<u16>) -> Row {
+        Row {
+            backgrounds: vec![BackgroundRun {
+                columns,
+                color: COLOR,
+            }],
+            ..Row::default()
+        }
+    }
+
+    fn area(left: i32, top: i32, right: i32, bottom: i32) -> Area {
+        Area {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// A partial redraw that covers too much still looks right, so the areas are checked here.
+    #[test]
+    fn only_what_changed_is_redrawn() {
+        let size = PixelSize {
+            width: 100,
+            height: 100,
+        };
+        let cursor = |column| {
+            Some(Cursor {
+                surface: SurfaceId(1),
+                row: 4,
+                columns: column..column + 1,
+                shape: CursorShape::Bar,
+                color: COLOR,
+            })
+        };
+        let mut scene = Scene {
+            size,
+            metrics: CellMetrics {
+                cell: PixelSize {
+                    width: 10,
+                    height: 20,
+                },
+                baseline: 15,
+                underline_position: 17,
+                underline_thickness: 1,
+                strikethrough_position: 10,
+                strikethrough_thickness: 1,
+                box_thickness: 1,
+            },
+            background: COLOR,
+            surfaces: vec![Surface {
+                id: SurfaceId(1),
+                origin: PixelPoint::default(),
+                clip: tui_lipan_desktop_text::PixelRect {
+                    origin: PixelOffset::default(),
+                    size,
+                },
+                opacity: 1.0,
+                columns: 10,
+                rows: vec![row(0..10); 5],
+                damage: Damage::None,
+            }],
+            cursor: cursor(2),
+        };
+        let mut tracker = Tracker::new();
+        let full = tracker.advance(&scene, &mut |_| None);
+        assert_eq!(full.areas(), [area(0, 0, 100, 100)]);
+
+        assert!(tracker.advance(&scene, &mut |_| None).is_empty());
+
+        scene.surfaces[0].rows[1] = row(0..3);
+        scene.surfaces[0].damage = Damage::Rows(vec![1]);
+        scene.cursor = cursor(7);
+        let region = tracker.advance(&scene, &mut |_| None);
+        let expected = [
+            area(0, 20, 100, 40),
+            area(20, 80, 30, 100),
+            area(70, 80, 80, 100),
+        ];
+        assert_eq!(region.areas(), expected);
+    }
+}

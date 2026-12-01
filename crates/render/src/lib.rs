@@ -1,3 +1,30 @@
 //! Draws a scene of cell surfaces, images and a cursor with wgpu.
 //!
-//! Draws into any surface target it is given. It never sees a window event or a tui-lipan type.
+//! Draws into any window handle it is given, or offscreen. It never sees a window event or a
+//! tui-lipan type.
+
+mod area;
+mod blend;
+mod damage;
+mod error;
+mod glyphs;
+mod gpu;
+mod layout;
+mod paint;
+mod pixels;
+mod quads;
+mod renderer;
+mod scene;
+mod window;
+
+#[cfg(test)]
+extern crate self as tui_lipan_desktop_render;
+
+pub use error::RenderError;
+pub use gpu::{AdapterChoice, AdapterInfo};
+pub use pixels::Pixels;
+pub use renderer::{Outcome, Renderer, Skip};
+pub use scene::{
+    BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph, PixelPoint,
+    Rgba, Row, Scene, Surface, SurfaceId,
+};
