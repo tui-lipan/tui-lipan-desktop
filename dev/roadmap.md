@@ -19,7 +19,7 @@ milestone.
 | **Gate A: text quality** | | Passed | |
 | 2. Presentation contract | tui-lipan | In progress | tui-lipan docs |
 | 3. Host-neutral runner | tui-lipan | In progress | tui-lipan docs |
-| 4. Desktop frontend | here | Not started | `docs/getting-started.md`, `docs/input.md` |
+| 4. Desktop frontend | here | In progress | `docs/getting-started.md`, `docs/input.md` |
 | **Gate B: real-path performance** | | | |
 | 5. Images | both | Not started | `docs/graphics.md` |
 | 6. Keyboard and IME | both | Not started | `docs/input.md` |
@@ -67,6 +67,14 @@ The final `text` and `render` crates, fed by captured frames until the contract 
 - Damage-aware presenting; lost device and outdated surface recovery; offscreen capture of a running
   window for the capture skill.
 - tui-lipan's examples run unchanged, as the gallery for gate B.
+
+Open:
+
+- Connecting windows to tui-lipan's host API, once milestone 3 provides it.
+- Drops on Wayland, dropped text and drop positions: winit 0.30 delivers none of them. Needs our own
+  data-device code or winit 0.31.
+- Clipboard on Wayland compositors without data-control (GNOME): only through XWayland.
+- Window services never run on X11, macOS or Windows.
 
 ## 5. Images
 
