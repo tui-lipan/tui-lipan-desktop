@@ -69,8 +69,9 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - Blink, spinner and image cycles of the live runner do not run, and framework side effects such as
   clipboard writes are not all applied.
 - The cells under a visible `CapturedImage` hold half blocks; use its `underlying_cells`.
-- `CaptureScene` owns the native row diff and font cache. It converts at draw time, so damage
-  is relative to the last scene submitted to the renderer.
+- `FrameScene` (in `crates/desktop/src/scene.rs`) converts `tui_lipan::host::PresentationFrame`
+  into a retained `render::Scene` using per-surface `Damage::Rows` and retains OSC 8 hyperlink runs
+  per row. The old `TestBackend`/`CaptureScene` path has been removed.
 
 ## Dependency facts
 

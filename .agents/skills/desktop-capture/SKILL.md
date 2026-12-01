@@ -21,10 +21,11 @@ origin, or a resampled frame, is an error and not a subtly wrong picture.
 
 ```bash
 scripts/ghostty-reference --font "JetBrainsMono Nerd Font" --points 9 --grid 80x36 --scale 1.25 \
-  --fg e6ebef --bg 131a22 --output captures/ghostty.png \
-  -- "$PWD/target/release/examples/render_demo" --terminal
-target/release/examples/render_demo --offscreen captures/ours.png --grid 80x36 \
-  --font-family "JetBrainsMono Nerd Font" --font-size 12 --scale 1.25
+  --fg e5e5e5 --bg 000000 --output captures/ghostty.png \
+  -- cargo run -p tui-lipan-desktop --example gallery -- --terminal todo
+cargo run -p tui-lipan-desktop --example gallery -- --grid 80x36 \
+  --font-family "JetBrainsMono Nerd Font" --font-size 12 --theme dark \
+  --capture captures/ours.png --capture-delay 200 --capture-exit todo
 scripts/compare-captures captures/ghostty.png captures/ours.png --cell 9x20 \
   --region body=1,8,28,1 --prefix captures/compare --sheet captures/sheet.png
 ```
@@ -50,20 +51,23 @@ For a deterministic image of the application's cells, without any host's pixels,
 
 ## Native window
 
-Run the renderer demo's offscreen mode for a PNG of an exact grid:
+Capture any running `tui_lipan_desktop::run` application (including any `tui-lipan` example through
+`gallery`) by setting `TUI_LIPAN_DESKTOP_CAPTURE`, `TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS` (to let
+tiling WMs or wlroots fractional-scale negotiation settle), and `TUI_LIPAN_DESKTOP_CAPTURE_EXIT=1`:
 
 ```bash
-cargo run --example render_demo -- --offscreen captures/demo.png --grid 80x36 \
-  --font-family "JetBrainsMono Nerd Font" --font-size 16 --scale 1.25
+cargo run -p tui-lipan-desktop --example gallery -- --grid 80x36 \
+  --font-family "JetBrainsMono Nerd Font" --font-size 16 --theme dark \
+  --capture captures/todo.png --capture-delay 200 --capture-exit todo
 ```
 
-Add `--light` for the light theme. Run the same demo in Ghostty with
-`target/debug/examples/render_demo --terminal` and size the terminal to the same grid, or use
+Add `--theme light` for the light theme. Run the same example in Ghostty with `--terminal` or
 `scripts/ghostty-reference`. Unset `NO_COLOR` for a terminal run if it is inherited.
 
-`Renderer::offscreen` draws a scene, `Renderer::pixels` reads it, and `Pixels::to_png`
-makes the file. `Renderer::pixels` also reads what a window's renderer last drew. Adapters differ
-by at most 1 per channel (lavapipe against RADV).
+For headless offscreen renders without opening a window, call `tui_lipan_desktop::render_offscreen`
+(which renders a `HostedApp`'s initial frame through `Renderer::offscreen` and `Pixels::to_png`).
+`Renderer::pixels` also reads what a window's renderer last drew. Adapters differ by at most 1 per
+channel (lavapipe against RADV).
 
 ## Reference scenes
 
@@ -77,9 +81,9 @@ every one. Rewriting needs a software adapter (Arch: `vulkan-swrast`, Debian:
 
 A headless sway shows real windows without touching the user's: an own `XDG_RUNTIME_DIR` and
 `XDG_CONFIG_HOME`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK` unset, `WLR_BACKENDS=headless`,
-`WLR_LIBINPUT_NO_DEVICES=1`. Launch `target/debug/examples/render_demo` with that compositor's
-`XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`. Use the default GPU selection
-there. A headless Sway output using pixman can reject Vulkan window surfaces.
+`WLR_LIBINPUT_NO_DEVICES=1`. Launch `cargo run -p tui-lipan-desktop --example gallery -- ...` (or
+your native binary) with that compositor's `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`. Use the default
+GPU selection there. A headless Sway output using pixman can reject Vulkan window surfaces.
 
 At a fractional scale, place the window at 0,0 on an output whose logical size is an integer
 (2000x1500 at 1.25, 2004x1500 at 1.5), grab the whole output with `grim -o`, and crop. Anywhere else

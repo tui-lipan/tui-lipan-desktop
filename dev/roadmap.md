@@ -70,11 +70,14 @@ The final `text` and `render` crates, fed by captured frames until the contract 
 
 Open:
 
-- Connecting windows to tui-lipan's host API, once milestone 3 provides it.
+- Gate B measurements and release of `tui-lipan` with `tui_lipan::host` so `tui-lipan-desktop` can
+  drop the local path override and land on `main`.
+- Async clipboard reads once `tui-lipan` exposes an async read seam (currently reads use bounded
+  blocking timeouts on the detached reader).
 - Drops on Wayland, dropped text and drop positions: winit 0.30 delivers none of them. Needs our own
   data-device code or winit 0.31.
 - Clipboard on Wayland compositors without data-control (GNOME): only through XWayland.
-- Window services never run on X11, macOS or Windows.
+- Window services and frontend never run on X11, macOS or Windows.
 
 ## 5. Images
 

@@ -3,7 +3,8 @@
 Runs [tui-lipan](https://github.com/tui-lipan/tui-lipan) applications in a native window, drawn on
 the GPU, without a terminal. The same widgets, layout and input handling work in both.
 
-In development: nothing is usable yet. See the [roadmap](dev/roadmap.md).
+In development: milestone 4 (desktop frontend and gallery) is running against `tui-lipan`'s host
+contract; images and full IME/keyboard protocols follow. See the [roadmap](dev/roadmap.md).
 
 ## Docs
 
