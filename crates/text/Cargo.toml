@@ -9,6 +9,17 @@ publish.workspace = true
 
 [dependencies]
 cosmic-text.workspace = true
+etagere.workspace = true
+lru.workspace = true
+swash.workspace = true
+sys-locale.workspace = true
+thiserror.workspace = true
+unicode-properties.workspace = true
+unicode-script.workspace = true
+
+# fontdb reads font directories from fontconfig, but not which family `monospace` means.
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dependencies]
+fontconfig-parser.workspace = true
 
 [lints]
 workspace = true

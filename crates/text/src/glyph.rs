@@ -20,3 +20,67 @@ pub struct GlyphImage {
     pub offset: PixelOffset,
     pub pixels: Vec<u8>,
 }
+
+/// A cell to shape: one grapheme and the cells it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeCell<'a> {
+    pub column: u16,
+    pub width: u8,
+    pub grapheme: &'a str,
+    pub style: FaceStyle,
+}
+
+/// Which face of a family draws a cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FaceStyle {
+    #[default]
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+/// Names a glyph at the size and scale it was shaped for.
+///
+/// Keys do not outlive a scale change: shape again after [`Fonts::set_scale`], and drop what was
+/// cached by key.
+///
+/// [`Fonts::set_scale`]: crate::Fonts::set_scale
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlyphKey {
+    /// The generation of sizes the key belongs to, so stale keys never hit.
+    pub(crate) epoch: u32,
+    pub(crate) source: GlyphSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GlyphSource {
+    Font { face: FaceId, glyph: u32, fit: Fit },
+}
+
+/// An index into the loaded faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct FaceId(pub(crate) u16);
+
+/// How a font glyph is fitted into the cells it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Fit {
+    /// Drawn where the font puts it.
+    Natural,
+    /// Centered in `width` cells, and shrunk when it does not fit.
+    Cells { width: u8 },
+    /// A symbol, placed by its Nerd Font rule if it has one, and never larger than `width` cells.
+    Icon { symbol: char, width: u8 },
+    /// As large as fits in `width` cells.
+    Emoji { width: u8 },
+}
+
+/// A glyph and where it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacedGlyph {
+    pub key: GlyphKey,
+    /// The first cell the glyph belongs to.
+    pub column: u16,
+    /// Added to the top-left corner of that cell, before [`GlyphImage::offset`].
+    pub offset: PixelOffset,
+}

@@ -1,0 +1,433 @@
+//! The entry point: from cells to placed glyphs to pixels.
+
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::rc::Rc;
+
+use cosmic_text::harfrust::{Feature, Tag, UnicodeBuffer};
+use lru::LruCache;
+
+use crate::config::{FontConfig, FontError, IconSpan, Ligatures};
+use crate::face::ShapedGlyph;
+use crate::fit::symbol_rule;
+use crate::geometry::{CellMetrics, PixelOffset, ScaleFactor};
+use crate::glyph::{
+    FaceId, FaceStyle, Fit, GlyphImage, GlyphKey, GlyphSource, PlacedGlyph, ShapeCell,
+};
+use crate::library::{Choice, Library, Paint, Role};
+use crate::raster::{Rasterizer, Target};
+use crate::unicode;
+
+/// Cells remembered per style and width.
+const CELL_CACHE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+/// Runs remembered per style.
+const RUN_CACHE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+
+/// Finds, shapes and rasterizes the glyphs of a cell grid.
+pub struct Fonts {
+    config: FontConfig,
+    library: Library,
+    primary: FaceId,
+    target: Target,
+    epoch: u32,
+    rasterizer: Rasterizer,
+    features: Vec<Feature>,
+    choices: ByStyle<LruCache<Box<str>, Option<Choice>>>,
+    cells: HashMap<CellClass, LruCache<Box<str>, Rc<[Part]>>>,
+    runs: ByStyle<LruCache<Box<str>, Rc<[Part]>>>,
+    buffer: UnicodeBuffer,
+    shaped: Vec<ShapedGlyph>,
+}
+
+type ByStyle<T> = HashMap<FaceStyle, T>;
+
+/// Everything but the grapheme that decides how a cell is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CellClass {
+    style: FaceStyle,
+    width: u8,
+    /// The cells an icon may use.
+    icon_width: u8,
+}
+
+/// A glyph of a cell or a run.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    source: GlyphSource,
+    /// The cell it belongs to, counted from the start of the run.
+    cell: u16,
+    offset: PixelOffset,
+}
+
+impl Fonts {
+    /// Sets up the configured fonts, with the ones installed on the system behind them.
+    pub fn new(config: FontConfig, scale: ScaleFactor) -> Result<Self, FontError> {
+        let library = Library::system(&config)?;
+        Self::with_library(config, scale, library)
+    }
+
+    /// Sets up fonts from font files in memory, and no others, so the result is the same on every
+    /// machine.
+    pub fn with_font_data(
+        config: FontConfig,
+        scale: ScaleFactor,
+        fonts: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<Self, FontError> {
+        let library = Library::given(&config, fonts)?;
+        Self::with_library(config, scale, library)
+    }
+
+    fn with_library(
+        config: FontConfig,
+        scale: ScaleFactor,
+        mut library: Library,
+    ) -> Result<Self, FontError> {
+        let primary = library.primary()?;
+        let target = target(&config, scale, &library, primary)?;
+        let features = config
+            .features
+            .iter()
+            .map(|feature| Feature::new(Tag::new(&feature.tag), feature.value, ..))
+            .collect();
+        Ok(Self {
+            config,
+            library,
+            primary,
+            target,
+            epoch: 0,
+            rasterizer: Rasterizer::default(),
+            features,
+            choices: HashMap::new(),
+            cells: HashMap::new(),
+            runs: HashMap::new(),
+            buffer: UnicodeBuffer::new(),
+            shaped: Vec::new(),
+        })
+    }
+
+    /// Changes the display scale. Glyph keys from before are no longer valid.
+    pub fn set_scale(&mut self, scale: ScaleFactor) -> Result<(), FontError> {
+        self.target = target(&self.config, scale, &self.library, self.primary)?;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.cells.clear();
+        self.runs.clear();
+        Ok(())
+    }
+
+    pub fn metrics(&self) -> CellMetrics {
+        self.target.metrics
+    }
+
+    /// Configured families that are not installed.
+    pub fn missing_families(&self) -> &[String] {
+        self.library.missing()
+    }
+
+    /// Appends the glyphs of a run of cells, in column order.
+    ///
+    /// Cells that are next to each other may be passed together or apart. Passed together, they can
+    /// form ligatures and joined scripts, and icons can see the blank after them.
+    pub fn shape(&mut self, cells: &[ShapeCell<'_>], out: &mut Vec<PlacedGlyph>) {
+        let mut start = 0;
+        while let Some(cell) = cells.get(start) {
+            let end = self.run_end(cells, start);
+            let parts = if end - start > 1 {
+                self.run(&cells[start..end])
+            } else {
+                let class = CellClass {
+                    style: cell.style,
+                    width: cell.width,
+                    icon_width: self.icon_width(cells, start),
+                };
+                self.cell(cell.grapheme, class)
+            };
+            out.extend(parts.iter().map(|part| PlacedGlyph {
+                key: GlyphKey {
+                    epoch: self.epoch,
+                    source: part.source,
+                },
+                column: cell.column.saturating_add(part.cell),
+                offset: part.offset,
+            }));
+            start = end;
+        }
+    }
+
+    /// The pixels of a glyph. `None` when there is nothing to see, or the key is from another scale.
+    pub fn rasterize(&mut self, key: GlyphKey) -> Option<GlyphImage> {
+        if key.epoch != self.epoch {
+            return None;
+        }
+        let GlyphSource::Font { face, glyph, fit } = key.source;
+        let face = self.library.face_mut(face)?;
+        self.rasterizer.draw(face, glyph, fit, self.target)
+    }
+
+    /// Where the run starting at `start` ends: cells that are shaped together.
+    fn run_end(&mut self, cells: &[ShapeCell<'_>], start: usize) -> usize {
+        let first = cells[start];
+        let Some(face) = self.joining_face(first) else {
+            return start + 1;
+        };
+        let mut end = start + 1;
+        while let Some(cell) = cells.get(end) {
+            let previous = cells[end - 1];
+            if cell.style != first.style
+                || previous.column.checked_add(1) != Some(cell.column)
+                || self.joining_face(*cell) != Some(face)
+            {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
+    /// The face of a cell whose glyph may depend on its neighbors.
+    fn joining_face(&mut self, cell: ShapeCell<'_>) -> Option<FaceId> {
+        let joins = unicode::joins(cell.grapheme);
+        if (self.config.ligatures == Ligatures::Off && !joins)
+            || cell.width != 1
+            || unicode::is_blank(cell.grapheme)
+        {
+            return None;
+        }
+        if unicode::single_char(cell.grapheme).is_some_and(|ch| symbol_rule(ch).is_some()) {
+            return None;
+        }
+        let choice = self.choose(cell.grapheme, cell.style)?;
+        (choice.paint == Paint::Outline && (joins || choice.role == Role::Primary))
+            .then_some(choice.face)
+    }
+
+    fn icon_width(&self, cells: &[ShapeCell<'_>], index: usize) -> u8 {
+        let cell = cells[index];
+        if self.config.icons == IconSpan::OwnCells || cell.width != 1 || !is_icon(cell.grapheme) {
+            return cell.width;
+        }
+        // Icons in a row keep to their cells, so that they align.
+        let follows_icon = index.checked_sub(1).is_some_and(|previous| {
+            let previous = cells[previous];
+            previous.column.checked_add(1) == Some(cell.column) && is_icon(previous.grapheme)
+        });
+        let blank_after = cells.get(index + 1).is_some_and(|next| {
+            cell.column.checked_add(1) == Some(next.column) && next.grapheme == " "
+        });
+        if blank_after && !follows_icon { 2 } else { 1 }
+    }
+
+    fn choose(&mut self, grapheme: &str, style: FaceStyle) -> Option<Choice> {
+        let cache = self
+            .choices
+            .entry(style)
+            .or_insert_with(|| LruCache::new(CELL_CACHE));
+        if let Some(choice) = cache.get(grapheme) {
+            return *choice;
+        }
+        let choice = self.library.choose(grapheme, style, &mut self.rasterizer);
+        cache.put(grapheme.into(), choice);
+        choice
+    }
+
+    /// The glyphs of a cell shaped on its own.
+    fn cell(&mut self, grapheme: &str, class: CellClass) -> Rc<[Part]> {
+        if unicode::is_blank(grapheme) {
+            return Rc::new([]);
+        }
+        if let Some(parts) = self
+            .cells
+            .get_mut(&class)
+            .and_then(|cache| cache.get(grapheme))
+        {
+            return Rc::clone(parts);
+        }
+        let parts: Rc<[Part]> = self.shape_cell(grapheme, class).into();
+        self.cells
+            .entry(class)
+            .or_insert_with(|| LruCache::new(CELL_CACHE))
+            .put(grapheme.into(), Rc::clone(&parts));
+        parts
+    }
+
+    fn shape_cell(&mut self, grapheme: &str, class: CellClass) -> Vec<Part> {
+        let (choice, text) = match self.choose(grapheme, class.style) {
+            Some(choice) => (choice, grapheme),
+            None => match self.choose("\u{FFFD}", class.style) {
+                Some(choice) => (choice, "\u{FFFD}"),
+                None => return Vec::new(),
+            },
+        };
+        self.shape_text(choice, text);
+        let ppem = self.ppem(choice.face);
+        let part = |glyph, fit, x: f32, y: f32| Part {
+            source: GlyphSource::Font {
+                face: choice.face,
+                glyph,
+                fit,
+            },
+            cell: 0,
+            offset: PixelOffset {
+                x: pixels(x),
+                y: pixels(-y),
+            },
+        };
+        let glyphs = self.shaped.iter().filter(|glyph| glyph.glyph != 0);
+        let width = class.width.max(1);
+        if choice.paint == Paint::Color {
+            // A sequence the font has no single picture for shows its first one.
+            return glyphs
+                .take(1)
+                .map(|glyph| part(glyph.glyph, Fit::Emoji { width }, 0.0, 0.0))
+                .collect();
+        }
+        if let Some(symbol) = unicode::single_char(text)
+            && symbol_rule(symbol).is_some()
+        {
+            let width = class.icon_width.max(1);
+            return glyphs
+                .take(1)
+                .map(|glyph| part(glyph.glyph, Fit::Icon { symbol, width }, 0.0, 0.0))
+                .collect();
+        }
+        let advance: f32 = self.shaped.iter().map(|glyph| glyph.advance * ppem).sum();
+        let cell = f32::from(u16::try_from(self.target.metrics.cell.width).unwrap_or(u16::MAX));
+        let room = cell * f32::from(width);
+        let natural = choice.role == Role::Primary && width == 1 && advance <= room * 1.5;
+        let count = self.shaped.iter().filter(|glyph| glyph.glyph != 0).count();
+        if !natural && count == 1 {
+            return glyphs
+                .map(|glyph| part(glyph.glyph, Fit::Cells { width }, 0.0, 0.0))
+                .collect();
+        }
+        let mut pen = if natural {
+            0.0
+        } else {
+            ((room - advance) / 2.0).round()
+        };
+        let mut parts = Vec::new();
+        for glyph in &self.shaped {
+            if glyph.glyph != 0 {
+                let x = pen + glyph.x * ppem;
+                parts.push(part(glyph.glyph, Fit::Natural, x, glyph.y * ppem));
+            }
+            pen += glyph.advance * ppem;
+        }
+        parts
+    }
+
+    /// The glyphs of cells shaped together. All are one cell wide and drawn by one face.
+    fn run(&mut self, cells: &[ShapeCell<'_>]) -> Rc<[Part]> {
+        let style = cells[0].style;
+        let text: String = cells.iter().map(|cell| cell.grapheme).collect();
+        if let Some(parts) = self
+            .runs
+            .get_mut(&style)
+            .and_then(|cache| cache.get(text.as_str()))
+        {
+            return Rc::clone(parts);
+        }
+        let parts: Rc<[Part]> = self.shape_run(cells, &text).into();
+        self.runs
+            .entry(style)
+            .or_insert_with(|| LruCache::new(RUN_CACHE))
+            .put(text.into(), Rc::clone(&parts));
+        parts
+    }
+
+    fn shape_run(&mut self, cells: &[ShapeCell<'_>], text: &str) -> Vec<Part> {
+        let Some(choice) = self.choose(cells[0].grapheme, cells[0].style) else {
+            return Vec::new();
+        };
+        self.shape_text(choice, text);
+        let ppem = self.ppem(choice.face);
+        let mut ends = Vec::with_capacity(cells.len());
+        let mut end = 0;
+        for cell in cells {
+            end += cell.grapheme.len();
+            ends.push(end);
+        }
+        let mut parts = Vec::with_capacity(self.shaped.len());
+        let mut pen = 0.0;
+        let mut cluster = None;
+        for glyph in &self.shaped {
+            if cluster != Some(glyph.cluster) {
+                cluster = Some(glyph.cluster);
+                pen = 0.0;
+            }
+            let cell = ends.partition_point(|end| *end <= glyph.cluster as usize);
+            if glyph.glyph != 0 {
+                parts.push(Part {
+                    source: GlyphSource::Font {
+                        face: choice.face,
+                        glyph: glyph.glyph,
+                        fit: Fit::Natural,
+                    },
+                    cell: u16::try_from(cell).unwrap_or(u16::MAX),
+                    offset: PixelOffset {
+                        x: pixels(pen + glyph.x * ppem),
+                        y: pixels(-glyph.y * ppem),
+                    },
+                });
+            }
+            pen += glyph.advance * ppem;
+        }
+        parts.sort_by_key(|part| part.cell);
+        parts
+    }
+
+    /// Shapes text into `self.shaped`.
+    fn shape_text(&mut self, choice: Choice, text: &str) {
+        self.shaped.clear();
+        let Some(face) = self.library.face(choice.face) else {
+            return;
+        };
+        let features: &[Feature] = match choice.role {
+            Role::Primary => &self.features,
+            Role::Fallback => &[],
+        };
+        self.buffer = face.shape(
+            text,
+            features,
+            std::mem::take(&mut self.buffer),
+            &mut self.shaped,
+        );
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "a font size")]
+    fn ppem(&self, face: FaceId) -> f32 {
+        let scale = self.library.face(face).map_or(1.0, |face| face.scale);
+        (self.target.ppem * scale) as f32
+    }
+}
+
+fn target(
+    config: &FontConfig,
+    scale: ScaleFactor,
+    library: &Library,
+    primary: FaceId,
+) -> Result<Target, FontError> {
+    let ppem = f64::from(config.size.0) * scale.0;
+    if !ppem.is_finite() || !(1.0..=1000.0).contains(&ppem) {
+        return Err(FontError::InvalidSize);
+    }
+    let face = library.face(primary).ok_or(FontError::NoFont)?;
+    let (metrics, frame) = face.metrics.grid(ppem, config.hinting);
+    Ok(Target {
+        metrics,
+        frame,
+        ppem,
+        hinting: config.hinting,
+    })
+}
+
+fn is_icon(grapheme: &str) -> bool {
+    unicode::single_char(grapheme).is_some_and(|ch| symbol_rule(ch).is_some())
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "offsets within a few cells"
+)]
+fn pixels(length: f32) -> i32 {
+    length.round() as i32
+}

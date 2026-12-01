@@ -1,0 +1,220 @@
+//! Placing graphemes on cells, with the fonts in `tests/fonts`.
+#![allow(clippy::unwrap_used, reason = "test helpers")]
+
+use std::path::Path;
+
+use tui_lipan_desktop_text::{
+    FaceStyle, FontConfig, Fonts, GlyphFormat, GlyphImage, Ligatures, LogicalPx, PixelSize,
+    PlacedGlyph, ScaleFactor, ShapeCell,
+};
+
+fn font(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fonts")
+        .join(name);
+    std::fs::read(path).unwrap()
+}
+
+fn fonts(config: FontConfig, scale: f64) -> Fonts {
+    let files = [
+        "JetBrainsMono-Regular.ttf",
+        "JetBrainsMono-Bold.ttf",
+        "JetBrainsMono-Italic.ttf",
+        "NotoSansCJK.otf",
+        "NotoColorEmoji.ttf",
+        "Icons.ttf",
+    ];
+    Fonts::with_font_data(config, ScaleFactor(scale), files.map(font)).unwrap()
+}
+
+fn config() -> FontConfig {
+    FontConfig {
+        families: vec!["JetBrains Mono".into()],
+        size: LogicalPx(16.0),
+        ..FontConfig::default()
+    }
+}
+
+fn cell(column: u16, width: u8, grapheme: &str) -> ShapeCell<'_> {
+    ShapeCell {
+        column,
+        width,
+        grapheme,
+        style: FaceStyle::Regular,
+    }
+}
+
+fn shape(fonts: &mut Fonts, cells: &[ShapeCell<'_>]) -> Vec<PlacedGlyph> {
+    let mut out = Vec::new();
+    fonts.shape(cells, &mut out);
+    out
+}
+
+/// The only glyph of a cell, and its image.
+fn draw(fonts: &mut Fonts, width: u8, grapheme: &str) -> GlyphImage {
+    let glyphs = shape(fonts, &[cell(0, width, grapheme)]);
+    assert_eq!(glyphs.len(), 1, "{grapheme:?}: {glyphs:?}");
+    fonts.rasterize(glyphs[0].key).unwrap()
+}
+
+#[test]
+fn metrics_match_ghostty_at_every_scale() {
+    // The cells Ghostty 1.4 gives JetBrains Mono at 9pt and 12pt, and the baselines they imply.
+    let expected = [
+        (12.0, 1.0, (7, 16, 12)),
+        (12.0, 1.25, (9, 20, 16)),
+        (12.0, 1.5, (11, 24, 19)),
+        (12.0, 2.0, (14, 32, 25)),
+        (16.0, 1.0, (10, 21, 16)),
+        (16.0, 1.25, (12, 26, 20)),
+        (16.0, 1.5, (14, 32, 25)),
+        (16.0, 2.0, (19, 42, 32)),
+    ];
+    for (size, scale, (width, height, baseline)) in expected {
+        let config = FontConfig {
+            size: LogicalPx(size),
+            ..config()
+        };
+        let metrics = fonts(config, scale).metrics();
+        assert_eq!(
+            metrics.cell,
+            PixelSize { width, height },
+            "{size} at {scale}"
+        );
+        assert_eq!(metrics.baseline, baseline, "{size} at {scale}");
+        assert!(metrics.underline_position + metrics.underline_thickness <= height);
+    }
+}
+
+#[test]
+fn glyphs_from_other_fonts_stay_in_their_cells() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let mut fonts = fonts(config(), scale);
+        let cell = fonts.metrics().cell;
+        let cases = [
+            ("漢", 2, GlyphFormat::Mask),
+            ("한", 2, GlyphFormat::Mask),
+            ("\u{F07B}", 1, GlyphFormat::Mask),
+            ("\u{F418}", 1, GlyphFormat::Mask),
+            ("😀", 2, GlyphFormat::Color),
+            ("❤\u{FE0F}", 2, GlyphFormat::Color),
+            ("👋🏽", 2, GlyphFormat::Color),
+            ("👨\u{200D}👩\u{200D}👧", 2, GlyphFormat::Color),
+            ("🇵🇱", 2, GlyphFormat::Color),
+        ];
+        for (grapheme, width, format) in cases {
+            let image = draw(&mut fonts, width, grapheme);
+            assert_eq!(image.format, format, "{grapheme:?}");
+            let right = image.offset.x + image.size.width.cast_signed();
+            let bottom = image.offset.y + image.size.height.cast_signed();
+            let room = (u32::from(width) * cell.width).cast_signed();
+            // Coverage may reach one pixel over an edge.
+            assert!(
+                image.offset.x >= -1
+                    && image.offset.y >= -1
+                    && right <= room + 1
+                    && bottom <= cell.height.cast_signed() + 1,
+                "{grapheme:?} at {scale}: {:?} {:?} in {room}x{}",
+                image.offset,
+                image.size,
+                cell.height,
+            );
+            let left_gap = image.offset.x;
+            let right_gap = room - right;
+            assert!(
+                (left_gap - right_gap).abs() <= 3,
+                "{grapheme:?} is off center"
+            );
+        }
+    }
+}
+
+#[test]
+fn marks_stay_in_the_cell_of_their_base() {
+    let mut fonts = fonts(config(), 1.0);
+    let glyphs = shape(&mut fonts, &[cell(3, 1, "x\u{0301}"), cell(4, 1, "y")]);
+    let columns: Vec<_> = glyphs.iter().map(|glyph| glyph.column).collect();
+    assert_eq!(columns, [3, 3, 4]);
+}
+
+#[test]
+fn ligatures_form_only_when_enabled_and_only_across_adjacent_cells() {
+    let arrow = [cell(0, 1, "-"), cell(1, 1, ">")];
+    let apart = [cell(0, 1, "-"), cell(5, 1, ">")];
+    let keys = |glyphs: Vec<PlacedGlyph>| glyphs.into_iter().map(|g| g.key).collect::<Vec<_>>();
+
+    let mut off = fonts(config(), 1.0);
+    let alone = keys(shape(&mut off, &apart));
+    assert_eq!(keys(shape(&mut off, &arrow)), alone);
+
+    let mut on = fonts(
+        FontConfig {
+            ligatures: Ligatures::On,
+            ..config()
+        },
+        1.0,
+    );
+    assert_eq!(keys(shape(&mut on, &apart)), alone);
+    assert_ne!(keys(shape(&mut on, &arrow)), alone);
+}
+
+#[test]
+fn a_missing_face_is_synthesized_and_a_present_one_is_not() {
+    let width_of = |fonts: &mut Fonts, style| {
+        let mut out = Vec::new();
+        let grapheme = "漢";
+        fonts.shape(
+            &[ShapeCell {
+                column: 0,
+                width: 2,
+                grapheme,
+                style,
+            }],
+            &mut out,
+        );
+        let image = fonts.rasterize(out[0].key).unwrap();
+        image.pixels.iter().map(|&p| u64::from(p)).sum::<u64>()
+    };
+    let mut fonts = fonts(config(), 2.0);
+    let regular = width_of(&mut fonts, FaceStyle::Regular);
+    assert!(width_of(&mut fonts, FaceStyle::Bold) > regular * 11 / 10);
+
+    // JetBrains Mono's own bold italic is absent here, its bold and italic are not.
+    let mut out = Vec::new();
+    for style in [FaceStyle::Bold, FaceStyle::Italic, FaceStyle::BoldItalic] {
+        fonts.shape(
+            &[ShapeCell {
+                column: 0,
+                width: 1,
+                grapheme: "a",
+                style,
+            }],
+            &mut out,
+        );
+    }
+    let images: Vec<_> = out
+        .iter()
+        .map(|glyph| fonts.rasterize(glyph.key).unwrap())
+        .collect();
+    assert_ne!(images[0], images[1]);
+    assert_ne!(images[1], images[2]);
+}
+
+#[test]
+fn keys_from_another_scale_are_stale() {
+    let mut fonts = fonts(config(), 1.0);
+    let before = shape(&mut fonts, &[cell(0, 1, "a")])[0].key;
+    fonts.set_scale(ScaleFactor(2.0)).unwrap();
+    assert_eq!(fonts.rasterize(before), None);
+    let after = shape(&mut fonts, &[cell(0, 1, "a")])[0].key;
+    assert!(fonts.rasterize(after).is_some());
+}
+
+#[test]
+fn a_character_no_font_has_shows_the_replacement() {
+    let mut fonts = fonts(config(), 1.0);
+    let unknown = shape(&mut fonts, &[cell(0, 1, "\u{10348}")]);
+    let replacement = shape(&mut fonts, &[cell(0, 1, "\u{FFFD}")]);
+    assert_eq!(unknown, replacement);
+    assert_eq!(shape(&mut fonts, &[cell(0, 1, " "), cell(1, 1, "")]), []);
+}
