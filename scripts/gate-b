@@ -77,6 +77,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--anim-seconds", type=float, default=3.5, help="animation observation duration (default: 3.5)")
     parser.add_argument("--flood-total-lines", type=int, default=FLOOD_TOTAL_LINES, help="total lines across panes in flood")
     parser.add_argument("--skip-build", action="store_true", help="skip cargo build --release of gate_b_bench")
+    parser.add_argument(
+        "--keep-display",
+        action="store_true",
+        help="inherit caller DISPLAY into client env (default: unset for pure headless sway)",
+    )
     parser.add_argument("--out", type=Path, default=None, help="output markdown path (default: stdout)")
     parser.add_argument("--json", type=Path, default=None, help="optional raw JSON output path")
     parser.add_argument("--quiet-note", default="not coordinated (check before final run)", help="machine quietness note")
@@ -305,12 +310,11 @@ class HeadlessSway:
                 self.proc.kill()
                 self.proc.wait(timeout=1.0)
 
-    def client_env(self, frontend: str, wayland_debug: bool = False) -> dict[str, str]:
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in {"DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DEBUG"}
-        }
+    def client_env(self, frontend: str, wayland_debug: bool = False, keep_display: bool = False) -> dict[str, str]:
+        drop = {"SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DEBUG"}
+        if not keep_display:
+            drop.add("DISPLAY")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
         env["XDG_RUNTIME_DIR"] = str(self.runtime)
         env["WAYLAND_DISPLAY"] = self.wayland_display
         if frontend == "ghostty":
@@ -1199,17 +1203,31 @@ def measure_memory(sway: HeadlessSway, bench_bin: Path, runs: int) -> dict[str, 
 
 # ─── Metric 7: Cold start to first commit ────────────────────────────────────
 
-def measure_cold(sway: HeadlessSway, bench_bin: Path, runs: int) -> dict[str, Any]:
+def measure_cold(
+    sway: HeadlessSway, bench_bin: Path, runs: int, keep_display: bool = False
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for frontend in ("desktop", "ghostty"):
         per_run = []
         for idx in range(runs):
             err_path = sway.tmp / f"cold_{frontend}_{idx}.wl"
+            fv_path = sway.tmp / f"cold_{frontend}_{idx}.firstview"
+            fv_path.unlink(missing_ok=True)
             metrics_path = sway.tmp / f"cold_{frontend}_{idx}.metrics" if frontend == "desktop" else None
             if metrics_path:
                 metrics_path.unlink(missing_ok=True)
-            cmd = build_command(frontend, bench_bin, "idle", metrics_path=metrics_path)
-            proc, err_fp, t_spawn = spawn_app(cmd, sway.client_env(frontend, wayland_debug=True), err_path)
+            cmd = build_command(
+                frontend,
+                bench_bin,
+                "idle",
+                extra_args=["--first-view-file", str(fv_path)],
+                metrics_path=metrics_path,
+            )
+            proc, err_fp, t_spawn = spawn_app(
+                cmd,
+                sway.client_env(frontend, wayland_debug=True, keep_display=keep_display),
+                err_path,
+            )
             try:
                 sway.wait_for_window(proc.pid)
                 time.sleep(0.4)
@@ -1221,19 +1239,38 @@ def measure_cold(sway: HeadlessSway, bench_bin: Path, runs: int) -> dict[str, An
             trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
             commits = trace["commits"]
             first_ms = (commits[0] - t_spawn) * 1000.0 if commits else math.nan
-            second_ms = (commits[1] - t_spawn) * 1000.0 if len(commits) > 1 else math.nan
+            first_view_s = None
+            if fv_path.is_file():
+                kv = fv_path.read_text().strip().split("=", 1)
+                if len(kv) == 2:
+                    first_view_s = int(kv[1]) / 1_000_000.0
+            first_view_ms = (first_view_s - t_spawn) * 1000.0 if first_view_s is not None else math.nan
+            painted_commit_s = (
+                next((c for c in commits if c >= first_view_s), None)
+                if first_view_s is not None
+                else (commits[0] if commits else None)
+            )
+            first_painted_ms = (
+                (painted_commit_s - t_spawn) * 1000.0 if painted_commit_s is not None else math.nan
+            )
+            painted_commit_idx = (
+                commits.index(painted_commit_s) + 1 if painted_commit_s is not None else 0
+            )
             mlog_cold = parse_metrics_log(metrics_path)["cold_ms"] if metrics_path else None
             entry = {
                 "run": idx + 1,
                 "first_commit_ms": first_ms,
-                "second_commit_ms": second_ms,
+                "first_view_ms": first_view_ms,
+                "first_painted_commit_ms": first_painted_ms,
+                "painted_commit_index": painted_commit_idx,
                 "total_startup_commits": len(commits),
                 "metrics_cold_ms": mlog_cold,
             }
             per_run.append(entry)
             print(
-                f"  [cold/{frontend} run {idx+1}/{runs}] first_commit={first_ms:.1f}ms"
-                + (f" metrics_cold={mlog_cold:.1f}ms" if mlog_cold is not None else f" commit2={second_ms:.1f}ms"),
+                f"  [cold/{frontend} run {idx+1}/{runs}] first_commit={first_ms:.1f}ms "
+                f"first_view={first_view_ms:.1f}ms first_painted_commit={first_painted_ms:.1f}ms (#{painted_commit_idx})"
+                + (f" metrics_cold={mlog_cold:.1f}ms" if mlog_cold is not None else ""),
                 file=sys.stderr,
                 flush=True,
             )
@@ -1441,18 +1478,21 @@ def render_report(
     if "cold" in results:
         r = results["cold"]
         d_wl = [x["first_commit_ms"] for x in r["desktop"]["runs"]]
+        d_fv = [x["first_view_ms"] for x in r["desktop"]["runs"]]
+        d_fp = [x["first_painted_commit_ms"] for x in r["desktop"]["runs"]]
         d_ml = [x["metrics_cold_ms"] for x in r["desktop"]["runs"] if x["metrics_cold_ms"] is not None]
         g_wl = [x["first_commit_ms"] for x in r["ghostty"]["runs"]]
-        g_c2 = [x["second_commit_ms"] for x in r["ghostty"]["runs"] if not math.isnan(x["second_commit_ms"])]
+        g_fv = [x["first_view_ms"] for x in r["ghostty"]["runs"]]
+        g_fp = [x["first_painted_commit_ms"] for x in r["ghostty"]["runs"]]
         lines.extend([
             "## 7. Cold start to first commit (default environment)",
             "",
-            "Workload: `gate_b_bench --mode idle`, measured from `Popen` spawn to first non-empty `wl_surface.commit()` after `ack_configure` via `WAYLAND_DEBUG=1` (same method for both, default `VK_DRIVER_FILES`).",
+            "Workload: `gate_b_bench --mode idle`, measured from `Popen` spawn to first non-empty `wl_surface.commit()` after `ack_configure` AND first commit after `BenchApp::view()` via `WAYLAND_DEBUG=1` (same method for both, default `VK_DRIVER_FILES`).",
             "",
-            "| Target & Method | First commit ms (spread) | Secondary cross-check (spread) |",
-            "| --- | --- | --- |",
-            f"| Desktop (`WAYLAND_DEBUG`) | {fmt_med_spread(d_wl, 'ms', 1)} | MetricsLog `cold_start_us`: {fmt_med_spread(d_ml, 'ms', 1)} |",
-            f"| Ghostty (`WAYLAND_DEBUG`) | {fmt_med_spread(g_wl, 'ms', 1)} | 2nd commit (post-map): {fmt_med_spread(g_c2, 'ms', 1)} |",
+            "| Target & Method | First commit ms (spread) | `BenchApp::view()` ms (spread) | First painted commit ms (spread) | Cross-check |",
+            "| --- | --- | --- | --- | --- |",
+            f"| Desktop (`WAYLAND_DEBUG`) | {fmt_med_spread(d_wl, 'ms', 1)} | {fmt_med_spread(d_fv, 'ms', 1)} | {fmt_med_spread(d_fp, 'ms', 1)} | MetricsLog `cold_start_us`: {fmt_med_spread(d_ml, 'ms', 1)} |",
+            f"| Ghostty (`WAYLAND_DEBUG`) | {fmt_med_spread(g_wl, 'ms', 1)} | {fmt_med_spread(g_fv, 'ms', 1)} | {fmt_med_spread(g_fp, 'ms', 1)} | Commit index containing child paint: {int(statistics.median(x['painted_commit_index'] for x in r['ghostty']['runs']))} |",
             "",
         ])
 
@@ -1505,7 +1545,7 @@ def main() -> int:
 
         if "cold" in selected:
             print("== 7. Cold start ==", file=sys.stderr, flush=True)
-            results["cold"] = measure_cold(sway, bench_bin, args.runs)
+            results["cold"] = measure_cold(sway, bench_bin, args.runs, keep_display=args.keep_display)
         if "input" in selected:
             print("== 1. Input to queue-present ==", file=sys.stderr, flush=True)
             results["input"] = measure_input(sway, bench_bin, args.runs, args.keys)

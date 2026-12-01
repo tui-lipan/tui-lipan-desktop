@@ -4,6 +4,7 @@
 //! or `--terminal` (`App::mount_with_props(...).run()`), plus a tiny `--pane-flood` sub-mode used by
 //! `ManagedTerminal` panes to stream bounded ANSI output without interpreter overhead.
 
+use std::cell::Cell;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -43,6 +44,7 @@ struct BenchProps {
     flood_delay_ms: u64,
     flood_trigger: Option<PathBuf>,
     flood_report_dir: Option<PathBuf>,
+    first_view_file: Option<PathBuf>,
     self_exe: Arc<str>,
 }
 
@@ -54,6 +56,7 @@ struct BenchState {
     anim_turn: u32,
     panes_exited: u16,
     ui_done_written: bool,
+    first_view_written: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -81,6 +84,7 @@ impl Component for BenchApp {
             anim_turn: 0,
             panes_exited: 0,
             ui_done_written: false,
+            first_view_written: Cell::new(false),
         }
     }
 
@@ -188,6 +192,12 @@ impl Component for BenchApp {
     }
 
     fn view(&self, ctx: &Context<Self>) -> Element {
+        if !ctx.state.first_view_written.get() {
+            ctx.state.first_view_written.set(true);
+            if let Some(path) = &ctx.props.first_view_file {
+                let _ = fs::write(path, format!("first_view_unix_us={}\n", unix_now_us()));
+            }
+        }
         match ctx.props.mode {
             BenchMode::Idle => view_idle(ctx),
             BenchMode::Input => view_input(ctx),
@@ -532,6 +542,7 @@ struct CliArgs {
     flood_delay_ms: u64,
     flood_trigger: Option<PathBuf>,
     flood_report_dir: Option<PathBuf>,
+    first_view_file: Option<PathBuf>,
     pane_flood_id: Option<u16>,
     font_family: String,
     font_size: f32,
@@ -572,6 +583,7 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
         flood_delay_ms: 600,
         flood_trigger: None,
         flood_report_dir: None,
+        first_view_file: None,
         pane_flood_id: None,
         font_family: String::from("JetBrainsMono Nerd Font"),
         font_size: 12.0,
@@ -626,6 +638,10 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
             "--flood-report-dir" => {
                 cli.flood_report_dir =
                     Some(PathBuf::from(next_arg(&mut args, "--flood-report-dir")?));
+            }
+            "--first-view-file" => {
+                cli.first_view_file =
+                    Some(PathBuf::from(next_arg(&mut args, "--first-view-file")?));
             }
             "--pane-flood" => {
                 let val = next_arg(&mut args, "--pane-flood")?;
@@ -684,6 +700,7 @@ fn run_main() -> std::result::Result<(), String> {
         flood_delay_ms: cli.flood_delay_ms,
         flood_trigger: cli.flood_trigger,
         flood_report_dir: cli.flood_report_dir,
+        first_view_file: cli.first_view_file,
         self_exe,
     };
 
