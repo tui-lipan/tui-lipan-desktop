@@ -26,6 +26,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--window", type=float, default=1.2, help="seconds of idle observation window")
     parser.add_argument("--scale", default="1.25", help="headless sway output scale")
     parser.add_argument("--only", default=None, help="comma-separated subset of examples to run")
+    parser.add_argument(
+        "--vk-driver",
+        default=None,
+        help="optional VK_DRIVER_FILES override (default: inherit environment)",
+    )
     parser.add_argument("--out", type=Path, default=None, help="optional path to write markdown table")
     return parser.parse_args()
 
@@ -47,7 +52,9 @@ def resolve_tui_lipan_dir(explicit: Path | None, repo_root: Path) -> Path:
     return (repo_root / "../tui-lipan").resolve()
 
 
-def start_headless_sway(tmp: Path, scale: str) -> tuple[subprocess.Popen, dict[str, str]]:
+def start_headless_sway(
+    tmp: Path, scale: str, vk_driver: str | None
+) -> tuple[subprocess.Popen, dict[str, str]]:
     runtime = tmp / "runtime"
     config_dir = tmp / "config/sway"
     runtime.mkdir(parents=True, exist_ok=True)
@@ -98,13 +105,8 @@ def start_headless_sway(tmp: Path, scale: str) -> tuple[subprocess.Popen, dict[s
     }
     app_env["XDG_RUNTIME_DIR"] = str(runtime)
     app_env["WAYLAND_DISPLAY"] = wayland_display
-    # Avoid a 1s+ Vulkan loader stall if a stale nvidia_icd.json is present on an AMD-only host.
-    if (
-        "VK_DRIVER_FILES" not in app_env
-        and not Path("/dev/nvidia0").exists()
-        and Path("/usr/share/vulkan/icd.d/radeon_icd.json").is_file()
-    ):
-        app_env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/radeon_icd.json"
+    if vk_driver is not None:
+        app_env["VK_DRIVER_FILES"] = vk_driver
     return proc, app_env
 
 
@@ -260,7 +262,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="tui-lipan-gallery-test."))
     sway_proc = None
     try:
-        sway_proc, app_env = start_headless_sway(tmp, args.scale)
+        sway_proc, app_env = start_headless_sway(tmp, args.scale, args.vk_driver)
         results = []
         total = len(entries)
         for idx, (name, binary) in enumerate(entries, 1):
