@@ -6,7 +6,7 @@ use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::error::{EventLoopError, OsError};
-use winit::event::WindowEvent;
+use winit::event::{Ime, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -68,6 +68,8 @@ pub struct Viewport {
 pub struct Update<'a> {
     pub viewport: Viewport,
     pub now: Instant,
+    /// Arrival time of the earliest `KeyboardInput` event in `input`, if any.
+    pub first_key_at: Option<Instant>,
     pub input: &'a [Input],
     pub window: WindowServices<'a>,
 }
@@ -89,6 +91,9 @@ pub enum Schedule {
 pub enum DrawStatus {
     #[default]
     Complete,
+    /// Drawing finished and the application needs one immediate update before waiting
+    /// (for example, to ask `HostedApp::advance` for the next deadline after presenting).
+    Continue,
     /// The surface is temporarily busy. Retry on this deadline.
     RetryAt(Instant),
 }
@@ -114,6 +119,7 @@ pub trait WindowApp {
     fn draw(
         &mut self,
         viewport: Viewport,
+        window: &mut WindowServices<'_>,
         before_present: impl FnOnce(),
     ) -> Result<DrawStatus, Self::Error>;
 }
@@ -149,7 +155,7 @@ pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowErr
 ///
 /// All workers inside start lazily on first use, so opening a window spawns none of them.
 struct SharedServices {
-    clipboard: ClipboardService,
+    clipboard: Arc<ClipboardService>,
     urls: UrlOpener,
     notifications: NotificationService,
 }
@@ -157,7 +163,7 @@ struct SharedServices {
 impl SharedServices {
     fn new(app_name: &str, waker: Waker) -> Self {
         Self {
-            clipboard: ClipboardService::new(waker.clone()),
+            clipboard: Arc::new(ClipboardService::new(waker.clone())),
             urls: UrlOpener::new(waker.clone()),
             notifications: NotificationService::new(app_name, waker),
         }
@@ -181,6 +187,7 @@ struct OpenWindow {
     drag_drop: DragDropBatcher,
     translator: InputTranslator,
     input: Vec<Input>,
+    first_key_at: Option<Instant>,
     motion: Option<Input>,
     deadline: Option<Instant>,
     retry: Option<Instant>,
@@ -211,6 +218,7 @@ impl OpenWindow {
             services,
             translator: InputTranslator::default(),
             input: Vec::new(),
+            first_key_at: None,
             motion: None,
             deadline: None,
             retry: None,
@@ -280,7 +288,15 @@ impl OpenWindow {
 
     fn queue_event(&mut self, event: WindowEvent) {
         let input = match event {
-            WindowEvent::KeyboardInput { event, .. } => Some(self.translator.key(event)),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state.is_pressed() && self.first_key_at.is_none() {
+                    self.first_key_at = Some(Instant::now());
+                }
+                Some(self.translator.key(event))
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                (!text.is_empty()).then_some(Input::TextCommit(text))
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.translator.modifiers_changed(modifiers);
                 None
@@ -350,6 +366,7 @@ impl OpenWindow {
         let schedule = app.update(Update {
             viewport: self.viewport,
             now,
+            first_key_at: self.first_key_at.take(),
             input: &self.input,
             window: WindowServices::new(
                 &self.window,
@@ -447,9 +464,10 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(scale) = valid_scale(scale_factor) {
+                    let size = window.window.inner_size();
                     window.set_viewport(Viewport {
+                        physical_size: [size.width, size.height],
                         scale,
-                        ..window.viewport
                     });
                 }
             }
@@ -500,10 +518,20 @@ fn draw<A: WindowApp>(
     window.prepare(app, shared, event_loop)?;
     if window.can_draw() && !event_loop.exiting() {
         window.redraw_pending = false;
-        window.retry = match app.draw(window.viewport, || window.window.pre_present_notify())? {
-            DrawStatus::Complete => None,
-            DrawStatus::RetryAt(deadline) => Some(deadline),
+        let viewport = window.viewport;
+        let win_handle = Arc::clone(&window.window);
+        let status = {
+            let mut services = window.services(shared);
+            app.draw(viewport, &mut services, || win_handle.pre_present_notify())?
         };
+        match status {
+            DrawStatus::Complete => window.retry = None,
+            DrawStatus::Continue => {
+                window.retry = None;
+                window.update_pending = true;
+            }
+            DrawStatus::RetryAt(deadline) => window.retry = Some(deadline),
+        }
     }
     Ok(())
 }

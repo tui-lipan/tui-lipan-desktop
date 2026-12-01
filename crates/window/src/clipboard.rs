@@ -367,28 +367,51 @@ impl ClipboardService {
         format: ClipboardFormat,
     ) -> ClipboardRequestId {
         let id = self.alloc_id();
-        if let Err(err) = check_selection_supported(selection) {
-            self.emit_read_error(id, selection, err);
-            return id;
-        }
-        let active = self.in_flight_reads.fetch_add(1, Ordering::AcqRel);
-        if active >= MAX_STALLED_READS {
-            self.in_flight_reads.fetch_sub(1, Ordering::AcqRel);
-            self.emit_read_error(
-                id,
-                selection,
-                ServiceError::Failed {
-                    service: selection.service_name(),
-                    detail: String::from("too many concurrent clipboard reads in flight"),
-                },
-            );
-            return id;
-        }
-        match self.dispatch_read(selection, format) {
+        match self.begin_read(selection, format) {
             Ok(reply_rx) => self.spawn_read_deadline(id, selection, reply_rx),
             Err(err) => self.emit_read_error(id, selection, err),
         }
         id
+    }
+
+    /// Reads `format` from `selection`, waiting up to the configured read deadline.
+    ///
+    /// Uses the same detached-reader and concurrency protections as [`Self::read`] so a stalled
+    /// clipboard owner cannot hang the caller indefinitely.
+    pub fn read_blocking(
+        &self,
+        selection: ClipboardSelection,
+        format: ClipboardFormat,
+    ) -> Result<Option<ClipboardContent>, ServiceError> {
+        let reply_rx = self.begin_read(selection, format)?;
+        let _guard = (!self.detached_reads).then(|| ReadGuard(Arc::clone(&self.in_flight_reads)));
+        match reply_rx.recv_timeout(self.read_timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(ServiceError::TimedOut {
+                service: selection.service_name(),
+            }),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ServiceError::Failed {
+                service: selection.service_name(),
+                detail: String::from("clipboard reader terminated before replying"),
+            }),
+        }
+    }
+
+    fn begin_read(
+        &self,
+        selection: ClipboardSelection,
+        format: ClipboardFormat,
+    ) -> Result<mpsc::Receiver<Result<Option<ClipboardContent>, ServiceError>>, ServiceError> {
+        check_selection_supported(selection)?;
+        let active = self.in_flight_reads.fetch_add(1, Ordering::AcqRel);
+        if active >= MAX_STALLED_READS {
+            self.in_flight_reads.fetch_sub(1, Ordering::AcqRel);
+            return Err(ServiceError::Failed {
+                service: selection.service_name(),
+                detail: String::from("too many concurrent clipboard reads in flight"),
+            });
+        }
+        self.dispatch_read(selection, format)
     }
 
     fn emit_read_error(

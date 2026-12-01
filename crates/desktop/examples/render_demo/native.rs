@@ -166,6 +166,7 @@ impl WindowApp for NativeDemo {
     fn draw(
         &mut self,
         viewport: Viewport,
+        _: &mut WindowServices<'_>,
         before_present: impl FnOnce(),
     ) -> Result<DrawStatus, DemoError> {
         let renderer = self.surface.renderer()?;

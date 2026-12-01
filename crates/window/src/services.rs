@@ -1,4 +1,5 @@
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use thiserror::Error;
 use tui_lipan::PointerShape;
@@ -188,7 +189,7 @@ impl WindowServiceState {
 pub struct WindowServices<'a> {
     window: &'a Window,
     state: &'a mut WindowServiceState,
-    clipboard: &'a ClipboardService,
+    clipboard: &'a Arc<ClipboardService>,
     urls: &'a UrlOpener,
     notifications: &'a NotificationService,
     viewport: Viewport,
@@ -199,7 +200,7 @@ impl<'a> WindowServices<'a> {
     pub(crate) fn new(
         window: &'a Window,
         state: &'a mut WindowServiceState,
-        clipboard: &'a ClipboardService,
+        clipboard: &'a Arc<ClipboardService>,
         urls: &'a UrlOpener,
         notifications: &'a NotificationService,
         viewport: Viewport,
@@ -218,6 +219,11 @@ impl<'a> WindowServices<'a> {
     /// Non-blocking clipboard and primary-selection service.
     pub fn clipboard(&self) -> &ClipboardService {
         self.clipboard
+    }
+
+    /// Shared handle to the process-lifetime clipboard service.
+    pub fn clipboard_handle(&self) -> Arc<ClipboardService> {
+        Arc::clone(self.clipboard)
     }
 
     /// Non-blocking shell-free URL opener.

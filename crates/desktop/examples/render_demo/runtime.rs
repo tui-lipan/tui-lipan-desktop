@@ -105,6 +105,7 @@ impl DemoRuntime {
             | Input::DragDrop(_)
             | Input::UrlOpened(_)
             | Input::Notification(_)
+            | Input::TextCommit(_)
             | Input::CloseRequested => {}
         }
         Ok(())

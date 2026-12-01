@@ -1,11 +1,14 @@
 use tui_lipan::core::event::{
     AltSide, KeyCode, KeyEvent, KeyMods, MouseButton, MouseEvent, MouseKind,
 };
+use tui_lipan::host::{HostKey, HostKeyCode, HostModifiers, KeyEventKind, ModifierKey};
 use winit::dpi::PhysicalPosition;
 use winit::event::{
     ElementState, KeyEvent as WinitKey, Modifiers, MouseButton as WinitButton, MouseScrollDelta,
 };
-use winit::keyboard::{Key, KeyCode as PhysicalCode, ModifiersKeyState, NamedKey, PhysicalKey};
+use winit::keyboard::{
+    Key, KeyCode as PhysicalCode, KeyLocation, ModifiersKeyState, NamedKey, PhysicalKey,
+};
 
 use crate::clipboard::ClipboardEvent;
 use crate::drag_drop::DragDrop;
@@ -13,12 +16,15 @@ use crate::notification::NotificationEvent;
 use crate::services::ColorScheme;
 use crate::url::UrlEvent;
 
-/// A platform key together with the subset the current tui-lipan API can dispatch.
+/// A platform key translated for `tui-lipan`'s host API.
 #[derive(Clone, Debug)]
 pub struct NativeKey {
     pub platform: WinitKey,
     pub modifiers: Modifiers,
     pub lipan: Option<KeyEvent>,
+    pub host: HostKey,
+    /// Multi-scalar text committed by a key press or repeat that does not fit in one `char`.
+    pub text: Option<String>,
 }
 
 /// A scroll movement in the units reported by the platform. Positive y scrolls up.
@@ -105,6 +111,8 @@ impl Pointer {
 #[derive(Clone, Debug)]
 pub enum Input {
     Key(NativeKey),
+    /// Text committed by an input method.
+    TextCommit(String),
     Pointer {
         /// Position may be absent if a button is released after the pointer leaves.
         position: Option<Pointer>,
@@ -177,11 +185,15 @@ impl InputTranslator {
             PhysicalKey::Code(PhysicalCode::AltRight) => self.right_alt = held,
             _ => {}
         }
-        let lipan = translate_key(&platform.logical_key.as_ref(), self.mods());
+        let mods = self.mods();
+        let lipan = translate_key(&platform.logical_key.as_ref(), mods);
+        let (host, text) = translate_host_key(&platform, mods);
         Input::Key(NativeKey {
             platform,
             modifiers: self.modifiers,
             lipan,
+            host,
+            text,
         })
     }
 
@@ -252,6 +264,101 @@ impl InputTranslator {
             position.x *= ratio;
             position.y *= ratio;
         }
+    }
+}
+
+fn translate_host_key(platform: &WinitKey, mods: KeyMods) -> (HostKey, Option<String>) {
+    let kind = match platform.state {
+        ElementState::Pressed if platform.repeat => KeyEventKind::Repeat,
+        ElementState::Pressed => KeyEventKind::Press,
+        ElementState::Released => KeyEventKind::Release,
+    };
+    let host_mods = HostModifiers::from(mods);
+    let mut text = None;
+
+    let code = match platform.logical_key.as_ref() {
+        Key::Character(chars_str) => {
+            let mut chars = chars_str.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => HostKeyCode::Key(KeyCode::Char(ch)),
+                (Some(_), Some(_)) => {
+                    if platform.state.is_pressed() && !mods.ctrl && !mods.alt && !mods.super_key {
+                        text = Some(chars_str.to_owned());
+                    }
+                    HostKeyCode::Other
+                }
+                _ => HostKeyCode::Other,
+            }
+        }
+        Key::Named(NamedKey::Tab) if mods.shift => HostKeyCode::Key(KeyCode::BackTab),
+        Key::Named(named) => {
+            if let Some(key) = named_key(named) {
+                HostKeyCode::Key(key)
+            } else if let Some(modifier) =
+                modifier_key(named, platform.location, platform.physical_key)
+            {
+                HostKeyCode::Modifier(modifier)
+            } else {
+                HostKeyCode::Other
+            }
+        }
+        _ => {
+            if platform.state.is_pressed()
+                && !mods.ctrl
+                && !mods.alt
+                && !mods.super_key
+                && let Some(raw) = platform.text.as_deref()
+                && !raw.is_empty()
+                && !raw.chars().all(char::is_control)
+            {
+                text = Some(raw.to_owned());
+            }
+            HostKeyCode::Other
+        }
+    };
+
+    (HostKey::new(code, kind, host_mods), text)
+}
+
+const fn modifier_key(
+    key: NamedKey,
+    location: KeyLocation,
+    physical: PhysicalKey,
+) -> Option<ModifierKey> {
+    let is_right = matches!(location, KeyLocation::Right)
+        || matches!(
+            physical,
+            PhysicalKey::Code(
+                PhysicalCode::ShiftRight
+                    | PhysicalCode::ControlRight
+                    | PhysicalCode::AltRight
+                    | PhysicalCode::SuperRight
+            )
+        );
+    match key {
+        NamedKey::Shift => Some(if is_right {
+            ModifierKey::RightShift
+        } else {
+            ModifierKey::LeftShift
+        }),
+        NamedKey::Control => Some(if is_right {
+            ModifierKey::RightControl
+        } else {
+            ModifierKey::LeftControl
+        }),
+        NamedKey::Alt => Some(if is_right {
+            ModifierKey::RightAlt
+        } else {
+            ModifierKey::LeftAlt
+        }),
+        NamedKey::Super | NamedKey::Meta => Some(if is_right {
+            ModifierKey::RightSuper
+        } else {
+            ModifierKey::LeftSuper
+        }),
+        NamedKey::AltGraph => Some(ModifierKey::AltGraph),
+        NamedKey::Hyper | NamedKey::Symbol => Some(ModifierKey::Other),
+        _ => None,
     }
 }
 
