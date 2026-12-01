@@ -28,7 +28,8 @@ pub(crate) struct FaceMetrics {
     strikethrough: Option<Line>,
     cap_height: Option<f64>,
     x_height: Option<f64>,
-    ascii_height: Option<f64>,
+    /// The height of round lowercase letters.
+    overshoot: f64,
     /// The advance of 水.
     ideograph: Option<f64>,
 }
@@ -69,16 +70,11 @@ impl FaceMetrics {
         let glyphs = font.glyph_metrics(Size::unscaled(), location);
         let outlines = font.outline_glyphs();
         let mut advance = 0.0_f64;
-        let (mut top, mut bottom) = (0.0_f64, 0.0_f64);
         for ch in ' '..='~' {
             let Some(glyph) = charmap.map(ch) else {
                 continue;
             };
             advance = advance.max(f64::from(glyphs.advance_width(glyph).unwrap_or(0.0)));
-            if let Some(bounds) = crate::outline::bounds(&outlines, glyph, location) {
-                top = top.max(bounds.y + bounds.height);
-                bottom = bottom.min(bounds.y);
-            }
         }
         if advance <= 0.0 {
             advance = f64::from(font.hhea().ok()?.advance_width_max().to_u16());
@@ -87,6 +83,16 @@ impl FaceMetrics {
             let bounds = crate::outline::bounds(&outlines, charmap.map(ch)?, location)?;
             Some(bounds.height * unit)
         };
+        let top_of = |ch| {
+            let bounds = crate::outline::bounds(&outlines, charmap.map(ch)?, location)?;
+            Some((bounds.y + bounds.height) * unit)
+        };
+        // Those that rise above the flat ones are the round ones; the middle one speaks for them.
+        let flat = top_of('x').unwrap_or(0.0);
+        let mut tops: Vec<f64> = "xzroesc".chars().filter_map(top_of).collect();
+        tops.sort_by(f64::total_cmp);
+        tops.retain(|top| *top > flat);
+        let overshoot = tops.get(tops.len() / 2).copied().unwrap_or(flat);
         let table_height = |value: Option<i16>| {
             value
                 .filter(|value| *value > 0)
@@ -117,7 +123,7 @@ impl FaceMetrics {
                 .or_else(|| height_of('H')),
             x_height: table_height(os2.as_ref().and_then(TableRef::sx_height))
                 .or_else(|| height_of('x')),
-            ascii_height: (top > bottom).then_some((top - bottom) * unit),
+            overshoot,
             ideograph,
         })
     }
@@ -134,24 +140,29 @@ impl FaceMetrics {
         self.x_height.unwrap_or(0.75 * self.cap_height())
     }
 
-    /// The height of lowercase letters once hinted, in pixels.
+    /// The height of round lowercase letters, in pixels.
     #[allow(clippy::cast_possible_truncation, reason = "a font size")]
-    pub(crate) fn hinted_x_height(&self, ppem: f32) -> f32 {
-        (self.x_height() * f64::from(ppem)).round() as f32
+    pub(crate) fn overshoot(&self, ppem: f32) -> f32 {
+        (self.overshoot * f64::from(ppem)) as f32
     }
 
-    fn ideograph(&self) -> f64 {
+    /// The width of an ideograph in ems: the font's own, or an estimate from the height of ASCII and
+    /// the widths of two cells, both in pixels at `ppem`.
+    ///
+    /// The estimate is of hinted glyphs, as in Ghostty. At small sizes that is several percent more
+    /// than the font's design, and everything from other fonts is sized by it.
+    pub(crate) fn ideograph_at(&self, ppem: f64, ascii_height: Option<f64>, cell: f64) -> f64 {
         self.ideograph.unwrap_or_else(|| {
-            self.ascii_height
-                .unwrap_or(1.5 * self.cap_height())
-                .min(2.0 * self.advance)
+            let height = ascii_height.map_or(1.5 * self.cap_height(), |height| height / ppem);
+            height.min(2.0 * cell / ppem)
         })
     }
 
-    /// How much larger than `self` a fallback face must be drawn to look the same size.
-    pub(crate) fn scale_to(&self, primary: &Self) -> f64 {
+    /// How much larger than `self` a fallback face must be drawn to look the same size as `primary`,
+    /// whose ideographs are `ideograph` ems wide.
+    pub(crate) fn scale_to(&self, primary: &Self, ideograph: f64, ppem: f64) -> f64 {
         let (target, own) = if let Some(own) = self.ideograph {
-            (primary.ideograph(), own)
+            (ideograph, own)
         } else if let Some(own) = self.x_height {
             (primary.x_height(), own)
         } else if let Some(own) = self.cap_height {
@@ -159,11 +170,11 @@ impl FaceMetrics {
         } else {
             (primary.line_height(), self.line_height())
         };
-        if own > 0.0 && target > 0.0 {
-            target / own
-        } else {
-            1.0
+        if own <= 0.0 || target <= 0.0 {
+            return 1.0;
         }
+        // Sizes are in 64ths of a pixel.
+        (target / own * ppem * 64.0).round() / (ppem * 64.0)
     }
 
     /// The grid this face gives at `ppem` pixels per em.

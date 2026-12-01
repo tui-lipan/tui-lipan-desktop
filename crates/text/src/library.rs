@@ -7,11 +7,12 @@ use cosmic_text::harfrust::UnicodeBuffer;
 use cosmic_text::{Fallback, FontSystem, PlatformFallback};
 use std::sync::Arc;
 
-use crate::config::{FontConfig, FontError, FontVariation};
+use crate::config::{FontConfig, FontError, FontVariation, Hinting};
 use crate::coverage::Coverage;
 use crate::discovery;
 use crate::face::{Face, ShapedGlyph};
 use crate::glyph::{FaceId, FaceStyle};
+use crate::metrics::FaceMetrics;
 use crate::raster::Rasterizer;
 use crate::unicode::{self, Presentation};
 
@@ -52,9 +53,18 @@ pub(crate) struct Library {
     variations: Vec<FontVariation>,
     faces: Vec<Face>,
     loaded: HashMap<(ID, FaceStyle), Option<FaceId>>,
+    size: Option<Size>,
     coverage: Option<Coverage>,
     buffer: UnicodeBuffer,
     shaped: Vec<ShapedGlyph>,
+}
+
+/// What fallback faces are sized by.
+struct Size {
+    primary: FaceMetrics,
+    /// The width of an ideograph beside the primary face, in ems.
+    ideograph: f64,
+    ppem: f64,
 }
 
 /// Whether the platform's own fallback families apply.
@@ -136,6 +146,7 @@ impl Library {
             variations: config.variations.clone(),
             faces: Vec::new(),
             loaded: HashMap::new(),
+            size: None,
             coverage: None,
             buffer: UnicodeBuffer::new(),
             shaped: Vec::new(),
@@ -320,19 +331,41 @@ impl Library {
             .flatten()
             .and_then(|mut face| {
                 let index = u16::try_from(self.faces.len()).ok()?;
-                // The first face loaded is the one that sets the grid.
-                let primary = self.faces.first().map(|face| face.metrics);
-                let same_family = self.families.first().is_some_and(|first| first == family);
-                if let Some(primary) = primary
-                    && !same_family
-                {
-                    face.scale = face.metrics.scale_to(&primary);
-                }
+                face.fallback = self.families.first().is_none_or(|first| first != family);
                 self.faces.push(face);
+                self.size_fallback(usize::from(index));
                 Some(FaceId(index))
             });
         self.loaded.insert((id, style), face);
         face
+    }
+
+    /// Sizes every fallback face for a primary face of `ppem` pixels per em and cells `cell` pixels
+    /// wide.
+    pub(crate) fn set_size(&mut self, primary: FaceId, ppem: f64, cell: f64, hinting: Hinting) {
+        let Some(face) = self.face_mut(primary) else {
+            return;
+        };
+        #[allow(clippy::cast_possible_truncation, reason = "a font size")]
+        let ascii_height = face.ascii_height(ppem as f32, hinting);
+        self.size = Some(Size {
+            primary: face.metrics,
+            ideograph: face.metrics.ideograph_at(ppem, ascii_height, cell),
+            ppem,
+        });
+        for index in 0..self.faces.len() {
+            self.size_fallback(index);
+        }
+    }
+
+    fn size_fallback(&mut self, index: usize) {
+        if let (Some(size), Some(face)) = (&self.size, self.faces.get_mut(index))
+            && face.fallback
+        {
+            face.scale = face
+                .metrics
+                .scale_to(&size.primary, size.ideograph, size.ppem);
+        }
     }
 
     fn family_of(&self, id: ID) -> Option<String> {

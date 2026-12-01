@@ -20,6 +20,7 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 - The atlas is bounded, evicts by least recent use, and can be dropped and rebuilt at any frame.
 - Outlines are hinted vertically only, with skrifa's port of FreeType's light autohinter. swash's own
   hinting does not match Ghostty; never go through it for outlines.
+  `accents` adds what FreeType >= 2.14 does to marks; check changes there against FreeType itself.
 - Cell metrics and icon rules follow Ghostty's. `scripts/generate-icon-rules` rebuilds the rule table.
 - Synthesize bold or italic only when no face exists.
 

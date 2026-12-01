@@ -12,7 +12,7 @@ use swash::zeno::{Command, Point};
 use crate::fit::Ink;
 
 /// A scaled outline.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Outline {
     pub(crate) commands: Vec<Command>,
 }

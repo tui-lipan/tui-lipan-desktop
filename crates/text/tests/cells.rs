@@ -169,6 +169,21 @@ fn small_marks_keep_apart_and_do_not_distort_their_letter() {
 }
 
 #[test]
+fn ideographs_are_sized_by_hinted_text() {
+    // The pixels Ghostty 1.4 covers: the em grows from 15 to 17, and from 24 to 26.5.
+    for (scale, width) in [(1.25, 17), (2.0, 26)] {
+        let nine_points = FontConfig {
+            size: LogicalPx(12.0),
+            ..config()
+        };
+        let mut fonts = fonts(nine_points, 1.0);
+        fonts.set_scale(ScaleFactor(scale)).unwrap();
+        let image = draw(&mut fonts, 2, "水");
+        assert_eq!(image.size.width, width, "at {scale}");
+    }
+}
+
+#[test]
 fn icons_use_a_blank_cell_after_them_but_nothing_else() {
     let mut fonts = fonts(config(), 2.0);
     let mut width = |after| {

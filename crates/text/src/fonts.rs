@@ -85,7 +85,7 @@ impl Fonts {
         mut library: Library,
     ) -> Result<Self, FontError> {
         let primary = library.primary()?;
-        let target = target(&config, scale, &library, primary)?;
+        let target = target(&config, scale, &mut library, primary)?;
         let features = config
             .features
             .iter()
@@ -109,7 +109,7 @@ impl Fonts {
 
     /// Changes the display scale. Glyph keys from before are no longer valid.
     pub fn set_scale(&mut self, scale: ScaleFactor) -> Result<(), FontError> {
-        self.target = target(&self.config, scale, &self.library, self.primary)?;
+        self.target = target(&self.config, scale, &mut self.library, self.primary)?;
         self.epoch = next_epoch();
         self.cells.clear();
         self.runs.clear();
@@ -436,7 +436,7 @@ fn next_epoch() -> u64 {
 fn target(
     config: &FontConfig,
     scale: ScaleFactor,
-    library: &Library,
+    library: &mut Library,
     primary: FaceId,
 ) -> Result<Target, FontError> {
     let ppem = f64::from(config.size.0) * scale.0;
@@ -445,6 +445,7 @@ fn target(
     }
     let face = library.face(primary).ok_or(FontError::NoFont)?;
     let (metrics, frame) = face.metrics.grid(ppem, config.hinting);
+    library.set_size(primary, ppem, frame.face_width, config.hinting);
     Ok(Target {
         metrics,
         frame,
