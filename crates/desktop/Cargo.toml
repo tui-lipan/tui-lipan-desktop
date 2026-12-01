@@ -11,7 +11,6 @@ publish.workspace = true
 png.workspace = true
 thiserror.workspace = true
 tui-lipan.workspace = true
-unicode-width.workspace = true
 tui-lipan-desktop-text.workspace = true
 tui-lipan-desktop-render.workspace = true
 tui-lipan-desktop-window.workspace = true

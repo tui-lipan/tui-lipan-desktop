@@ -1,24 +1,20 @@
-//! Runs a tui-lipan application in a native window.
+//! Runs a `tui-lipan` application in a native window.
 //!
 //! The only crate an application depends on. It connects the runtime, the window and the renderer.
 
-//! Native GPU desktop frontend for `tui-lipan` applications.
-
 mod app;
-mod captured;
-mod frame_scene;
 mod input;
 mod palette;
 mod scene;
 mod services;
 
 pub use app::{
-    CAPTURE_ENV, CAPTURE_EXIT_ENV, CaptureOptions, DesktopError, DesktopOptions, OffscreenOptions,
-    ThemePalette, WindowSize, render_offscreen, render_offscreen_with_props, run, run_with_props,
+    CAPTURE_DELAY_ENV, CAPTURE_ENV, CAPTURE_EXIT_ENV, CaptureOptions, DesktopError, DesktopOptions,
+    OffscreenOptions, ThemePalette, WindowSize, render_offscreen, render_offscreen_with_props, run,
+    run_with_props,
 };
-pub use frame_scene::{FrameScene, HyperlinkRun};
 pub use palette::Palette;
-pub use scene::CaptureScene;
+pub use scene::{FrameScene, HyperlinkRun};
 pub use tui_lipan_desktop_render::RenderError;
 pub use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, LogicalPx, PixelSize, ScaleFactor};
 pub use tui_lipan_desktop_window::ColorScheme;

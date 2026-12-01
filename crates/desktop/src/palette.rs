@@ -1,4 +1,4 @@
-use tui_lipan::capture::{CapturedCell, CellModifiers};
+use tui_lipan::capture::CellModifiers;
 use tui_lipan::host::CellRef;
 use tui_lipan::style::{Color, HostTerminalColors};
 
@@ -137,16 +137,6 @@ impl Palette {
         }
     }
 
-    pub(crate) fn cell(&self, cell: &CapturedCell) -> CellColors {
-        self.resolve_cell(
-            cell.fg,
-            cell.bg,
-            cell.underline_color,
-            cell.modifiers,
-            self.background,
-        )
-    }
-
     pub(crate) fn cell_ref(&self, cell: CellRef<'_>, default_bg: [u8; 3]) -> CellColors {
         self.resolve_cell(
             cell.fg(),
@@ -165,7 +155,6 @@ pub(crate) const fn with_alpha([r, g, b]: [u8; 3], alpha: u8) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tui_lipan::capture::CellModifiers;
 
     #[test]
     fn reverse_dim_and_bright_bold_resolve_in_display_order() {
@@ -176,27 +165,37 @@ mod tests {
             ..Palette::default()
         };
         palette.ansi[9] = [77, 88, 99];
-        let mut cell = CapturedCell {
-            symbol: String::from("a"),
-            fg: Color::Indexed(1),
-            bg: Color::Reset,
-            underline_color: Color::Reset,
-            modifiers: CellModifiers {
-                bold: true,
-                dim: true,
-                reverse: true,
-                ..CellModifiers::default()
-            },
+        let mods = CellModifiers {
+            bold: true,
+            dim: true,
+            reverse: true,
+            ..CellModifiers::default()
         };
         assert_eq!(
-            palette.cell(&cell),
+            palette.resolve_cell(
+                Color::Indexed(1),
+                Color::Reset,
+                Color::Reset,
+                mods,
+                palette.background,
+            ),
             CellColors {
                 fg: [12, 23, 34, 96],
                 bg: [77, 88, 99, 255],
                 underline: [12, 23, 34, 96],
             }
         );
-        cell.underline_color = Color::Indexed(232);
-        assert_eq!(palette.cell(&cell).underline, [8, 8, 8, 96]);
+        assert_eq!(
+            palette
+                .resolve_cell(
+                    Color::Indexed(1),
+                    Color::Reset,
+                    Color::Indexed(232),
+                    mods,
+                    palette.background,
+                )
+                .underline,
+            [8, 8, 8, 96]
+        );
     }
 }

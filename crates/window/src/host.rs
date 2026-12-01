@@ -350,12 +350,22 @@ impl OpenWindow {
         }
     }
 
+    fn sync_viewport_from_window(&mut self) {
+        let size = self.window.inner_size();
+        let scale = valid_scale(self.window.scale_factor()).unwrap_or(self.viewport.scale);
+        self.set_viewport(Viewport {
+            physical_size: [size.width, size.height],
+            scale,
+        });
+    }
+
     fn prepare<A: WindowApp>(
         &mut self,
         app: &mut A,
         shared: &SharedServices,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), A::Error> {
+        self.sync_viewport_from_window();
         self.drain_async_updates(shared);
         self.flush_coalesced();
         let now = Instant::now();

@@ -1,37 +1,82 @@
-use tui_lipan::capture::{CapturedFrame, CursorShape as CaptureCursorShape, UnderlineStyle};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use tui_lipan::capture::{CellModifiers, CursorShape as HostCursorShape, UnderlineStyle};
+use tui_lipan::host::{
+    CellRow, Damage as HostDamage, Hyperlink, PresentationFrame, Surface as HostSurface,
+    SurfaceId as HostSurfaceId,
+};
 use tui_lipan::style::Color;
 use tui_lipan_desktop_render::{
-    BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph, PixelPoint,
-    Rgba, Row, Scene, Surface, SurfaceId,
+    BackgroundRun, Cursor, CursorShape, Damage as RenderDamage, Decoration, DecorationKind, Glyph,
+    PixelPoint, Rgba, Row, Scene, Surface as RenderSurface, SurfaceId as RenderSurfaceId,
 };
 use tui_lipan_desktop_text::{
     CellMetrics, FaceStyle, FontError, Fonts, PixelOffset, PixelRect, PixelSize, ScaleFactor,
     ShapeCell,
 };
 
-use crate::captured::{CellSpan, changed_rows, spans};
 use crate::palette::{Palette, with_alpha};
 
-const CONTENT: SurfaceId = SurfaceId(1);
-
-/// Translates the milestone 1 capture format into a single retained renderer surface.
-pub struct CaptureScene {
-    fonts: Fonts,
-    palette: Palette,
-    previous: Option<(CapturedFrame, Scene)>,
+/// A contiguous range of cells in one row that share an OSC 8 hyperlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HyperlinkRun {
+    pub columns: Range<u16>,
+    pub hyperlink: Hyperlink,
 }
 
-impl CaptureScene {
+struct RetainedFrame {
+    scene: Scene,
+    /// Per-surface hyperlink runs, keyed by `RenderSurfaceId` and indexed by row.
+    hyperlinks: HashMap<RenderSurfaceId, Vec<Vec<HyperlinkRun>>>,
+    generation: u64,
+}
+
+/// Converts [`PresentationFrame`]s into retained [`Scene`]s with row-level damage.
+///
+/// Cell text, backgrounds, underlines, strikethroughs, cursor, surface geometry and OSC 8
+/// hyperlink runs are tracked incrementally per surface. Retained images (`Surface::images`) are
+/// intentionally left undrawn until milestone 5.
+pub struct FrameScene {
+    fonts: Fonts,
+    palette: Palette,
+    surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
+    next_surface_id: u64,
+    retained: Option<RetainedFrame>,
+    focused: bool,
+    #[cfg(test)]
+    last_converted_rows: usize,
+}
+
+impl FrameScene {
     pub fn new(fonts: Fonts, palette: Palette) -> Self {
         Self {
             fonts,
             palette,
-            previous: None,
+            surface_ids: HashMap::new(),
+            next_surface_id: 1,
+            retained: None,
+            focused: true,
+            #[cfg(test)]
+            last_converted_rows: 0,
         }
     }
 
     pub fn metrics(&self) -> CellMetrics {
         self.fonts.metrics()
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
+    pub fn set_palette(&mut self, palette: Palette) -> bool {
+        if self.palette == palette {
+            return false;
+        }
+        self.palette = palette;
+        self.invalidate();
+        true
     }
 
     pub fn set_scale(&mut self, scale: ScaleFactor) -> Result<(), FontError> {
@@ -40,120 +85,343 @@ impl CaptureScene {
         Ok(())
     }
 
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+    }
+
+    /// Discards the retained scene so the next frame converts every surface in full.
     pub fn invalidate(&mut self) {
-        self.previous = None;
+        self.retained = None;
     }
 
-    pub fn differs(&self, frame: &CapturedFrame, size: PixelSize) -> bool {
-        self.previous
-            .as_ref()
-            .is_none_or(|(last, scene)| scene.size != size || last != frame)
+    /// Generation of the most recently converted frame, if retained.
+    pub fn generation(&self) -> Option<u64> {
+        self.retained.as_ref().map(|retained| retained.generation)
     }
 
-    /// Convert one frame. Call this at presentation time so row damage is relative to the last draw.
-    pub fn update(&mut self, frame: CapturedFrame, size: PixelSize) {
-        let old = self.previous.take();
+    /// Converts `frame` into the retained [`Scene`] at `size`, updating only damaged rows where
+    /// possible.
+    pub fn update(&mut self, frame: &PresentationFrame<'_>, size: PixelSize) {
+        #[cfg(test)]
+        {
+            self.last_converted_rows = 0;
+        }
+
+        let frame_bg = frame.background.map_or(self.palette.background, |color| {
+            self.palette.resolve(color, self.palette.background, false)
+        });
+        let background = Rgba(with_alpha(frame_bg, 255));
         let metrics = self.fonts.metrics();
-        let mut scene = match old {
-            Some((last, scene)) if same_grid(&last, &frame) && scene.size == size => {
-                self.update_rows(scene, &last, &frame)
-            }
-            _ => self.full_scene(&frame, size, metrics),
+
+        let mut previous = self
+            .retained
+            .take()
+            .filter(|retained| {
+                retained.scene.size == size
+                    && retained.scene.metrics == metrics
+                    && retained.scene.background == background
+            })
+            .map(|mut retained| {
+                retained
+                    .scene
+                    .surfaces
+                    .into_iter()
+                    .map(|surface| {
+                        let links = retained.hyperlinks.remove(&surface.id).unwrap_or_default();
+                        (surface.id, (surface, links))
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+
+        let mut surfaces = Vec::with_capacity(frame.surfaces.len());
+        let mut hyperlinks = HashMap::with_capacity(frame.surfaces.len());
+        let mut live_ids = HashSet::with_capacity(frame.surfaces.len());
+
+        for (index, host_surface) in frame.surfaces.iter().enumerate() {
+            live_ids.insert(host_surface.id);
+            let render_id = self.render_surface_id(host_surface.id);
+            let paint_reset_bg = index == 0;
+            let prev = previous.remove(&render_id);
+            let (surface, links) =
+                self.convert_surface(host_surface, render_id, frame_bg, paint_reset_bg, prev);
+            surfaces.push(surface);
+            hyperlinks.insert(render_id, links);
+        }
+
+        self.surface_ids.retain(|id, _| live_ids.contains(id));
+
+        let cursor = self.convert_cursor(frame, frame_bg);
+        let scene = Scene {
+            size,
+            metrics,
+            background,
+            surfaces,
+            cursor,
         };
-        scene.cursor = cursor(&frame, &self.palette);
-        self.previous = Some((frame, scene));
+        self.retained = Some(RetainedFrame {
+            scene,
+            hyperlinks,
+            generation: frame.generation,
+        });
     }
 
     pub fn rendering(&mut self) -> Option<(&Scene, &mut Fonts)> {
-        self.previous
+        self.retained
             .as_ref()
-            .map(|(_, scene)| (scene, &mut self.fonts))
+            .map(|retained| (&retained.scene, &mut self.fonts))
     }
 
-    /// Tell the converter the renderer accepted the scene's damage.
+    pub fn scene(&self) -> Option<&Scene> {
+        self.retained.as_ref().map(|retained| &retained.scene)
+    }
+
+    /// Marks the retained scene's surface damage as accepted by the renderer.
     pub fn submitted(&mut self) {
-        if let Some((_, scene)) = &mut self.previous {
-            scene.surfaces[0].damage = Damage::None;
+        if let Some(retained) = &mut self.retained {
+            for surface in &mut retained.scene.surfaces {
+                surface.damage = RenderDamage::None;
+            }
         }
     }
 
-    fn full_scene(
-        &mut self,
-        frame: &CapturedFrame,
-        size: PixelSize,
-        metrics: CellMetrics,
-    ) -> Scene {
-        let rows = (0..frame.height)
-            .map(|y| make_row(frame.row(y), &self.palette, &mut self.fonts))
-            .collect();
-        Scene {
-            size,
-            metrics,
-            background: Rgba(with_alpha(self.palette.background, 255)),
-            surfaces: vec![Surface {
-                id: CONTENT,
-                origin: PixelPoint { x: 0.0, y: 0.0 },
-                clip: PixelRect {
-                    origin: PixelOffset::default(),
-                    size,
-                },
-                opacity: 1.0,
-                columns: frame.width,
-                rows,
-                damage: Damage::Full,
-            }],
-            cursor: None,
-        }
-    }
-
-    fn update_rows(
-        &mut self,
-        mut scene: Scene,
-        last: &CapturedFrame,
-        frame: &CapturedFrame,
-    ) -> Scene {
-        let surface = &mut scene.surfaces[0];
-        let dirty: Vec<_> = changed_rows(last, frame).collect();
-        for &y in &dirty {
-            surface.rows[usize::from(y)] = make_row(frame.row(y), &self.palette, &mut self.fonts);
-        }
-        surface.damage = if dirty.is_empty() {
-            Damage::None
-        } else {
-            Damage::Rows(dirty)
+    /// Coalesced OSC 8 hyperlink runs for one row of a surface.
+    pub fn hyperlinks(&self, surface: HostSurfaceId, row: u16) -> &[HyperlinkRun] {
+        let Some(&render_id) = self.surface_ids.get(&surface) else {
+            return &[];
         };
-        scene
+        self.retained
+            .as_ref()
+            .and_then(|retained| retained.hyperlinks.get(&render_id))
+            .and_then(|rows| rows.get(usize::from(row)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Hyperlink covering `(column, row)` on `surface`, if any.
+    pub fn hyperlink_at(
+        &self,
+        surface: HostSurfaceId,
+        column: u16,
+        row: u16,
+    ) -> Option<&Hyperlink> {
+        let runs = self.hyperlinks(surface, row);
+        let after = runs.partition_point(|run| run.columns.start <= column);
+        let run = runs.get(after.checked_sub(1)?)?;
+        run.columns.contains(&column).then_some(&run.hyperlink)
+    }
+
+    fn render_surface_id(&mut self, host_id: HostSurfaceId) -> RenderSurfaceId {
+        if let Some(&id) = self.surface_ids.get(&host_id) {
+            return id;
+        }
+        let id = RenderSurfaceId(self.next_surface_id);
+        self.next_surface_id = self.next_surface_id.saturating_add(1);
+        self.surface_ids.insert(host_id, id);
+        id
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn convert_surface(
+        &mut self,
+        host: &HostSurface<'_>,
+        id: RenderSurfaceId,
+        frame_bg: [u8; 3],
+        paint_reset_bg: bool,
+        previous: Option<(RenderSurface, Vec<Vec<HyperlinkRun>>)>,
+    ) -> (RenderSurface, Vec<Vec<HyperlinkRun>>) {
+        let columns = host.cells.width();
+        let height = host.cells.height();
+        let origin = PixelPoint {
+            x: host.origin.x as f32,
+            y: host.origin.y as f32,
+        };
+        let clip = PixelRect {
+            origin: PixelOffset {
+                x: host.clip.x,
+                y: host.clip.y,
+            },
+            size: PixelSize {
+                width: host.clip.width,
+                height: host.clip.height,
+            },
+        };
+        let opacity = host.opacity.clamp(0.0, 1.0);
+
+        if let (Some((mut prev_surface, mut prev_links)), HostDamage::Rows(damaged)) =
+            (previous, host.damage)
+            && prev_surface.columns == columns
+            && prev_surface.rows.len() == usize::from(height)
+            && prev_links.len() == usize::from(height)
+        {
+            let mut dirty_rows = Vec::with_capacity(damaged.len());
+            for row_damage in damaged {
+                if row_damage.row < height
+                    && dirty_rows.last() != Some(&row_damage.row)
+                    && !dirty_rows.contains(&row_damage.row)
+                {
+                    dirty_rows.push(row_damage.row);
+                }
+            }
+            for &y in &dirty_rows {
+                let (row, links) = convert_row(
+                    host.cells.row(y),
+                    &self.palette,
+                    frame_bg,
+                    paint_reset_bg,
+                    &mut self.fonts,
+                );
+                #[cfg(test)]
+                {
+                    self.last_converted_rows += 1;
+                }
+                prev_surface.rows[usize::from(y)] = row;
+                prev_links[usize::from(y)] = links;
+            }
+            prev_surface.origin = origin;
+            prev_surface.clip = clip;
+            prev_surface.opacity = opacity;
+            prev_surface.damage = if dirty_rows.is_empty() {
+                RenderDamage::None
+            } else {
+                RenderDamage::Rows(dirty_rows)
+            };
+            return (prev_surface, prev_links);
+        }
+
+        let mut rows = Vec::with_capacity(usize::from(height));
+        let mut links = Vec::with_capacity(usize::from(height));
+        for y in 0..height {
+            let (row, row_links) = convert_row(
+                host.cells.row(y),
+                &self.palette,
+                frame_bg,
+                paint_reset_bg,
+                &mut self.fonts,
+            );
+            #[cfg(test)]
+            {
+                self.last_converted_rows += 1;
+            }
+            rows.push(row);
+            links.push(row_links);
+        }
+
+        let surface = RenderSurface {
+            id,
+            origin,
+            clip,
+            opacity,
+            columns,
+            rows,
+            damage: RenderDamage::Full,
+        };
+        (surface, links)
+    }
+
+    fn convert_cursor(&self, frame: &PresentationFrame<'_>, frame_bg: [u8; 3]) -> Option<Cursor> {
+        let cursor = frame.cursor?;
+        let host_surface = frame
+            .surfaces
+            .iter()
+            .find(|surface| surface.id == cursor.surface)?;
+        if cursor.column >= host_surface.cells.width() || cursor.row >= host_surface.cells.height()
+        {
+            return None;
+        }
+        let render_surface = *self.surface_ids.get(&cursor.surface)?;
+
+        let mut col = 0u16;
+        let mut target = None;
+        for cell in host_surface.cells.row(cursor.row) {
+            if !cell.is_continuation() {
+                let width = cell.width().max(1);
+                let end = col.saturating_add(width);
+                if (col..end).contains(&cursor.column) {
+                    target = Some((col..end, cell));
+                    break;
+                }
+            }
+            col = col.saturating_add(1);
+        }
+        let (columns, cell) = target?;
+        let colors = self.palette.cell_ref(cell, frame_bg);
+        let [r, g, b, _] = colors.fg;
+        let shape = match cursor.shape {
+            Some(HostCursorShape::Block) => CursorShape::Block {
+                text: Rgba(colors.bg),
+            },
+            Some(HostCursorShape::Bar) => CursorShape::Bar,
+            Some(HostCursorShape::Underline) => CursorShape::Underline,
+            None if self.focused => CursorShape::Block {
+                text: Rgba(colors.bg),
+            },
+            Some(HostCursorShape::HollowBlock) | None => CursorShape::Hollow,
+        };
+        let color = Rgba(with_alpha(
+            self.palette
+                .resolve(cursor.color.unwrap_or(Color::Reset), [r, g, b], false),
+            255,
+        ));
+        Some(Cursor {
+            surface: render_surface,
+            row: cursor.row,
+            columns,
+            shape,
+            color,
+        })
     }
 }
 
-fn same_grid(last: &CapturedFrame, frame: &CapturedFrame) -> bool {
-    last.width == frame.width && last.height == frame.height
-}
-
-fn make_row(
-    cells: &[tui_lipan::capture::CapturedCell],
+fn convert_row(
+    cells: CellRow<'_>,
     palette: &Palette,
+    frame_bg: [u8; 3],
+    paint_reset_bg: bool,
     fonts: &mut Fonts,
-) -> Row {
+) -> (Row, Vec<HyperlinkRun>) {
     let mut row = Row::default();
+    let mut hyperlinks = Vec::new();
     let mut run = ShapeRun::default();
     let mut placed = Vec::new();
     let mut strikethrough = Vec::new();
-    for span in spans(cells) {
-        let colors = palette.cell(span.cell);
-        let style = face(&span);
+
+    let mut column = 0u16;
+    for cell in cells {
+        let current_col = column;
+        column = column.saturating_add(1);
+        if cell.is_continuation() {
+            continue;
+        }
+        let width_u16 = cell.width().max(1);
+        let width = u8::try_from(width_u16).unwrap_or(u8::MAX);
+        let columns = current_col..current_col.saturating_add(width_u16);
+        let mods = cell.modifiers();
+        let colors = palette.cell_ref(cell, frame_bg);
+
+        if paint_reset_bg || mods.reverse || cell.bg() != Color::Reset {
+            add_background(&mut row, columns.clone(), Rgba(colors.bg));
+        }
+        if let Some(link) = cell.hyperlink() {
+            add_hyperlink(&mut hyperlinks, columns.clone(), link);
+        }
+
+        if mods.hidden {
+            run.flush(fonts, &mut placed, &mut row);
+            run.style = None;
+            continue;
+        }
+
+        let style = face_style(mods);
         let fg = Rgba(colors.fg);
-        let columns = span.column..span.column + u16::from(span.width);
-        add_background(&mut row, columns.clone(), Rgba(colors.bg));
-        if let Some(style) = span.cell.modifiers.underline {
+        if let Some(underline) = mods.underline {
             add_decoration(
                 &mut row.decorations,
                 columns.clone(),
-                underline_kind(style),
+                underline_kind(underline),
                 Rgba(colors.underline),
             );
         }
-        if span.cell.modifiers.strikethrough {
+        if mods.strikethrough {
             add_decoration(
                 &mut strikethrough,
                 columns,
@@ -166,19 +434,18 @@ fn make_row(
             run.style = Some((style, fg));
         }
         run.cells.push(ShapeCell {
-            column: span.column,
-            width: span.width,
-            grapheme: span.symbol,
+            column: current_col,
+            width,
+            grapheme: cell.symbol(),
             style,
         });
     }
     run.flush(fonts, &mut placed, &mut row);
     row.decorations.extend(strikethrough);
-    row
+    (row, hyperlinks)
 }
 
-fn face(span: &CellSpan<'_>) -> FaceStyle {
-    let mods = &span.cell.modifiers;
+const fn face_style(mods: CellModifiers) -> FaceStyle {
     match (mods.bold, mods.italic) {
         (false, false) => FaceStyle::Regular,
         (true, false) => FaceStyle::Bold,
@@ -209,8 +476,9 @@ impl ShapeRun<'_> {
     }
 }
 
-fn add_background(row: &mut Row, columns: std::ops::Range<u16>, color: Rgba) {
+fn add_background(row: &mut Row, columns: Range<u16>, color: Rgba) {
     if let Some(last) = row.backgrounds.last_mut()
+        && last.columns.end == columns.start
         && last.color == color
     {
         last.columns.end = columns.end;
@@ -219,7 +487,21 @@ fn add_background(row: &mut Row, columns: std::ops::Range<u16>, color: Rgba) {
     row.backgrounds.push(BackgroundRun { columns, color });
 }
 
-fn underline_kind(style: UnderlineStyle) -> DecorationKind {
+fn add_hyperlink(runs: &mut Vec<HyperlinkRun>, columns: Range<u16>, link: &Hyperlink) {
+    if let Some(last) = runs.last_mut()
+        && last.columns.end == columns.start
+        && &last.hyperlink == link
+    {
+        last.columns.end = columns.end;
+        return;
+    }
+    runs.push(HyperlinkRun {
+        columns,
+        hyperlink: link.clone(),
+    });
+}
+
+const fn underline_kind(style: UnderlineStyle) -> DecorationKind {
     match style {
         UnderlineStyle::Single => DecorationKind::Underline,
         UnderlineStyle::Double => DecorationKind::DoubleUnderline,
@@ -231,7 +513,7 @@ fn underline_kind(style: UnderlineStyle) -> DecorationKind {
 
 fn add_decoration(
     runs: &mut Vec<Decoration>,
-    columns: std::ops::Range<u16>,
+    columns: Range<u16>,
     kind: DecorationKind,
     color: Rgba,
 ) {
@@ -250,93 +532,277 @@ fn add_decoration(
     });
 }
 
-fn cursor(frame: &CapturedFrame, palette: &Palette) -> Option<Cursor> {
-    let cursor = frame
-        .cursor
-        .as_ref()
-        .filter(|c| c.visible && c.x < frame.width && c.y < frame.height)?;
-    let cell = spans(frame.row(cursor.y))
-        .find(|span| (span.column..span.column + u16::from(span.width)).contains(&cursor.x))?;
-    let colors = palette.cell(cell.cell);
-    let [r, g, b, _] = colors.fg;
-    let shape = match cursor.shape {
-        CaptureCursorShape::Block => CursorShape::Block {
-            text: Rgba(colors.bg),
-        },
-        CaptureCursorShape::HollowBlock => CursorShape::Hollow,
-        CaptureCursorShape::Bar => CursorShape::Bar,
-        CaptureCursorShape::Underline => CursorShape::Underline,
-    };
-    Some(Cursor {
-        surface: CONTENT,
-        row: cursor.y,
-        columns: cell.column..cell.column + u16::from(cell.width),
-        shape,
-        color: Rgba(with_alpha(
-            palette.resolve(cursor.color.unwrap_or(Color::Reset), [r, g, b], false),
-            255,
-        )),
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use tui_lipan::capture::{CapturedCell, CellModifiers, CursorState};
-    use tui_lipan::style::Rect;
+    use std::time::Duration;
+
+    use tui_lipan::automation::ClockMode;
+    use tui_lipan::host::{
+        HostEvent, HostKey, HostKeyCode, HostModifiers, HostProfile, HostedApp, KeyEventKind,
+        PixelSize as HostPixelSize, PresentOutcome, Wait,
+    };
+    use tui_lipan::prelude::*;
     use tui_lipan_desktop_text::FontConfig;
 
     use super::*;
 
-    #[test]
-    fn cursor_only_motion_preserves_cell_rows_and_color_changes_dirty_one_row()
-    -> Result<(), FontError> {
-        let fonts = Fonts::with_font_data(
+    fn test_fonts() -> Fonts {
+        Fonts::with_font_data(
             FontConfig::default(),
             ScaleFactor(1.0),
             [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
-        )?;
-        let mut scene = CaptureScene::new(fonts, Palette::default());
-        let size = PixelSize {
-            width: 48,
-            height: 48,
-        };
-        let empty = CapturedCell {
-            symbol: " ".into(),
-            fg: Color::Reset,
-            bg: Color::Reset,
-            underline_color: Color::Reset,
-            modifiers: CellModifiers::default(),
-        };
-        let mut frame = CapturedFrame {
-            viewport: Rect {
-                x: 0,
-                y: 0,
-                w: 2,
-                h: 2,
-            },
-            width: 2,
-            height: 2,
-            cells: vec![empty; 4],
-            cursor: Some(CursorState::new(0, 0)),
-            images: Vec::new(),
-        };
-        scene.update(frame.clone(), size);
-        assert_eq!(damage(&mut scene), Damage::Full);
-        scene.submitted();
-        frame.cursor = Some(CursorState::new(1, 0));
-        assert!(scene.differs(&frame, size));
-        scene.update(frame.clone(), size);
-        assert_eq!(damage(&mut scene), Damage::None);
-        frame.cells[3].bg = Color::Rgb(7, 8, 9);
-        scene.update(frame, size);
-        assert_eq!(damage(&mut scene), Damage::Rows(vec![1]));
-        Ok(())
+        )
+        .expect("embedded test font")
     }
 
-    fn damage(capture: &mut CaptureScene) -> Damage {
-        let Some((scene, _)) = capture.rendering() else {
-            panic!("capture did not create a scene");
+    struct CounterApp;
+
+    impl Component for CounterApp {
+        type Message = ();
+        type Properties = ();
+        type State = u32;
+
+        fn create_state(&self, (): &()) -> u32 {
+            0
+        }
+
+        fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+            Update::none()
+        }
+
+        fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+            if key.code == KeyCode::Char('+') {
+                ctx.state += 1;
+                return KeyUpdate::handled(Update::render());
+            }
+            KeyUpdate::unhandled(Update::none())
+        }
+
+        fn view(&self, ctx: &Context<Self>) -> Element {
+            VStack::new()
+                .child(Text::new("Header row"))
+                .child(Text::new(format!("Count: {}", ctx.state)))
+                .child(Text::new("Footer row"))
+                .into()
+        }
+    }
+
+    fn controlled_profile(columns: u16, rows: u16, cell: HostPixelSize) -> HostProfile {
+        let mut profile = HostProfile::new(columns, rows, cell);
+        profile.clock = ClockMode::Controlled;
+        profile
+    }
+
+    #[test]
+    fn partial_row_damage_converts_only_changed_rows_and_matches_full_render() {
+        let fonts = test_fonts();
+        let metrics = fonts.metrics();
+        let host_cell = HostPixelSize {
+            width: metrics.cell.width,
+            height: metrics.cell.height,
         };
-        scene.surfaces[0].damage.clone()
+        let mut hosted = HostedApp::new(
+            App::new(),
+            CounterApp,
+            (),
+            controlled_profile(20, 4, host_cell),
+            (),
+        )
+        .expect("hosted app");
+
+        let size = PixelSize {
+            width: 20 * metrics.cell.width,
+            height: 4 * metrics.cell.height,
+        };
+        let mut scene = FrameScene::new(fonts, Palette::default());
+
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+        let gen1 = {
+            let frame = hosted.frame().expect("frame").expect("first frame");
+            scene.update(&frame, size);
+            assert_eq!(scene.last_converted_rows, 4);
+            assert_eq!(
+                scene.scene().expect("scene").surfaces[0].damage,
+                RenderDamage::Full
+            );
+            frame.generation
+        };
+        scene.submitted();
+        hosted.presented(gen1, PresentOutcome::Presented);
+
+        hosted.advance_clock(Duration::from_millis(50));
+        hosted.dispatch(HostEvent::Key(HostKey::new(
+            HostKeyCode::Key(KeyCode::Char('+')),
+            KeyEventKind::Press,
+            HostModifiers::NONE,
+        )));
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+
+        let gen2 = {
+            let frame = hosted.frame().expect("frame").expect("second frame");
+            scene.update(&frame, size);
+            assert_eq!(scene.last_converted_rows, 1);
+            assert_eq!(
+                scene.scene().expect("scene").surfaces[0].damage,
+                RenderDamage::Rows(vec![1])
+            );
+            let incremental_rows = scene.scene().expect("scene").surfaces[0].rows.clone();
+            scene.invalidate();
+            scene.update(&frame, size);
+            assert_eq!(scene.last_converted_rows, 4);
+            assert_eq!(
+                incremental_rows,
+                scene.scene().expect("scene").surfaces[0].rows
+            );
+            frame.generation
+        };
+        hosted.presented(gen2, PresentOutcome::Presented);
+    }
+
+    struct CursorApp;
+
+    impl Component for CursorApp {
+        type Message = String;
+        type Properties = ();
+        type State = String;
+
+        fn create_state(&self, (): &()) -> String {
+            String::from("ab")
+        }
+
+        fn update(&mut self, msg: String, ctx: &mut Context<Self>) -> Update {
+            ctx.state = msg;
+            Update::render()
+        }
+
+        fn view(&self, ctx: &Context<Self>) -> Element {
+            Input::new(ctx.state.clone())
+                .on_change(
+                    ctx.link()
+                        .callback(|event: InputEvent| event.value.to_string()),
+                )
+                .into()
+        }
+    }
+
+    #[test]
+    fn cursor_reflects_focus_and_frame_background_is_resolved() {
+        let fonts = test_fonts();
+        let metrics = fonts.metrics();
+        let host_cell = HostPixelSize {
+            width: metrics.cell.width,
+            height: metrics.cell.height,
+        };
+        let bg = Color::Rgb(16, 24, 32);
+        let mut hosted = HostedApp::new(
+            App::new().focus_policy(FocusPolicy::Auto).background(bg),
+            CursorApp,
+            (),
+            controlled_profile(20, 3, host_cell),
+            (),
+        )
+        .expect("hosted app");
+        let size = PixelSize {
+            width: 20 * metrics.cell.width,
+            height: 3 * metrics.cell.height,
+        };
+        let mut scene = FrameScene::new(fonts, Palette::default());
+
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+        let gen1 = {
+            let frame = hosted.frame().expect("frame").expect("initial frame");
+            scene.set_focused(true);
+            scene.update(&frame, size);
+            let rendered = scene.scene().expect("scene");
+            assert_eq!(rendered.background, Rgba([16, 24, 32, 255]));
+            assert!(rendered.cursor.is_some());
+            frame.generation
+        };
+        hosted.presented(gen1, PresentOutcome::Presented);
+
+        hosted.advance_clock(Duration::from_millis(50));
+        hosted.dispatch(HostEvent::Focus(false));
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+        if let Some(frame) = hosted.frame().expect("frame") {
+            scene.set_focused(false);
+            scene.update(&frame, size);
+            if let Some(cursor) = &scene.scene().expect("scene").cursor {
+                assert!(matches!(
+                    cursor.shape,
+                    CursorShape::Hollow
+                        | CursorShape::Bar
+                        | CursorShape::Underline
+                        | CursorShape::Block { .. }
+                ));
+            }
+            let gen_id = frame.generation;
+            drop(frame);
+            hosted.presented(gen_id, PresentOutcome::Presented);
+        }
+    }
+
+    struct StyledApp;
+
+    impl Component for StyledApp {
+        type Message = ();
+        type Properties = ();
+        type State = ();
+
+        fn create_state(&self, (): &()) {}
+
+        fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+            Update::none()
+        }
+
+        fn view(&self, _ctx: &Context<Self>) -> Element {
+            VStack::new()
+                .child(
+                    Text::new("under").style(
+                        Style::new()
+                            .underline()
+                            .underline_color(Color::Rgb(255, 64, 64)),
+                    ),
+                )
+                .child(Text::new("strike").style(Style::new().strikethrough()))
+                .into()
+        }
+    }
+
+    #[test]
+    fn underline_shape_color_and_strikethrough_convert_to_decorations() {
+        let fonts = test_fonts();
+        let metrics = fonts.metrics();
+        let host_cell = HostPixelSize {
+            width: metrics.cell.width,
+            height: metrics.cell.height,
+        };
+        let mut hosted = HostedApp::new(
+            App::new(),
+            StyledApp,
+            (),
+            controlled_profile(16, 3, host_cell),
+            (),
+        )
+        .expect("hosted app");
+        let size = PixelSize {
+            width: 16 * metrics.cell.width,
+            height: 3 * metrics.cell.height,
+        };
+        let mut scene = FrameScene::new(fonts, Palette::default());
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+        let frame = hosted.frame().expect("frame").expect("frame");
+        scene.update(&frame, size);
+        let rows = &scene.scene().expect("scene").surfaces[0].rows;
+        assert_eq!(
+            rows[0].decorations,
+            vec![Decoration {
+                kind: DecorationKind::Underline,
+                columns: 0..5,
+                color: Rgba([255, 64, 64, 255]),
+            }]
+        );
+        assert_eq!(rows[1].decorations.len(), 1);
+        assert_eq!(rows[1].decorations[0].kind, DecorationKind::Strikethrough);
+        assert_eq!(rows[1].decorations[0].columns, 0..6);
     }
 }

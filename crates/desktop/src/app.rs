@@ -18,9 +18,9 @@ use tui_lipan_desktop_window::{
     Waker, WindowApp, WindowError, WindowOptions, WindowServices,
 };
 
-use crate::frame_scene::FrameScene;
 use crate::input::{InputAdapter, grid_for_pixels, host_resize};
 use crate::palette::Palette;
+use crate::scene::FrameScene;
 use crate::services::{ServiceBridge, to_host_color_scheme};
 
 /// Environment variable specifying a PNG path for capturing a running window's first presented
@@ -29,6 +29,11 @@ pub const CAPTURE_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE";
 
 /// Environment variable requesting a clean exit right after writing [`CAPTURE_ENV`].
 pub const CAPTURE_EXIT_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE_EXIT";
+
+/// Environment variable setting an optional settle delay in milliseconds before writing
+/// [`CAPTURE_ENV`] (useful on tiling/Wayland compositors that deliver final size or fractional
+/// scale immediately after initial map).
+pub const CAPTURE_DELAY_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS";
 
 const METRICS_ENV: &str = "TUI_LIPAN_DESKTOP_METRICS";
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(16);
@@ -103,17 +108,19 @@ impl ThemePalette {
     }
 }
 
-/// Captures a running window's first presented frame to a PNG file.
+/// Captures a running window's presented frame to a PNG file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureOptions {
     pub path: PathBuf,
     /// Exit the window cleanly once the capture has been written.
     pub exit_after_capture: bool,
+    /// Optional delay after the first presented frame (reset on resize/scale) before saving.
+    pub delay: Duration,
 }
 
 impl CaptureOptions {
-    /// Reads capture settings from `TUI_LIPAN_DESKTOP_CAPTURE` and
-    /// `TUI_LIPAN_DESKTOP_CAPTURE_EXIT`.
+    /// Reads capture settings from `TUI_LIPAN_DESKTOP_CAPTURE`,
+    /// `TUI_LIPAN_DESKTOP_CAPTURE_EXIT`, and `TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS`.
     pub fn from_env() -> Option<Self> {
         let path = env::var_os(CAPTURE_ENV).filter(|v| !v.is_empty())?;
         let exit_after_capture = env::var(CAPTURE_EXIT_ENV).is_ok_and(|value| {
@@ -122,9 +129,14 @@ impl CaptureOptions {
                 "1" | "true" | "yes"
             )
         });
+        let delay = env::var(CAPTURE_DELAY_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map_or(Duration::ZERO, Duration::from_millis);
         Some(Self {
             path: PathBuf::from(path),
             exit_after_capture,
+            delay,
         })
     }
 }
@@ -288,6 +300,7 @@ where
         last_presented_gen: None,
         loss_recoveries: 0,
         capture_done: false,
+        capture_deadline: None,
         capture_exit_pending: false,
         metrics: MetricsLog::from_env(started_at),
         pending_key_at: None,
@@ -439,6 +452,7 @@ struct DesktopApp<C: Component> {
     last_presented_gen: Option<u64>,
     loss_recoveries: u8,
     capture_done: bool,
+    capture_deadline: Option<Instant>,
     capture_exit_pending: bool,
     metrics: MetricsLog,
     pending_key_at: Option<Instant>,
@@ -462,6 +476,13 @@ impl<C: Component + 'static> DesktopApp<C> {
         if grid != self.grid || cell_pixels != self.cell_pixels {
             self.grid = grid;
             self.cell_pixels = cell_pixels;
+            if let Some(capture) = &self.options.capture
+                && !self.capture_done
+                && !capture.delay.is_zero()
+                && self.capture_deadline.is_some()
+            {
+                self.capture_deadline = Some(Instant::now() + capture.delay);
+            }
             if let Some(hosted) = &mut self.hosted {
                 hosted.dispatch(HostEvent::Resize(host_resize(grid, cell_pixels)));
             }
@@ -514,6 +535,27 @@ impl<C: Component + 'static> DesktopApp<C> {
         let Some(capture) = &self.options.capture else {
             return Ok(());
         };
+        if !capture.delay.is_zero() {
+            let now = Instant::now();
+            match self.capture_deadline {
+                None => {
+                    self.capture_deadline = Some(now + capture.delay);
+                    return Ok(());
+                }
+                Some(deadline) if now < deadline => return Ok(()),
+                Some(_) => {}
+            }
+        }
+        self.write_capture_now()
+    }
+
+    fn write_capture_now(&mut self) -> Result<(), DesktopError> {
+        if self.capture_done {
+            return Ok(());
+        }
+        let Some(capture) = &self.options.capture else {
+            return Ok(());
+        };
         let SurfaceState::Configured { renderer, .. } = &self.surface else {
             return Ok(());
         };
@@ -528,6 +570,7 @@ impl<C: Component + 'static> DesktopApp<C> {
         }
         fs::write(&capture.path, png)?;
         self.capture_done = true;
+        self.capture_deadline = None;
         if capture.exit_after_capture {
             self.capture_exit_pending = true;
         }
@@ -804,6 +847,20 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             }
         };
 
+        if let Some(deadline) = self.capture_deadline
+            && !self.capture_done
+            && update.now >= deadline
+        {
+            self.write_capture_now()?;
+            if self.capture_exit_pending {
+                return Ok(Schedule::Exit);
+            }
+        }
+
+        let capture_deadline = (!self.capture_done)
+            .then_some(self.capture_deadline)
+            .flatten();
+
         Ok(match wait {
             Wait::Exit => {
                 self.frame_ready = false;
@@ -811,16 +868,19 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             }
             Wait::Now => {
                 self.frame_ready = true;
-                Schedule::Redraw { deadline: None }
+                Schedule::Redraw {
+                    deadline: capture_deadline,
+                }
             }
             Wait::Until(deadline) => {
                 self.frame_ready = false;
-                Schedule::UpdateAt(deadline)
+                let next = capture_deadline.map_or(deadline, |cap| cap.min(deadline));
+                Schedule::UpdateAt(next)
             }
             Wait::Idle => {
                 self.frame_ready = false;
                 self.pending_key_at = None;
-                Schedule::Wait
+                capture_deadline.map_or(Schedule::Wait, Schedule::UpdateAt)
             }
         })
     }
@@ -866,7 +926,13 @@ impl MetricsLog {
         let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
             return;
         };
-        if !self.first_frame_logged {
+        if self.first_frame_logged {
+            let _ = writeln!(
+                file,
+                "frame scale={} width={} height={}",
+                viewport.scale, viewport.physical_size[0], viewport.physical_size[1]
+            );
+        } else {
             self.first_frame_logged = true;
             let cold_us = now.saturating_duration_since(self.started_at).as_micros();
             let _ = writeln!(
