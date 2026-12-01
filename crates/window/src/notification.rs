@@ -73,6 +73,20 @@ pub fn sanitize_plain_text(text: &str) -> String {
     out
 }
 
+/// Sanitizes plain-text notification body text by stripping control characters other than `\n`
+/// and `\t` without escaping XML/Pango markup entities.
+pub fn sanitize_plain_body(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Escapes XML/Pango markup entities in untrusted notification body text and strips control
 /// characters other than `\n` and `\t`.
 pub fn escape_markup(text: &str) -> String {
@@ -90,6 +104,15 @@ pub fn escape_markup(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn format_freedesktop_body(text: &str, supports_body_markup: bool) -> String {
+    if supports_body_markup {
+        escape_markup(text)
+    } else {
+        sanitize_plain_body(text)
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -248,7 +271,7 @@ impl NotificationService {
     pub fn send(&self, notification: Notification) -> NotificationRequestId {
         let request = self.alloc_request();
         if sanitize_plain_text(&notification.summary).trim().is_empty()
-            && escape_markup(&notification.body).trim().is_empty()
+            && sanitize_plain_body(&notification.body).trim().is_empty()
         {
             self.emit(NotificationEvent {
                 id: request,
@@ -356,7 +379,7 @@ mod platform {
 
     use super::{
         Notification, NotificationBackend, NotificationId, NotificationTimeout,
-        NotificationUrgency, escape_markup, sanitize_plain_text,
+        NotificationUrgency, format_freedesktop_body, sanitize_plain_text,
     };
     use crate::services::ServiceError;
 
@@ -367,6 +390,9 @@ mod platform {
     pub(super) struct PlatformBackend {
         app_name: String,
         connection: Option<Connection>,
+        /// Cached `body-markup` capability for the active D-Bus connection.
+        /// `None` means not queried yet; an unknown/failing answer defaults to `true`.
+        body_markup: Option<bool>,
     }
 
     impl PlatformBackend {
@@ -374,7 +400,13 @@ mod platform {
             Self {
                 app_name,
                 connection: None,
+                body_markup: None,
             }
+        }
+
+        fn reset_connection(&mut self) {
+            self.connection = None;
+            self.body_markup = None;
         }
 
         async fn ensure_connection(&mut self) -> Result<&Connection, ServiceError> {
@@ -383,6 +415,7 @@ mod platform {
                     .await
                     .map_err(|err| dbus_failed(&err))?;
                 self.connection = Some(conn);
+                self.body_markup = None;
             }
             self.connection
                 .as_ref()
@@ -391,6 +424,23 @@ mod platform {
                     detail: String::from("D-Bus session connection unavailable"),
                 })
         }
+
+        async fn supports_body_markup(&mut self, proxy: &Proxy<'_>) -> bool {
+            if let Some(supported) = self.body_markup {
+                return supported;
+            }
+            // Query once per connection. If the server does not implement GetCapabilities or
+            // fails, assume markup may be interpreted and escape untrusted text defensively.
+            let supported = match proxy
+                .call::<_, _, Vec<String>>("GetCapabilities", &())
+                .await
+            {
+                Ok(capabilities) => capabilities.iter().any(|cap| cap == "body-markup"),
+                Err(_) => true,
+            };
+            self.body_markup = Some(supported);
+            supported
+        }
     }
 
     impl NotificationBackend for PlatformBackend {
@@ -398,7 +448,7 @@ mod platform {
             let app_name = self.app_name.clone();
             let replaces_id = notification.replaces.map_or(0, |id| id.0);
             let summary = sanitize_plain_text(&notification.summary);
-            let body = escape_markup(&notification.body);
+            let raw_body = notification.body;
             let urgency: u8 = match notification.urgency {
                 NotificationUrgency::Low => 0,
                 NotificationUrgency::Normal => 1,
@@ -411,10 +461,12 @@ mod platform {
             };
 
             let result = zbus::block_on(async {
-                let conn = self.ensure_connection().await?;
-                let proxy = Proxy::new(conn, NOTIFY_SERVICE, NOTIFY_PATH, NOTIFY_INTERFACE)
+                let conn = self.ensure_connection().await?.clone();
+                let proxy = Proxy::new(&conn, NOTIFY_SERVICE, NOTIFY_PATH, NOTIFY_INTERFACE)
                     .await
                     .map_err(|err| dbus_failed(&err))?;
+                let supports_markup = self.supports_body_markup(&proxy).await;
+                let body = format_freedesktop_body(&raw_body, supports_markup);
                 let actions: Vec<&str> = Vec::new();
                 let mut hints: HashMap<&str, Variant<'_>> = HashMap::with_capacity(1);
                 hints.insert("urgency", Variant::U8(urgency));
@@ -437,8 +489,8 @@ mod platform {
                 Ok(NotificationId(assigned))
             });
             if result.is_err() {
-                // Reconnect on the next request if the session bus restarted.
-                self.connection = None;
+                // Reconnect and re-query capabilities on the next request if the bus restarted.
+                self.reset_connection();
             }
             result
         }
@@ -455,7 +507,7 @@ mod platform {
                     .map_err(|err| dbus_failed(&err))
             });
             if result.is_err() {
-                self.connection = None;
+                self.reset_connection();
             }
             result
         }
@@ -736,9 +788,14 @@ mod tests {
 
     #[test]
     fn escapes_untrusted_markup_and_strips_control_characters() {
+        let raw = "<a href=\"http://evil\">R&D 'alert'</a>\x00\x07\nline\t2";
         assert_eq!(
-            escape_markup("<a href=\"http://evil\">R&D 'alert'</a>\x00\x07\nline\t2"),
+            format_freedesktop_body(raw, true),
             "&lt;a href=&quot;http://evil&quot;&gt;R&amp;D &apos;alert&apos;&lt;/a&gt;\nline\t2"
+        );
+        assert_eq!(
+            format_freedesktop_body(raw, false),
+            "<a href=\"http://evil\">R&D 'alert'</a>\nline\t2"
         );
         assert_eq!(sanitize_plain_text("Build\ndone\t\x00\x1b"), "Build done ");
     }
@@ -897,6 +954,10 @@ mod tests {
             std::env::var("TUI_LIPAN_ISOLATED_DBUS_TEST").as_deref(),
             Ok("1"),
             "refusing to touch a live desktop D-Bus session"
+        );
+        assert!(
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
+            "isolated D-Bus session (DBUS_SESSION_BUS_ADDRESS) is missing"
         );
         let signal = Arc::new((Mutex::new(0usize), Condvar::new()));
         let signal_wake = Arc::clone(&signal);

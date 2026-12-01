@@ -51,8 +51,9 @@
   calls `ShellExecuteExW` via `open` (`shellexecute-on-windows`) and reports its error.
 - Desktop notifications run off-thread via `zbus` (`org.freedesktop.Notifications`) on Linux,
   `objc2-user-notifications` (`UNUserNotificationCenter`, returning `Unsupported` outside a `.app`
-  bundle) on macOS, and WinRT `ToastNotificationManager` (`windows`) on Windows. Untrusted body
-  text is markup-escaped (`escape_markup`).
+  bundle) on macOS, and WinRT `ToastNotificationManager` (`windows`) on Windows. On Linux,
+  `GetCapabilities` is queried once per connection; untrusted body text is markup-escaped when
+  `body-markup` is advertised or the capability query fails, and sent plain-sanitized otherwise.
 
 ## Lifecycle
 

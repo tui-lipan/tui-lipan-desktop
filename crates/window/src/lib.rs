@@ -22,7 +22,7 @@ pub use input::{CellPointer, Input, NativeKey, Pointer, ScrollDelta};
 pub use notification::{
     Notification, NotificationEvent, NotificationId, NotificationOutcome, NotificationRequestId,
     NotificationService, NotificationTimeout, NotificationUrgency, escape_markup,
-    sanitize_plain_text,
+    sanitize_plain_body, sanitize_plain_text,
 };
 pub use services::{
     Attention, ColorScheme, PhysicalRect, PointerCursor, ServiceError, WindowServices,
