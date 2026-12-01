@@ -3,6 +3,7 @@
 //! Knows nothing about windows, GPUs or tui-lipan: it turns a grapheme, a style and a cell box
 //! into pixels.
 
+mod accents;
 mod atlas;
 mod config;
 mod coverage;

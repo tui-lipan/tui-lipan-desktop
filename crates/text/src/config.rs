@@ -54,9 +54,9 @@ pub enum Hinting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconSpan {
     /// Only the cells its grapheme was given.
-    #[default]
     OwnCells,
-    /// Also the blank cell after it in the shaped run.
+    /// Also the blank cell after it, when it is in the shaped run.
+    #[default]
     NextBlank,
 }
 

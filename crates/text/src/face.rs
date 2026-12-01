@@ -1,5 +1,6 @@
 //! A loaded font face: shaping, hinting and what it can draw.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cosmic_text::harfrust::{Feature, ShaperData, ShaperInstance, UnicodeBuffer};
@@ -12,6 +13,7 @@ use cosmic_text::skrifa::raw::TableProvider;
 use cosmic_text::skrifa::{FontRef, GlyphId, MetadataProvider, Tag, prelude::Size};
 use cosmic_text::{Font, FontSystem, fontdb};
 
+use crate::accents::{self, Marks, VerticalFit};
 use crate::config::{FontVariation, Hinting};
 use crate::glyph::FaceStyle;
 use crate::metrics::FaceMetrics;
@@ -43,6 +45,9 @@ pub(crate) struct Face {
     instance: ShaperInstance,
     styles: Option<GlyphStyles>,
     hinter: Option<Hinter>,
+    marks: HashMap<u32, Marks>,
+    /// Glyphs fitted like another one, their bare letter.
+    letters: HashMap<u32, u32>,
     units_per_em: f32,
     pub(crate) metrics: FaceMetrics,
     pub(crate) synthesis: Synthesis,
@@ -117,6 +122,8 @@ impl Face {
             instance: ShaperInstance::from_coords(&font_ref, location.coords().iter().copied()),
             styles,
             hinter: None,
+            marks: accents::by_glyph(&font_ref),
+            letters: accents::letters_by_glyph(&font_ref),
             units_per_em: f32::from(font_ref.head().ok()?.units_per_em()),
             metrics: FaceMetrics::read(&font_ref, LocationRef::from(&location))?,
             location,
@@ -230,8 +237,23 @@ impl Face {
                     .map(|instance| Hinter { ppem, instance });
             }
             if let Some(hinter) = &self.hinter {
-                let settings = DrawSettings::hinted(&hinter.instance, false);
-                if let Some(outline) = Outline::draw(&outlines, glyph, settings) {
+                let settings = || DrawSettings::hinted(&hinter.instance, false);
+                let letter = self.letters.get(&glyph.to_u32()).copied().map(GlyphId::new);
+                let fitted = letter.filter(|_| self.styles.is_some()).and_then(|letter| {
+                    let plain = || DrawSettings::unhinted(Size::new(ppem), location);
+                    let mut hinted = Outline::draw(&outlines, letter, settings())?;
+                    let mut bare = Outline::draw(&outlines, letter, plain())?;
+                    let mut outline = Outline::draw(&outlines, glyph, plain())?;
+                    VerticalFit::measure(&mut bare, &mut hinted)?.apply(&mut outline);
+                    Some(outline)
+                });
+                let outline = fitted.or_else(|| Outline::draw(&outlines, glyph, settings()));
+                if let Some(mut outline) = outline {
+                    if self.styles.is_some()
+                        && let Some(marks) = self.marks.get(&glyph.to_u32())
+                    {
+                        marks.separate(&mut outline, self.metrics.hinted_x_height(ppem));
+                    }
                     return Some(outline);
                 }
             }

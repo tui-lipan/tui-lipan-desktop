@@ -14,7 +14,8 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
   edge lands on a pixel edge, at every scale factor.
 - Box drawing, blocks, braille, legacy computing and powerline glyphs are drawn by us, not by the
   font, so they join across cells. `tui-lipan`'s `src/capture/png/boxdraw.rs` is prior art.
-- Nerd Font icons and emoji are scaled and centered into their cells, never clipped.
+- Nerd Font icons and emoji are scaled into their cells, never clipped. An icon may also use the blank
+  cell after it, never a non-blank one; whoever calls `Fonts::shape` passes that blank cell.
 - Shape runs, then place each cluster on its cells. Ligatures are off unless the user enables them.
 - The atlas is bounded, evicts by least recent use, and can be dropped and rebuilt at any frame.
 - Outlines are hinted vertically only, with skrifa's port of FreeType's light autohinter. swash's own

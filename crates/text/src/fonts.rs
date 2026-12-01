@@ -326,7 +326,7 @@ impl Fonts {
             (Fit::Shrunk { scale }, f32::from(scale) / 255.0)
         };
         let ppem = ppem * shrink;
-        let mut pen = if natural {
+        let mut pen = if natural || width > 1 {
             0.0
         } else {
             ((room - advance * shrink) / 2.0).round()

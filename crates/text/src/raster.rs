@@ -219,7 +219,12 @@ fn fitted(face: &mut Face, glyph: u32, fit: Fit, target: Target) -> Option<Outli
             let room = f64::from(width) * target.frame.cell_width;
             let height = target.frame.cell_height;
             let advance = face.advance(glyph).unwrap_or(ink.width / f64::from(ppem));
-            let shift = ((room - advance * f64::from(ppem)) / 2.0).round();
+            let shift = if width > 1 {
+                // Wide glyphs start at their first cell, as in Ghostty.
+                0.0
+            } else {
+                ((room - advance * f64::from(ppem)) / 2.0).round()
+            };
             let bottom = ink.y + target.baseline();
             let fits = ink.x + shift >= -OVERHANG
                 && ink.x + shift + ink.width <= room + OVERHANG

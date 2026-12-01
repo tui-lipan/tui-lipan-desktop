@@ -81,7 +81,7 @@ pub(crate) enum Fit {
     /// Drawn where the font puts it, at this many 255ths of its size. For clusters of several
     /// glyphs, which shrink together.
     Shrunk { scale: u8 },
-    /// Centered in `width` cells, and shrunk when it does not fit.
+    /// Centered in one cell, or at the start of `width` cells, and shrunk when it does not fit.
     Cells { width: u8 },
     /// A symbol, placed by its Nerd Font rule if it has one, and never larger than `width` cells.
     Icon { symbol: char, width: u8 },

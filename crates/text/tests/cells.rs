@@ -1,6 +1,7 @@
 //! Placing graphemes on cells, with the fonts in `tests/fonts`.
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use tui_lipan_desktop_text::{
@@ -119,14 +120,65 @@ fn glyphs_from_other_fonts_stay_in_their_cells() {
                 image.size,
                 cell.height,
             );
-            let left_gap = image.offset.x;
-            let right_gap = room - right;
-            assert!(
-                (left_gap - right_gap).abs() <= 3,
-                "{grapheme:?} is off center"
-            );
+            // Emoji are centered; wide text starts at its first cell.
+            if format == GlyphFormat::Color {
+                let right_gap = room - right;
+                assert!(
+                    (image.offset.x - right_gap).abs() <= 3,
+                    "{grapheme:?} is off center"
+                );
+            }
         }
     }
+}
+
+/// The coverage of each row of a glyph, by its distance from the top of the cell.
+fn rows(image: &GlyphImage) -> BTreeMap<i32, u32> {
+    let width = image.size.width as usize;
+    (image.offset.y..)
+        .zip(image.pixels.chunks(width))
+        .map(|(y, row)| (y, row.iter().map(|&pixel| u32::from(pixel)).sum()))
+        .collect()
+}
+
+#[test]
+fn small_marks_keep_apart_and_do_not_distort_their_letter() {
+    let nine_points = FontConfig {
+        size: LogicalPx(12.0),
+        ..config()
+    };
+    let mut fonts = fonts(nine_points, 1.0);
+    let mut out = Vec::new();
+    fonts.shape(
+        &[ShapeCell {
+            style: FaceStyle::Bold,
+            ..cell(0, 1, "i")
+        }],
+        &mut out,
+    );
+    // The row between dot and stem is empty.
+    let dotted = rows(&fonts.rasterize(out[0].key).unwrap());
+    assert_eq!(dotted[&4], 0, "{dotted:?}");
+
+    // A cedilla leaves the top of the letter where it is.
+    let bare = rows(&draw(&mut fonts, 1, "c"));
+    let marked = rows(&draw(&mut fonts, 1, "ç"));
+    assert_eq!(bare.keys().next(), marked.keys().next());
+    let difference = bare[&5].abs_diff(marked[&5]);
+    assert!(difference < 60, "{bare:?} {marked:?}");
+}
+
+#[test]
+fn icons_use_a_blank_cell_after_them_but_nothing_else() {
+    let mut fonts = fonts(config(), 2.0);
+    let mut width = |after| {
+        let glyphs = shape(&mut fonts, &[cell(0, 1, "\u{F07B}"), cell(1, 1, after)]);
+        fonts.rasterize(glyphs[0].key).unwrap().size.width
+    };
+    let cell_width = 19;
+    assert!(width(" ") > cell_width + 1);
+    assert!(width("x") <= cell_width + 1);
+    assert!(width("\u{F418}") <= cell_width + 1);
 }
 
 #[test]

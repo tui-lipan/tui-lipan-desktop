@@ -134,6 +134,12 @@ impl FaceMetrics {
         self.x_height.unwrap_or(0.75 * self.cap_height())
     }
 
+    /// The height of lowercase letters once hinted, in pixels.
+    #[allow(clippy::cast_possible_truncation, reason = "a font size")]
+    pub(crate) fn hinted_x_height(&self, ppem: f32) -> f32 {
+        (self.x_height() * f64::from(ppem)).round() as f32
+    }
+
     fn ideograph(&self) -> f64 {
         self.ideograph.unwrap_or_else(|| {
             self.ascii_height

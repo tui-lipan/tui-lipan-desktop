@@ -12,7 +12,7 @@ and legacy computing symbols are drawn to fit the cell exactly, whatever the fon
 | `features` | OpenType features of the configured fonts, such as `zero` | None |
 | `variations` | Axes of the configured fonts, when they are variable | None |
 | `hinting` | `Light` sharpens horizontal strokes, `None` keeps the font's shapes | `Light` |
-| `icons` | `OwnCells`, or `NextBlank` to let an icon use the blank cell after it | `OwnCells` |
+| `icons` | `NextBlank` lets an icon use a blank cell after it, `OwnCells` does not | `NextBlank` |
 
 `Fonts::missing_families` names configured families that are not installed.
 
