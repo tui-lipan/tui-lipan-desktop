@@ -11,6 +11,7 @@ use winit::keyboard::{Key, KeyCode as PhysicalCode, ModifiersKeyState, NamedKey,
 #[derive(Clone, Debug)]
 pub struct NativeKey {
     pub platform: WinitKey,
+    pub modifiers: Modifiers,
     pub lipan: Option<KeyEvent>,
 }
 
@@ -99,7 +100,8 @@ impl Pointer {
 pub enum Input {
     Key(NativeKey),
     Pointer {
-        position: Pointer,
+        /// Position may be absent if a button is released after the pointer leaves.
+        position: Option<Pointer>,
         kind: MouseKind,
         mods: KeyMods,
     },
@@ -165,7 +167,11 @@ impl InputTranslator {
             _ => {}
         }
         let lipan = translate_key(&platform.logical_key.as_ref(), self.mods());
-        Input::Key(NativeKey { platform, lipan })
+        Input::Key(NativeKey {
+            platform,
+            modifiers: self.modifiers,
+            lipan,
+        })
     }
 
     pub(crate) fn motion(&mut self, position: Pointer) -> Input {
@@ -176,7 +182,7 @@ impl InputTranslator {
             .copied()
             .map_or(MouseKind::Moved, MouseKind::Drag);
         Input::Pointer {
-            position,
+            position: Some(position),
             kind,
             mods: self.mods(),
         }
@@ -201,8 +207,8 @@ impl InputTranslator {
         } else {
             MouseKind::Up(button)
         };
-        self.position.map(|position| Input::Pointer {
-            position,
+        Some(Input::Pointer {
+            position: self.position,
             kind,
             mods: self.mods(),
         })
@@ -361,6 +367,16 @@ mod tests {
         assert!(
             matches!(input.scroll(delta), Some(Input::Scroll { position: p, delta: ScrollDelta::Pixels { x: 1.25, y: -2.5 }, mods: KeyMods::SHIFT }) if p == position)
         );
+        input.leave();
+        assert!(matches!(
+            input.button(WinitButton::Left, ElementState::Released),
+            Some(Input::Pointer {
+                position: None,
+                kind: MouseKind::Up(MouseButton::Left),
+                ..
+            })
+        ));
+        input.button(WinitButton::Left, ElementState::Pressed);
         input.focus(false);
         assert!(matches!(
             input.motion(position),
