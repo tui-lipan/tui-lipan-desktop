@@ -1,5 +1,7 @@
 //! The device and everything that lives and dies with it.
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 
@@ -58,18 +60,121 @@ pub(crate) fn instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
     wgpu::Instance::new(descriptor)
 }
 
+/// Current state of [`Warmup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WarmupStatus {
+    /// Background driver/ICD initialization is still running.
+    Pending,
+    /// The primary GPU instance is ready to use without blocking on driver probing.
+    Ready,
+    /// Background initialization failed or panicked; the app should report the error rather than
+    /// waiting indefinitely for a first frame.
+    Failed(String),
+}
+
 #[derive(Default)]
 struct WarmupState {
     started: bool,
-    ready: bool,
+    outcome: Option<Result<(), String>>,
     waiters: Vec<Box<dyn FnOnce() + Send>>,
 }
 
-static PRIMARY_INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
-static WARMUP_STATE: OnceLock<Mutex<WarmupState>> = OnceLock::new();
+struct WarmupCore {
+    state: Mutex<WarmupState>,
+}
 
-fn warmup_state() -> &'static Mutex<WarmupState> {
-    WARMUP_STATE.get_or_init(|| Mutex::new(WarmupState::default()))
+impl WarmupCore {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WarmupState::default()),
+        }
+    }
+
+    fn finish(&self, outcome: Result<(), String>) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.outcome.is_none() {
+                state.outcome = Some(outcome);
+            }
+            std::mem::take(&mut state.waiters)
+        };
+        for wake in waiters {
+            wake();
+        }
+    }
+
+    fn start_with(self: &Arc<Self>, init: impl FnOnce() + Send + 'static) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.outcome.is_some() || state.started {
+                return;
+            }
+            state.started = true;
+        }
+
+        let core = Arc::clone(self);
+        if let Err(err) = thread::Builder::new()
+            .name(String::from("gpu-warmup"))
+            .spawn(move || {
+                struct ExitGuard(Arc<WarmupCore>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        self.0.finish(Err(String::from(
+                            "GPU warmup thread terminated unexpectedly",
+                        )));
+                    }
+                }
+                let guard = ExitGuard(Arc::clone(&core));
+                let outcome = match catch_unwind(AssertUnwindSafe(init)) {
+                    Ok(()) => Ok(()),
+                    Err(payload) => Err(format!(
+                        "GPU instance initialization panicked: {}",
+                        panic_message(&payload)
+                    )),
+                };
+                core.finish(outcome);
+                drop(guard);
+            })
+        {
+            self.finish(Err(format!("failed to start GPU warmup thread: {err}")));
+        }
+    }
+
+    fn status(&self) -> WarmupStatus {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &state.outcome {
+            None => WarmupStatus::Pending,
+            Some(Ok(())) => WarmupStatus::Ready,
+            Some(Err(detail)) => WarmupStatus::Failed(detail.clone()),
+        }
+    }
+
+    fn on_ready(&self, wake: impl FnOnce() + Send + 'static) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.outcome.is_some() {
+            drop(state);
+            wake();
+            return;
+        }
+        state.waiters.push(Box::new(wake));
+    }
+}
+
+fn panic_message(payload: &Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        String::from("unknown panic")
+    }
+}
+
+static PRIMARY_INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+static PRIMARY_WARMUP: OnceLock<Arc<WarmupCore>> = OnceLock::new();
+
+fn primary_warmup() -> &'static Arc<WarmupCore> {
+    PRIMARY_WARMUP.get_or_init(|| Arc::new(WarmupCore::new()))
 }
 
 fn primary_descriptor() -> wgpu::InstanceDescriptor {
@@ -107,70 +212,37 @@ impl Warmup {
         if wgpu::Backends::from_env().is_some() || PRIMARY_INSTANCE.get().is_some() {
             return Self { _private: () };
         }
-        let mut state = warmup_state()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.ready || state.started {
-            return Self { _private: () };
-        }
-        state.started = true;
-        drop(state);
-
-        if thread::Builder::new()
-            .name(String::from("gpu-warmup"))
-            .spawn(|| {
-                let _ = primary_instance();
-                let waiters = {
-                    let mut state = warmup_state()
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state.ready = true;
-                    std::mem::take(&mut state.waiters)
-                };
-                for wake in waiters {
-                    wake();
-                }
-            })
-            .is_err()
-        {
-            let mut state = warmup_state()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.started = false;
-        }
+        primary_warmup().start_with(|| {
+            let _ = primary_instance();
+        });
         Self { _private: () }
     }
 
-    /// Whether constructing a primary [`crate::Renderer`] will not block on `wgpu::Instance::new`.
+    /// Current warmup status (`Pending`, `Ready`, or `Failed`).
     #[must_use]
-    pub fn is_ready(self) -> bool {
-        wgpu::Backends::from_env().is_some() || PRIMARY_INSTANCE.get().is_some()
+    pub fn status(self) -> WarmupStatus {
+        if wgpu::Backends::from_env().is_some() || PRIMARY_INSTANCE.get().is_some() {
+            return WarmupStatus::Ready;
+        }
+        primary_warmup().status()
     }
 
-    /// Runs `wake` once warmup finishes, or immediately if already ready.
+    /// Runs `wake` once warmup finishes (either `Ready` or `Failed`), or immediately if already done.
     pub fn on_ready(self, wake: impl FnOnce() + Send + 'static) {
-        if self.is_ready() {
+        if !matches!(self.status(), WarmupStatus::Pending) {
             wake();
             return;
         }
-        let mut state = warmup_state()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.ready || PRIMARY_INSTANCE.get().is_some() {
-            drop(state);
-            wake();
-            return;
-        }
-        state.waiters.push(Box::new(wake));
+        primary_warmup().on_ready(wake);
     }
 }
 
 #[cfg(test)]
 mod warmup_tests {
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
-    use super::Warmup;
+    use super::{Warmup, WarmupCore, WarmupStatus};
 
     #[test]
     fn warmup_signals_on_ready_and_marks_ready() {
@@ -183,7 +255,35 @@ mod warmup_tests {
             rx.recv_timeout(Duration::from_secs(10)).is_ok(),
             "GPU warmup did not signal readiness"
         );
-        assert!(warmup.is_ready());
+        assert_eq!(warmup.status(), WarmupStatus::Ready);
+    }
+
+    #[test]
+    fn panicking_warmup_wakes_waiters_and_reports_failure() {
+        let core = Arc::new(WarmupCore::new());
+        let (tx, rx) = mpsc::channel();
+        core.on_ready(move || {
+            let _ = tx.send(());
+        });
+        core.start_with(|| panic!("simulated Vulkan loader crash"));
+
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "panicking warmup failed to wake waiting caller"
+        );
+        match core.status() {
+            WarmupStatus::Failed(msg) => {
+                assert!(msg.contains("simulated Vulkan loader crash"), "got: {msg}");
+            }
+            other => panic!("expected WarmupStatus::Failed, got {other:?}"),
+        }
+
+        // Waiters registered after failure are also invoked immediately.
+        let (tx2, rx2) = mpsc::channel();
+        core.on_ready(move || {
+            let _ = tx2.send(());
+        });
+        assert!(rx2.try_recv().is_ok());
     }
 }
 

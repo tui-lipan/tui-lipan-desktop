@@ -12,7 +12,7 @@ use tui_lipan::host::{
     HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
 };
 use tui_lipan_desktop_render::{
-    AdapterChoice, Outcome, RenderError, Renderer, Scene, Skip, Warmup,
+    AdapterChoice, Outcome, RenderError, Renderer, Scene, Skip, Warmup, WarmupStatus,
 };
 use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
 use tui_lipan_desktop_window::{
@@ -1053,6 +1053,10 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             }
         }
 
+        if let WarmupStatus::Failed(detail) = self.gpu_warmup.status() {
+            return Err(DesktopError::Render(RenderError::Internal(detail)));
+        }
+
         let capture_deadline = (!self.capture_done)
             .then_some(self.capture_deadline)
             .flatten();
@@ -1064,12 +1068,16 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             }
             Wait::Now => {
                 self.presentation.set_frame_ready(true);
-                if self.gpu_warmup.is_ready() {
-                    Schedule::Redraw {
+                match self.gpu_warmup.status() {
+                    WarmupStatus::Ready => Schedule::Redraw {
                         deadline: capture_deadline,
+                    },
+                    WarmupStatus::Pending => {
+                        capture_deadline.map_or(Schedule::Wait, Schedule::UpdateAt)
                     }
-                } else {
-                    capture_deadline.map_or(Schedule::Wait, Schedule::UpdateAt)
+                    WarmupStatus::Failed(detail) => {
+                        return Err(DesktopError::Render(RenderError::Internal(detail)));
+                    }
                 }
             }
             Wait::Until(deadline) => {
@@ -1092,8 +1100,12 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
         window: &mut WindowServices<'_>,
         before_present: impl FnOnce(),
     ) -> Result<DrawStatus, DesktopError> {
-        if !self.gpu_warmup.is_ready() {
-            return Ok(DrawStatus::Complete);
+        match self.gpu_warmup.status() {
+            WarmupStatus::Ready => {}
+            WarmupStatus::Pending => return Ok(DrawStatus::Complete),
+            WarmupStatus::Failed(detail) => {
+                return Err(DesktopError::Render(RenderError::Internal(detail)));
+            }
         }
         let Some(hosted) = &mut self.hosted else {
             return Ok(DrawStatus::Complete);
