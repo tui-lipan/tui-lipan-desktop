@@ -94,6 +94,15 @@ impl FrameScene {
         self.retained = None;
     }
 
+    /// Marks every retained surface as needing a full GPU repaint without discarding its rows.
+    pub fn mark_full_damage(&mut self) {
+        if let Some(retained) = &mut self.retained {
+            for surface in &mut retained.scene.surfaces {
+                surface.damage = RenderDamage::Full;
+            }
+        }
+    }
+
     /// Generation of the most recently converted frame, if retained.
     pub fn generation(&self) -> Option<u64> {
         self.retained.as_ref().map(|retained| retained.generation)
@@ -255,11 +264,14 @@ impl FrameScene {
         {
             let mut dirty_rows = Vec::with_capacity(damaged.len());
             for row_damage in damaged {
-                if row_damage.row < height
-                    && dirty_rows.last() != Some(&row_damage.row)
-                    && !dirty_rows.contains(&row_damage.row)
-                {
-                    dirty_rows.push(row_damage.row);
+                if row_damage.row < height {
+                    debug_assert!(
+                        dirty_rows.last().is_none_or(|&prev| row_damage.row > prev),
+                        "Damage::Rows must be strictly ordered top-down without duplicates"
+                    );
+                    if dirty_rows.last().is_none_or(|&prev| row_damage.row > prev) {
+                        dirty_rows.push(row_damage.row);
+                    }
                 }
             }
             for &y in &dirty_rows {

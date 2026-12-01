@@ -246,6 +246,14 @@ impl<'a> WindowServices<'a> {
         self.viewport
     }
 
+    /// Requests a new window content size in physical pixels.
+    pub fn request_physical_size(&mut self, physical_size: [u32; 2]) {
+        let _ = self.window.request_inner_size(PhysicalSize::new(
+            physical_size[0].max(1),
+            physical_size[1].max(1),
+        ));
+    }
+
     /// Current window title.
     pub fn title(&self) -> &str {
         &self.state.title

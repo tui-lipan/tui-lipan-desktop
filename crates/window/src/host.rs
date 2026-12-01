@@ -87,7 +87,7 @@ pub enum Schedule {
 }
 
 /// Result of a redraw request.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DrawStatus {
     #[default]
     Complete,
@@ -116,9 +116,13 @@ pub trait WindowApp {
     fn update(&mut self, update: Update<'_>) -> Result<Schedule, Self::Error>;
 
     /// Draw the current state. Call `before_present` immediately before presenting it.
+    ///
+    /// `exposed` is true when the window surface itself needs repainting (for example after an OS
+    /// expose, un-occlusion, resize, or scale change), even if the application has no new damage.
     fn draw(
         &mut self,
         viewport: Viewport,
+        exposed: bool,
         window: &mut WindowServices<'_>,
         before_present: impl FnOnce(),
     ) -> Result<DrawStatus, Self::Error>;
@@ -179,6 +183,35 @@ struct Host<A: WindowApp> {
     error: Option<WindowError<A::Error>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedrawState {
+    None,
+    App,
+    Exposed,
+}
+
+impl RedrawState {
+    fn is_pending(self) -> bool {
+        self != Self::None
+    }
+
+    fn request_app(&mut self) {
+        if *self == Self::None {
+            *self = Self::App;
+        }
+    }
+
+    fn mark_exposed(&mut self) {
+        *self = Self::Exposed;
+    }
+
+    fn take_exposed(&mut self) -> bool {
+        let prev = std::mem::replace(self, Self::None);
+        // `None` means the OS delivered `RedrawRequested` without our requesting it (an expose).
+        prev != Self::App
+    }
+}
+
 struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
@@ -192,7 +225,7 @@ struct OpenWindow {
     deadline: Option<Instant>,
     retry: Option<Instant>,
     update_pending: bool,
-    redraw_pending: bool,
+    redraw: RedrawState,
     occluded: bool,
 }
 
@@ -223,7 +256,7 @@ impl OpenWindow {
             deadline: None,
             retry: None,
             update_pending: true,
-            redraw_pending: true,
+            redraw: RedrawState::App,
             occluded: false,
         }
     }
@@ -250,7 +283,7 @@ impl OpenWindow {
             self.services.on_scale_changed(&self.window);
         }
         self.update_pending = true;
-        self.redraw_pending = true;
+        self.redraw.mark_exposed();
     }
 
     fn drain_async_updates(&mut self, shared: &SharedServices) {
@@ -393,7 +426,7 @@ impl OpenWindow {
             Schedule::Wait => None,
             Schedule::UpdateAt(deadline) => Some(deadline),
             Schedule::Redraw { deadline } => {
-                self.redraw_pending = true;
+                self.redraw.request_app();
                 deadline
             }
             Schedule::Exit => {
@@ -483,7 +516,9 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
             }
             WindowEvent::Occluded(value) => {
                 window.occluded = value;
-                window.redraw_pending |= !value;
+                if !value {
+                    window.redraw.mark_exposed();
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let Err(error) = draw(&mut self.app, window, &self.shared, event_loop) {
@@ -509,9 +544,11 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
         let retry = window
             .retry
             .filter(|retry| window.can_draw() && *retry > Instant::now());
-        window.redraw_pending |= window.retry.is_some() && retry.is_none();
+        if window.retry.is_some() && retry.is_none() {
+            window.redraw.request_app();
+        }
         window.retry = retry;
-        if window.redraw_pending && window.can_draw() {
+        if window.redraw.is_pending() && window.can_draw() {
             window.window.request_redraw();
         }
         let deadline = window.deadline.into_iter().chain(window.retry).min();
@@ -527,12 +564,14 @@ fn draw<A: WindowApp>(
 ) -> Result<(), A::Error> {
     window.prepare(app, shared, event_loop)?;
     if window.can_draw() && !event_loop.exiting() {
-        window.redraw_pending = false;
+        let exposed = window.redraw.take_exposed();
         let viewport = window.viewport;
         let win_handle = Arc::clone(&window.window);
         let status = {
             let mut services = window.services(shared);
-            app.draw(viewport, &mut services, || win_handle.pre_present_notify())?
+            app.draw(viewport, exposed, &mut services, || {
+                win_handle.pre_present_notify();
+            })?
         };
         match status {
             DrawStatus::Complete => window.retry = None,

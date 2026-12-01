@@ -794,6 +794,14 @@ where
                 _ => {}
             }
         }
+        if let Some(capture) = tui_lipan_desktop::CaptureOptions::from_env() {
+            options = options.with_capture(capture);
+        }
+        if let Ok(metrics) = std::env::var("TUI_LIPAN_DESKTOP_METRICS")
+            && !metrics.is_empty()
+        {
+            options = options.with_metrics(metrics);
+        }
         tui_lipan_desktop::run_with_props(self.app, self.component, self.props, options)
             .map_err(|err| tui_lipan_real::Error::Io(std::io::Error::other(err.to_string())))
     }
