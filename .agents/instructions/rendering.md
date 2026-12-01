@@ -17,6 +17,9 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 - Nerd Font icons and emoji are scaled and centered into their cells, never clipped.
 - Shape runs, then place each cluster on its cells. Ligatures are off unless the user enables them.
 - The atlas is bounded, evicts by least recent use, and can be dropped and rebuilt at any frame.
+- Outlines are hinted vertically only, with skrifa's port of FreeType's light autohinter. swash's own
+  hinting does not match Ghostty; never go through it for outlines.
+- Cell metrics and icon rules follow Ghostty's. `scripts/generate-icon-rules` rebuilds the rule table.
 - Synthesize bold or italic only when no face exists.
 
 ## Composition
