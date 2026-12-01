@@ -4,6 +4,7 @@
 #   scripts/sync-tui-lipan-skills --check  fail when a copy was edited here
 # Improve these skills in tui-lipan, then sync. Never edit the copies.
 set -euo pipefail
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 
 skills=(tui-lipan-app-builder tui-lipan-visual)
