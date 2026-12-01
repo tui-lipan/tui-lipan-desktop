@@ -13,7 +13,9 @@ use winit::raw_window_handle::{
 };
 use winit::window::{Window, WindowId};
 
+use crate::color_scheme::ColorSchemeWatcher;
 use crate::input::{Input, InputTranslator};
+use crate::services::{ColorScheme, WindowServiceState, WindowServices};
 
 /// A window renderer can own this handle for as long as it uses the surface.
 #[derive(Clone, Debug)]
@@ -47,6 +49,8 @@ pub struct WindowOptions {
     pub title: String,
     /// Initial width and height in logical pixels.
     pub logical_size: [f64; 2],
+    /// Optional window-chrome theme override (`None` follows the system theme).
+    pub theme: Option<ColorScheme>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +65,7 @@ pub struct Update<'a> {
     pub viewport: Viewport,
     pub now: Instant,
     pub input: &'a [Input],
+    pub window: WindowServices<'a>,
 }
 
 /// What should happen after an application update.
@@ -88,7 +93,12 @@ pub enum DrawStatus {
 pub trait WindowApp {
     type Error: Error + 'static;
 
-    fn resume(&mut self, target: SurfaceTarget, waker: Waker) -> Result<(), Self::Error>;
+    fn resume(
+        &mut self,
+        target: SurfaceTarget,
+        window: &mut WindowServices<'_>,
+        waker: Waker,
+    ) -> Result<(), Self::Error>;
 
     /// Release any surface tied to the old window.
     fn suspend(&mut self);
@@ -139,6 +149,8 @@ struct Host<A: WindowApp> {
 struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
+    services: WindowServiceState,
+    color_scheme_watcher: ColorSchemeWatcher,
     translator: InputTranslator,
     input: Vec<Input>,
     motion: Option<Input>,
@@ -150,14 +162,24 @@ struct OpenWindow {
 }
 
 impl OpenWindow {
-    fn new(window: Arc<Window>) -> Self {
+    fn new(window: Arc<Window>, options: &WindowOptions, waker: Waker) -> Self {
         let size = window.inner_size();
+        let scale = valid_scale(window.scale_factor()).unwrap_or(1.0);
+        let initial_color_scheme = initial_system_color_scheme(&window, options.theme);
+        let services = WindowServiceState::new(
+            options.title.clone(),
+            options.theme,
+            initial_color_scheme,
+            window.has_focus(),
+        );
         Self {
             viewport: Viewport {
                 physical_size: [size.width, size.height],
-                scale: window.scale_factor(),
+                scale,
             },
+            color_scheme_watcher: ColorSchemeWatcher::start(waker),
             window,
+            services,
             translator: InputTranslator::default(),
             input: Vec::new(),
             motion: None,
@@ -169,11 +191,38 @@ impl OpenWindow {
         }
     }
 
+    fn services(&mut self) -> WindowServices<'_> {
+        WindowServices::new(&self.window, &mut self.services, self.viewport)
+    }
+
     fn set_viewport(&mut self, viewport: Viewport) {
-        if self.viewport != viewport {
-            self.viewport = viewport;
-            self.update_pending = true;
-            self.redraw_pending = true;
+        if self.viewport == viewport {
+            return;
+        }
+        let old_scale = self.viewport.scale;
+        self.viewport = viewport;
+        if old_scale.to_bits() != viewport.scale.to_bits() {
+            self.translator.scale_changed(old_scale, viewport.scale);
+            self.services.on_scale_changed(&self.window);
+        }
+        self.update_pending = true;
+        self.redraw_pending = true;
+    }
+
+    fn sync_viewport(&mut self) {
+        let size = self.window.inner_size();
+        let scale = valid_scale(self.window.scale_factor()).unwrap_or(self.viewport.scale);
+        self.set_viewport(Viewport {
+            physical_size: [size.width, size.height],
+            scale,
+        });
+    }
+
+    fn drain_portal_updates(&mut self) {
+        if let Some(update) = self.color_scheme_watcher.poll_latest()
+            && self.services.set_system_color_scheme(update.0)
+        {
+            self.enqueue(Input::ColorSchemeChanged(update.0));
         }
     }
 
@@ -202,7 +251,16 @@ impl OpenWindow {
                 None
             }
             WindowEvent::CursorLeft { .. } => Some(self.translator.leave()),
-            WindowEvent::Focused(focused) => Some(self.translator.focus(focused)),
+            WindowEvent::Focused(focused) => {
+                self.services.on_focus_changed(&self.window, focused);
+                Some(self.translator.focus(focused))
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let scheme = Some(ColorScheme::from(theme));
+                self.services
+                    .set_system_color_scheme(scheme)
+                    .then_some(Input::ColorSchemeChanged(scheme))
+            }
             WindowEvent::CloseRequested => Some(Input::CloseRequested),
             WindowEvent::MouseInput { state, button, .. } => self.translator.button(button, state),
             WindowEvent::MouseWheel { delta, .. } => self.translator.scroll(delta.into()),
@@ -218,6 +276,7 @@ impl OpenWindow {
         app: &mut A,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), A::Error> {
+        self.drain_portal_updates();
         self.flush_motion();
         let now = Instant::now();
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
@@ -228,6 +287,7 @@ impl OpenWindow {
             viewport: self.viewport,
             now,
             input: &self.input,
+            window: WindowServices::new(&self.window, &mut self.services, self.viewport),
         })?;
         self.input.clear();
         self.update_pending = false;
@@ -260,12 +320,15 @@ impl<A: WindowApp> Host<A> {
         let [width, height] = self.options.logical_size;
         let attributes = Window::default_attributes()
             .with_title(&self.options.title)
-            .with_inner_size(LogicalSize::new(width, height));
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_theme(self.options.theme.map(Into::into));
         let window = Arc::new(event_loop.create_window(attributes)?);
+        let target = SurfaceTarget(Arc::clone(&window));
+        let mut open = OpenWindow::new(window, &self.options, self.waker.clone());
         self.app
-            .resume(SurfaceTarget(Arc::clone(&window)), self.waker.clone())
+            .resume(target, &mut open.services(), self.waker.clone())
             .map_err(WindowError::App)?;
-        Ok(OpenWindow::new(window))
+        Ok(open)
     }
 }
 
@@ -289,6 +352,7 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
 
     fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
         if let Some(window) = &mut self.window {
+            window.drain_portal_updates();
             window.update_pending = true;
         }
     }
@@ -302,14 +366,23 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
             return;
         };
         match event {
-            WindowEvent::Resized(size) => window.set_viewport(Viewport {
-                physical_size: [size.width, size.height],
-                ..window.viewport
-            }),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => window.set_viewport(Viewport {
-                scale: scale_factor,
-                ..window.viewport
-            }),
+            WindowEvent::Resized(size) => {
+                let scale =
+                    valid_scale(window.window.scale_factor()).unwrap_or(window.viewport.scale);
+                window.set_viewport(Viewport {
+                    physical_size: [size.width, size.height],
+                    scale,
+                });
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(scale) = valid_scale(scale_factor) {
+                    window.set_viewport(Viewport {
+                        scale,
+                        ..window.viewport
+                    });
+                }
+            }
+            WindowEvent::Moved(_) => window.sync_viewport(),
             WindowEvent::Occluded(value) => {
                 window.occluded = value;
                 window.redraw_pending |= !value;
@@ -362,4 +435,30 @@ fn draw<A: WindowApp>(
         };
     }
     Ok(())
+}
+
+fn valid_scale(scale: f64) -> Option<f64> {
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn initial_system_color_scheme(
+    _window: &Window,
+    _override: Option<ColorScheme>,
+) -> Option<ColorScheme> {
+    // winit's `Window::theme()` returns `None` on X11 and only echoes overrides on Wayland;
+    // the XDG Desktop Portal watcher delivers the system color scheme asynchronously.
+    None
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn initial_system_color_scheme(
+    window: &Window,
+    theme_override: Option<ColorScheme>,
+) -> Option<ColorScheme> {
+    if theme_override.is_some() {
+        None
+    } else {
+        window.theme().map(ColorScheme::from)
+    }
 }

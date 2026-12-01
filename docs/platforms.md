@@ -1,5 +1,16 @@
 # Platforms
 
-Supported operating systems and display servers, GPU requirements and packaging.
+Supported operating systems, display servers and native window services.
 
-Not available yet.
+## Window services
+
+| Service | Linux (Wayland / X11) | macOS | Windows |
+| --- | --- | --- | --- |
+| Title, pointer shapes, hidden pointer | Supported | Supported | Supported |
+| IME enable and caret rectangle | Supported (X11 uses position only) | Supported | Supported |
+| Attention request (bell) | `xdg_activation_v1` on Wayland; `WM_HINTS` on X11 (cleared on focus) | Dock bounce | Taskbar flash |
+| System color scheme and live changes | XDG Desktop Portal (`org.freedesktop.appearance`) | Supported | Supported |
+| Window chrome theme override | Wayland CSD / X11 `_GTK_THEME_VARIANT` | Supported | Supported |
+| Scale changes and display moves | Supported | Supported | Supported |
+
+GPU requirements and packaging are not finalized yet.

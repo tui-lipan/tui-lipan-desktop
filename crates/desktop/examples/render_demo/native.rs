@@ -7,8 +7,8 @@ use tui_lipan_desktop::{CaptureScene, Palette};
 use tui_lipan_desktop_render::{AdapterChoice, Outcome, RenderError, Renderer, Skip};
 use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, LogicalPx, PixelSize, ScaleFactor};
 use tui_lipan_desktop_window::{
-    self as window, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp,
-    WindowOptions,
+    self as window, ColorScheme, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport,
+    Waker, WindowApp, WindowOptions, WindowServices,
 };
 
 use crate::options::Options;
@@ -70,10 +70,15 @@ pub(crate) fn run(options: &Options, fonts: Fonts) -> Result<(), window::WindowE
         frame: None,
         surface: Surface::Suspended,
     };
+    let theme = match options.appearance {
+        Appearance::Light => ColorScheme::Light,
+        Appearance::Dark => ColorScheme::Dark,
+    };
     window::run(
         WindowOptions {
             title: String::from("tui-lipan renderer demo"),
             logical_size: [f64::from(size.width), f64::from(size.height)],
+            theme: Some(theme),
         },
         demo,
     )
@@ -111,7 +116,17 @@ struct NativeDemo {
 impl WindowApp for NativeDemo {
     type Error = DemoError;
 
-    fn resume(&mut self, target: SurfaceTarget, _: Waker) -> Result<(), DemoError> {
+    fn resume(
+        &mut self,
+        target: SurfaceTarget,
+        window: &mut WindowServices<'_>,
+        _: Waker,
+    ) -> Result<(), DemoError> {
+        let scale = ScaleFactor(window.viewport().scale);
+        if self.scale != scale {
+            self.capture.set_scale(scale)?;
+            self.scale = scale;
+        }
         self.surface = Surface::Unconfigured(target);
         Ok(())
     }

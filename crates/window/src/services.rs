@@ -1,0 +1,433 @@
+use std::marker::PhantomData;
+
+use thiserror::Error;
+use tui_lipan::PointerShape;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
+
+use crate::host::Viewport;
+
+/// Errors reported by native host services.
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    /// The current platform or session does not support this service.
+    #[error("{service} is not supported on this platform")]
+    Unsupported { service: &'static str },
+    /// The caller supplied an invalid request.
+    #[error("invalid {service} request: {reason}")]
+    InvalidInput {
+        service: &'static str,
+        reason: String,
+    },
+    /// The platform service failed to complete the request.
+    #[error("{service} failed: {detail}")]
+    Failed {
+        service: &'static str,
+        detail: String,
+    },
+    /// The platform service did not reply before its deadline.
+    #[error("{service} timed out")]
+    TimedOut { service: &'static str },
+}
+
+/// Desired pointer appearance over the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointerCursor {
+    /// Show the given system pointer shape.
+    Shape(PointerShape),
+    /// Hide the pointer while it is inside the window.
+    Hidden,
+}
+
+impl Default for PointerCursor {
+    fn default() -> Self {
+        Self::Shape(PointerShape::Default)
+    }
+}
+
+impl From<PointerShape> for PointerCursor {
+    fn from(shape: PointerShape) -> Self {
+        Self::Shape(shape)
+    }
+}
+
+/// A rectangle in physical pixels relative to the window's content origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PhysicalRect {
+    /// Builds the physical pixel rectangle for one grid cell.
+    pub fn from_cell(column: u16, row: u16, cell_pixels: [u32; 2]) -> Self {
+        let [width, height] = cell_pixels;
+        let x = u32::from(column).saturating_mul(width);
+        let y = u32::from(row).saturating_mul(height);
+        Self {
+            x: i32::try_from(x).unwrap_or(i32::MAX),
+            y: i32::try_from(y).unwrap_or(i32::MAX),
+            width,
+            height,
+        }
+    }
+}
+
+/// Urgency of a user-attention request (bell, taskbar flash or dock bounce).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Attention {
+    /// Inform the user without insisting.
+    Informational,
+    /// Insist on user attention until the window is focused.
+    Critical,
+}
+
+impl From<Attention> for UserAttentionType {
+    fn from(value: Attention) -> Self {
+        match value {
+            Attention::Informational => Self::Informational,
+            Attention::Critical => Self::Critical,
+        }
+    }
+}
+
+/// System or window appearance preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorScheme {
+    Light,
+    Dark,
+}
+
+impl From<Theme> for ColorScheme {
+    fn from(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => Self::Light,
+            Theme::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<ColorScheme> for Theme {
+    fn from(scheme: ColorScheme) -> Self {
+        match scheme {
+            ColorScheme::Light => Self::Light,
+            ColorScheme::Dark => Self::Dark,
+        }
+    }
+}
+
+pub(crate) struct WindowServiceState {
+    title: String,
+    pointer: PointerCursor,
+    ime_allowed: bool,
+    ime_caret: Option<PhysicalRect>,
+    ime_caret_applied: Option<PhysicalRect>,
+    attention_requested: bool,
+    focused: bool,
+    color_scheme: Option<ColorScheme>,
+    theme_override: Option<ColorScheme>,
+}
+
+impl WindowServiceState {
+    pub(crate) fn new(
+        title: String,
+        theme_override: Option<ColorScheme>,
+        color_scheme: Option<ColorScheme>,
+        focused: bool,
+    ) -> Self {
+        Self {
+            title,
+            pointer: PointerCursor::default(),
+            ime_allowed: false,
+            ime_caret: None,
+            ime_caret_applied: None,
+            attention_requested: false,
+            focused,
+            color_scheme,
+            theme_override,
+        }
+    }
+
+    pub(crate) fn on_scale_changed(&mut self, window: &Window) {
+        // Winit converts physical IME coordinates using the window's scale factor, so
+        // re-send the stored caret rectangle when the scale changes.
+        self.ime_caret_applied = None;
+        if self.ime_allowed
+            && let Some(rect) = self.ime_caret
+        {
+            apply_ime_caret(window, rect);
+            self.ime_caret_applied = Some(rect);
+        }
+    }
+
+    pub(crate) fn on_focus_changed(&mut self, window: &Window, focused: bool) {
+        self.focused = focused;
+        if focused && self.attention_requested {
+            // X11 keeps WM_HINTS urgency set until explicitly cleared.
+            window.request_user_attention(None);
+            self.attention_requested = false;
+        }
+    }
+
+    pub(crate) fn set_system_color_scheme(&mut self, scheme: Option<ColorScheme>) -> bool {
+        if self.color_scheme == scheme {
+            return false;
+        }
+        self.color_scheme = scheme;
+        true
+    }
+}
+
+/// Event-loop-thread services tied to the active native window.
+pub struct WindowServices<'a> {
+    window: &'a Window,
+    state: &'a mut WindowServiceState,
+    viewport: Viewport,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl<'a> WindowServices<'a> {
+    pub(crate) fn new(
+        window: &'a Window,
+        state: &'a mut WindowServiceState,
+        viewport: Viewport,
+    ) -> Self {
+        Self {
+            window,
+            state,
+            viewport,
+            _not_send_sync: PhantomData,
+        }
+    }
+
+    /// Current window viewport in physical pixels and scale factor.
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// Current window title.
+    pub fn title(&self) -> &str {
+        &self.state.title
+    }
+
+    /// Updates the window title when it differs from the current one.
+    pub fn set_title(&mut self, title: &str) {
+        if self.state.title != title {
+            self.state.title.clear();
+            self.state.title.push_str(title);
+            self.window.set_title(title);
+        }
+    }
+
+    /// Current pointer appearance over the window.
+    pub fn pointer(&self) -> PointerCursor {
+        self.state.pointer
+    }
+
+    /// Updates the pointer shape or hides the pointer inside the window.
+    pub fn set_pointer(&mut self, cursor: PointerCursor) {
+        if self.state.pointer == cursor {
+            return;
+        }
+        let was_hidden = self.state.pointer == PointerCursor::Hidden;
+        match cursor {
+            PointerCursor::Shape(shape) => {
+                // Set the icon before revealing so the previous shape does not flash.
+                self.window.set_cursor(cursor_icon(shape));
+                if was_hidden {
+                    self.window.set_cursor_visible(true);
+                }
+            }
+            PointerCursor::Hidden => {
+                self.window.set_cursor_visible(false);
+            }
+        }
+        self.state.pointer = cursor;
+    }
+
+    /// Whether the window currently accepts IME composition.
+    pub fn ime_allowed(&self) -> bool {
+        self.state.ime_allowed
+    }
+
+    /// Enables or disables IME composition for the window.
+    pub fn set_ime_allowed(&mut self, allowed: bool) {
+        if self.state.ime_allowed == allowed {
+            return;
+        }
+        self.state.ime_allowed = allowed;
+        self.window.set_ime_allowed(allowed);
+        if allowed {
+            if let Some(rect) = self.state.ime_caret {
+                apply_ime_caret(self.window, rect);
+                self.state.ime_caret_applied = Some(rect);
+            }
+        } else {
+            self.state.ime_caret_applied = None;
+        }
+    }
+
+    /// Last reported IME caret rectangle in physical pixels.
+    pub fn ime_caret(&self) -> Option<PhysicalRect> {
+        self.state.ime_caret
+    }
+
+    /// Reports the caret rectangle for IME candidate placement.
+    pub fn set_ime_caret(&mut self, rect: PhysicalRect) {
+        self.state.ime_caret = Some(rect);
+        if self.state.ime_caret_applied != Some(rect) {
+            apply_ime_caret(self.window, rect);
+            self.state.ime_caret_applied = Some(rect);
+        }
+    }
+
+    /// Requests user attention (bell) or clears an active request with `None`.
+    pub fn request_attention(&mut self, attention: Option<Attention>) {
+        if let Some(level) = attention {
+            self.window.request_user_attention(Some(level.into()));
+            self.state.attention_requested = !self.state.focused;
+        } else {
+            self.window.request_user_attention(None);
+            self.state.attention_requested = false;
+        }
+    }
+
+    /// Current system color scheme, if reported by the platform.
+    pub fn color_scheme(&self) -> Option<ColorScheme> {
+        self.state.color_scheme
+    }
+
+    /// Current window-chrome theme override (`None` follows the system).
+    pub fn theme_override(&self) -> Option<ColorScheme> {
+        self.state.theme_override
+    }
+
+    /// Overrides the window-chrome theme, or passes `None` to follow the system theme.
+    pub fn set_theme_override(&mut self, theme: Option<ColorScheme>) {
+        if self.state.theme_override == theme {
+            return;
+        }
+        self.state.theme_override = theme;
+        self.window.set_theme(theme.map(Into::into));
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        if theme.is_none()
+            && let Some(system) = self.window.theme().map(ColorScheme::from)
+        {
+            self.state.color_scheme = Some(system);
+        }
+    }
+}
+
+fn apply_ime_caret(window: &Window, rect: PhysicalRect) {
+    window.set_ime_cursor_area(
+        PhysicalPosition::new(rect.x, rect.y),
+        PhysicalSize::new(rect.width, rect.height),
+    );
+}
+
+/// Maps every `tui-lipan` pointer shape to its exact `winit` cursor icon.
+pub(crate) fn cursor_icon(shape: PointerShape) -> CursorIcon {
+    match shape {
+        PointerShape::Alias => CursorIcon::Alias,
+        PointerShape::AllScroll => CursorIcon::AllScroll,
+        PointerShape::Cell => CursorIcon::Cell,
+        PointerShape::Copy => CursorIcon::Copy,
+        PointerShape::Crosshair => CursorIcon::Crosshair,
+        PointerShape::Default => CursorIcon::Default,
+        PointerShape::EResize => CursorIcon::EResize,
+        PointerShape::EwResize => CursorIcon::EwResize,
+        PointerShape::Grab => CursorIcon::Grab,
+        PointerShape::Grabbing => CursorIcon::Grabbing,
+        PointerShape::Help => CursorIcon::Help,
+        PointerShape::Move => CursorIcon::Move,
+        PointerShape::NResize => CursorIcon::NResize,
+        PointerShape::NeResize => CursorIcon::NeResize,
+        PointerShape::NeswResize => CursorIcon::NeswResize,
+        PointerShape::NoDrop => CursorIcon::NoDrop,
+        PointerShape::NotAllowed => CursorIcon::NotAllowed,
+        PointerShape::NsResize => CursorIcon::NsResize,
+        PointerShape::NwResize => CursorIcon::NwResize,
+        PointerShape::NwseResize => CursorIcon::NwseResize,
+        PointerShape::Pointer => CursorIcon::Pointer,
+        PointerShape::Progress => CursorIcon::Progress,
+        PointerShape::SResize => CursorIcon::SResize,
+        PointerShape::SeResize => CursorIcon::SeResize,
+        PointerShape::SwResize => CursorIcon::SwResize,
+        PointerShape::Text => CursorIcon::Text,
+        PointerShape::VerticalText => CursorIcon::VerticalText,
+        PointerShape::WResize => CursorIcon::WResize,
+        PointerShape::Wait => CursorIcon::Wait,
+        PointerShape::ZoomIn => CursorIcon::ZoomIn,
+        PointerShape::ZoomOut => CursorIcon::ZoomOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_lipan_pointer_shape_maps_to_its_matching_cursor_name() {
+        const ALL: [PointerShape; 31] = [
+            PointerShape::Alias,
+            PointerShape::AllScroll,
+            PointerShape::Cell,
+            PointerShape::Copy,
+            PointerShape::Crosshair,
+            PointerShape::Default,
+            PointerShape::EResize,
+            PointerShape::EwResize,
+            PointerShape::Grab,
+            PointerShape::Grabbing,
+            PointerShape::Help,
+            PointerShape::Move,
+            PointerShape::NResize,
+            PointerShape::NeResize,
+            PointerShape::NeswResize,
+            PointerShape::NoDrop,
+            PointerShape::NotAllowed,
+            PointerShape::NsResize,
+            PointerShape::NwResize,
+            PointerShape::NwseResize,
+            PointerShape::Pointer,
+            PointerShape::Progress,
+            PointerShape::SResize,
+            PointerShape::SeResize,
+            PointerShape::SwResize,
+            PointerShape::Text,
+            PointerShape::VerticalText,
+            PointerShape::WResize,
+            PointerShape::Wait,
+            PointerShape::ZoomIn,
+            PointerShape::ZoomOut,
+        ];
+
+        for shape in ALL {
+            assert_eq!(cursor_icon(shape).name(), shape.as_str());
+        }
+    }
+
+    #[test]
+    fn cell_caret_rect_scales_and_saturates_without_overflow() {
+        assert_eq!(
+            PhysicalRect::from_cell(10, 4, [9, 19]),
+            PhysicalRect {
+                x: 90,
+                y: 76,
+                width: 9,
+                height: 19,
+            }
+        );
+        assert_eq!(
+            PhysicalRect::from_cell(u16::MAX, u16::MAX, [u32::MAX, 20]),
+            PhysicalRect {
+                x: i32::MAX,
+                y: 65_535 * 20,
+                width: u32::MAX,
+                height: 20,
+            }
+        );
+    }
+}

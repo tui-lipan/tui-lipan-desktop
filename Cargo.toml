@@ -31,6 +31,7 @@ pollster = "1.0.3"
 wgpu = "30.0.2"
 # 0.31 is in beta, and accesskit_winit 0.34 (accessibility milestone) needs 0.30.
 winit = "0.30.13"
+zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

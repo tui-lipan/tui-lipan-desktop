@@ -32,6 +32,9 @@
 - Clipboard, primary selection, title, pointer shape, notifications, drag and drop, opening URLs
   and color scheme go through tui-lipan's host services. Add a missing one there.
 - A service the host cannot offer is reported as unsupported, never silently ignored.
+- On Linux, winit 0.30 does not report the system color scheme or `ThemeChanged`; `crates/window`
+  reads and watches `org.freedesktop.portal.Settings` off-thread via `zbus` and wakes the loop
+  through `Waker`.
 
 ## Lifecycle
 

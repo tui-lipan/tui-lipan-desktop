@@ -7,6 +7,8 @@ use winit::event::{
 };
 use winit::keyboard::{Key, KeyCode as PhysicalCode, ModifiersKeyState, NamedKey, PhysicalKey};
 
+use crate::services::ColorScheme;
+
 /// A platform key together with the subset the current tui-lipan API can dispatch.
 #[derive(Clone, Debug)]
 pub struct NativeKey {
@@ -112,6 +114,7 @@ pub enum Input {
         mods: KeyMods,
     },
     Focused(bool),
+    ColorSchemeChanged(Option<ColorScheme>),
     CloseRequested,
 }
 
@@ -228,6 +231,19 @@ impl InputTranslator {
             self.buttons.clear();
         }
         Input::Focused(focused)
+    }
+
+    pub(crate) fn scale_changed(&mut self, old_scale: f64, new_scale: f64) {
+        if old_scale.is_finite()
+            && new_scale.is_finite()
+            && old_scale > 0.0
+            && new_scale > 0.0
+            && let Some(position) = &mut self.position
+        {
+            let ratio = new_scale / old_scale;
+            position.x *= ratio;
+            position.y *= ratio;
+        }
     }
 }
 
@@ -391,5 +407,29 @@ mod tests {
                 .cell([8, 18], [5, 5])
                 .is_none()
         );
+    }
+
+    #[test]
+    fn scale_change_rescales_cached_pointer_position_for_scroll() {
+        let mut input = InputTranslator::default();
+        input.motion(Pointer { x: 40.0, y: 80.0 });
+        input.scale_changed(1.0, 1.5);
+        assert!(matches!(
+            input.scroll(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            Some(Input::Scroll {
+                position: Pointer { x: 60.0, y: 120.0 },
+                ..
+            })
+        ));
+        // Invalid scales must not corrupt the stored position.
+        input.scale_changed(1.5, 0.0);
+        input.scale_changed(1.5, f64::NAN);
+        assert!(matches!(
+            input.scroll(ScrollDelta::Lines { x: 0.0, y: 1.0 }),
+            Some(Input::Scroll {
+                position: Pointer { x: 60.0, y: 120.0 },
+                ..
+            })
+        ));
     }
 }
