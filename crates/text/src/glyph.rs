@@ -40,16 +40,18 @@ pub enum FaceStyle {
     BoldItalic,
 }
 
-/// Names a glyph at the size and scale it was shaped for.
+/// Names a glyph of one [`Fonts`] at the scale it was shaped for.
 ///
-/// Keys do not outlive a scale change: shape again after [`Fonts::set_scale`], and drop what was
+/// [`Fonts`]: crate::Fonts
+///
+/// Keys do not outlive their fonts or a scale change: shape again after [`Fonts::set_scale`], and drop what was
 /// cached by key.
 ///
 /// [`Fonts::set_scale`]: crate::Fonts::set_scale
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
-    /// The generation of sizes the key belongs to, so stale keys never hit.
-    pub(crate) epoch: u32,
+    /// The fonts and scale the key belongs to, unique in the process, so stale keys never hit.
+    pub(crate) epoch: u64,
     pub(crate) source: GlyphSource,
 }
 

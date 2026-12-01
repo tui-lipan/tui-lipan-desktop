@@ -154,6 +154,8 @@ fn ligatures_form_only_when_enabled_and_only_across_adjacent_cells() {
         },
         1.0,
     );
+    let mut alone = keys(shape(&mut on, &apart[..1]));
+    alone.extend(keys(shape(&mut on, &apart[1..])));
     assert_eq!(keys(shape(&mut on, &apart)), alone);
     assert_ne!(keys(shape(&mut on, &arrow)), alone);
 }
@@ -212,9 +214,11 @@ fn blocks_fill_their_cell_at_every_scale() {
 }
 
 #[test]
-fn keys_from_another_scale_are_stale() {
+fn keys_from_another_scale_or_other_fonts_are_stale() {
+    let mut other = fonts(config(), 1.0);
     let mut fonts = fonts(config(), 1.0);
     let before = shape(&mut fonts, &[cell(0, 1, "a")])[0].key;
+    assert_eq!(other.rasterize(before), None);
     fonts.set_scale(ScaleFactor(2.0)).unwrap();
     assert_eq!(fonts.rasterize(before), None);
     let after = shape(&mut fonts, &[cell(0, 1, "a")])[0].key;

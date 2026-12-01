@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cosmic_text::harfrust::{Feature, Tag, UnicodeBuffer};
 use lru::LruCache;
@@ -30,7 +31,7 @@ pub struct Fonts {
     library: Library,
     primary: FaceId,
     target: Target,
-    epoch: u32,
+    epoch: u64,
     rasterizer: Rasterizer,
     features: Vec<Feature>,
     choices: ByStyle<LruCache<Box<str>, Option<Choice>>>,
@@ -95,7 +96,7 @@ impl Fonts {
             library,
             primary,
             target,
-            epoch: 0,
+            epoch: next_epoch(),
             rasterizer: Rasterizer::default(),
             features,
             choices: HashMap::new(),
@@ -109,7 +110,7 @@ impl Fonts {
     /// Changes the display scale. Glyph keys from before are no longer valid.
     pub fn set_scale(&mut self, scale: ScaleFactor) -> Result<(), FontError> {
         self.target = target(&self.config, scale, &self.library, self.primary)?;
-        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch = next_epoch();
         self.cells.clear();
         self.runs.clear();
         Ok(())
@@ -424,6 +425,12 @@ impl Fonts {
         let scale = self.library.face(face).map_or(1.0, |face| face.scale);
         (self.target.ppem * scale) as f32
     }
+}
+
+/// A number no other set of fonts in the process has had, so their keys never mix.
+fn next_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn target(
