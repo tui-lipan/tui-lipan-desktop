@@ -15,7 +15,7 @@ milestone.
 
 | Milestone | Repository | Status | User docs |
 | --- | --- | --- | --- |
-| 1. Text and renderer | here | Not started | `docs/fonts.md` |
+| 1. Text and renderer | here | In progress | `docs/fonts.md` |
 | **Gate A: text quality** | | | |
 | 2. Presentation contract | tui-lipan | Not started | tui-lipan docs |
 | 3. Host-neutral runner | tui-lipan | Not started | tui-lipan docs |
