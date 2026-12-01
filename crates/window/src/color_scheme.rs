@@ -245,6 +245,7 @@ impl ColorSchemeWatcher {
         Self
     }
 
+    #[allow(clippy::unused_self)]
     pub(crate) fn poll_latest(&self) -> Option<SchemeUpdate> {
         None
     }

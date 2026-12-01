@@ -8,6 +8,8 @@ use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
 use crate::clipboard::ClipboardService;
 use crate::drag_drop::{DragDropSupport, detect_support};
 use crate::host::Viewport;
+use crate::notification::NotificationService;
+use crate::url::UrlOpener;
 
 /// Errors reported by native host services.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -187,6 +189,8 @@ pub struct WindowServices<'a> {
     window: &'a Window,
     state: &'a mut WindowServiceState,
     clipboard: &'a ClipboardService,
+    urls: &'a UrlOpener,
+    notifications: &'a NotificationService,
     viewport: Viewport,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -196,12 +200,16 @@ impl<'a> WindowServices<'a> {
         window: &'a Window,
         state: &'a mut WindowServiceState,
         clipboard: &'a ClipboardService,
+        urls: &'a UrlOpener,
+        notifications: &'a NotificationService,
         viewport: Viewport,
     ) -> Self {
         Self {
             window,
             state,
             clipboard,
+            urls,
+            notifications,
             viewport,
             _not_send_sync: PhantomData,
         }
@@ -210,6 +218,16 @@ impl<'a> WindowServices<'a> {
     /// Non-blocking clipboard and primary-selection service.
     pub fn clipboard(&self) -> &ClipboardService {
         self.clipboard
+    }
+
+    /// Non-blocking shell-free URL opener.
+    pub fn urls(&self) -> &UrlOpener {
+        self.urls
+    }
+
+    /// Non-blocking desktop notification service.
+    pub fn notifications(&self) -> &NotificationService {
+        self.notifications
     }
 
     /// Drag-and-drop capability reported by the active display backend.

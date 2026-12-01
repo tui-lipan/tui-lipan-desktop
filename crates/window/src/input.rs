@@ -9,7 +9,9 @@ use winit::keyboard::{Key, KeyCode as PhysicalCode, ModifiersKeyState, NamedKey,
 
 use crate::clipboard::ClipboardEvent;
 use crate::drag_drop::DragDrop;
+use crate::notification::NotificationEvent;
 use crate::services::ColorScheme;
+use crate::url::UrlEvent;
 
 /// A platform key together with the subset the current tui-lipan API can dispatch.
 #[derive(Clone, Debug)]
@@ -119,6 +121,8 @@ pub enum Input {
     ColorSchemeChanged(Option<ColorScheme>),
     Clipboard(ClipboardEvent),
     DragDrop(DragDrop),
+    UrlOpened(UrlEvent),
+    Notification(NotificationEvent),
     CloseRequested,
 }
 

@@ -5,7 +5,9 @@ mod color_scheme;
 mod drag_drop;
 mod host;
 mod input;
+mod notification;
 mod services;
+mod url;
 
 pub use clipboard::{
     ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
@@ -17,6 +19,12 @@ pub use host::{
     WindowOptions, run,
 };
 pub use input::{CellPointer, Input, NativeKey, Pointer, ScrollDelta};
+pub use notification::{
+    Notification, NotificationEvent, NotificationId, NotificationOutcome, NotificationRequestId,
+    NotificationService, NotificationTimeout, NotificationUrgency, escape_markup,
+    sanitize_plain_text,
+};
 pub use services::{
     Attention, ColorScheme, PhysicalRect, PointerCursor, ServiceError, WindowServices,
 };
+pub use url::{UrlEvent, UrlOpenId, UrlOpener, validate_url};

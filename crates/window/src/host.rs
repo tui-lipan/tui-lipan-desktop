@@ -17,7 +17,9 @@ use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::drag_drop::DragDropBatcher;
 use crate::input::{Input, InputTranslator};
+use crate::notification::NotificationService;
 use crate::services::{ColorScheme, WindowServiceState, WindowServices};
+use crate::url::UrlOpener;
 
 /// A window renderer can own this handle for as long as it uses the surface.
 #[derive(Clone, Debug)]
@@ -153,6 +155,8 @@ struct OpenWindow {
     viewport: Viewport,
     services: WindowServiceState,
     clipboard: ClipboardService,
+    urls: UrlOpener,
+    notifications: NotificationService,
     color_scheme_watcher: ColorSchemeWatcher,
     drag_drop: DragDropBatcher,
     translator: InputTranslator,
@@ -182,6 +186,8 @@ impl OpenWindow {
                 scale,
             },
             clipboard: ClipboardService::new(waker.clone()),
+            urls: UrlOpener::new(waker.clone()),
+            notifications: NotificationService::new(options.title.clone(), waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
             drag_drop: DragDropBatcher::default(),
             window,
@@ -202,6 +208,8 @@ impl OpenWindow {
             &self.window,
             &mut self.services,
             &self.clipboard,
+            &self.urls,
+            &self.notifications,
             self.viewport,
         )
     }
@@ -237,6 +245,12 @@ impl OpenWindow {
         }
         for event in self.clipboard.drain_events() {
             self.enqueue(Input::Clipboard(event));
+        }
+        for event in self.urls.drain_events() {
+            self.enqueue(Input::UrlOpened(event));
+        }
+        for event in self.notifications.drain_events() {
+            self.enqueue(Input::Notification(event));
         }
     }
 
@@ -332,6 +346,8 @@ impl OpenWindow {
                 &self.window,
                 &mut self.services,
                 &self.clipboard,
+                &self.urls,
+                &self.notifications,
                 self.viewport,
             ),
         })?;

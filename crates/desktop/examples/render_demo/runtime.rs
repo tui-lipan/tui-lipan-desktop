@@ -103,6 +103,8 @@ impl DemoRuntime {
             Input::ColorSchemeChanged(_)
             | Input::Clipboard(_)
             | Input::DragDrop(_)
+            | Input::UrlOpened(_)
+            | Input::Notification(_)
             | Input::CloseRequested => {}
         }
         Ok(())

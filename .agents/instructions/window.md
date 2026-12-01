@@ -42,6 +42,12 @@
   (nothing on Wayland, no text drops, no coordinates). `WindowServices::drag_drop_support()`
   reports `Unsupported` on Wayland at runtime. Wayland and text drops require a `wl_data_device`
   (or winit 0.31+) integration reading offered pipes off-thread with a deadline.
+- URL opening validates URL structure, launches `xdg-open` / `/usr/bin/open` / `explorer.exe`
+  directly without a shell as one argument, and reaps the child off-thread.
+- Desktop notifications run off-thread via `zbus` (`org.freedesktop.Notifications`) on Linux,
+  `objc2-user-notifications` (`UNUserNotificationCenter`, returning `Unsupported` outside a `.app`
+  bundle) on macOS, and WinRT `ToastNotificationManager` (`windows`) on Windows. Untrusted body
+  text is markup-escaped (`escape_markup`).
 
 ## Lifecycle
 
