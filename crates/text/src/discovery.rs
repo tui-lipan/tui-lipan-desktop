@@ -45,61 +45,19 @@ fn configured_monospace() -> Vec<String> {
     Vec::new()
 }
 
-/// What fontconfig replaces `monospace` with.
+/// What fontconfig answers for `monospace`. Asking its own tool is the only way to get the user's
+/// rules right: the Rust parser rejects files that use newer syntax, and fontdb reads no rules.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn configured_monospace() -> Vec<String> {
-    use std::path::PathBuf;
-
-    use fontconfig_parser::FontConfig;
-
-    let file = std::env::var_os("FONTCONFIG_FILE")
-        .map_or_else(|| PathBuf::from("/etc/fonts/fonts.conf"), PathBuf::from);
-    let mut config = FontConfig::default();
-    if config.merge_config(&file).is_err() {
-        return Vec::new();
-    }
-    let mut families = Vec::new();
-    for rule in &config.matches {
-        families.extend(monospace_edits(rule));
-    }
-    for alias in config.aliases {
-        if alias.alias == "monospace" {
-            families.extend(alias.prefer);
-            families.extend(alias.accept);
-        }
-    }
-    families
-}
-
-/// The families a match rule puts in front of `monospace`, when that is all it tests for.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-fn monospace_edits(rule: &fontconfig_parser::Match) -> Vec<String> {
-    use fontconfig_parser::{EditMode, Expression, Property, TestCompare, Value};
-
-    fn family(property: &Property) -> Option<&str> {
-        match property {
-            Property::Family(Expression::Simple(Value::String(name))) => Some(name),
-            _ => None,
-        }
-    }
-
-    let [test] = rule.tests.as_slice() else {
-        return Vec::new();
-    };
-    if test.compare != TestCompare::Eq || family(&test.value) != Some("monospace") {
-        return Vec::new();
-    }
-    rule.edits
-        .iter()
-        .filter(|edit| {
-            matches!(
-                edit.mode,
-                EditMode::Assign
-                    | EditMode::AssignReplace
-                    | EditMode::Prepend
-                    | EditMode::PrependFirst
-            )
-        })
-        .filter_map(|edit| family(&edit.value).map(str::to_string))
+    let output = std::process::Command::new("fc-match")
+        .args(["--format", "%{family[0]}", "monospace"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    output
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .filter(|family| !family.is_empty())
+        .into_iter()
         .collect()
 }

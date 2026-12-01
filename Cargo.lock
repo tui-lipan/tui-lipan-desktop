@@ -3318,7 +3318,6 @@ version = "0.1.0"
 dependencies = [
  "cosmic-text",
  "etagere",
- "fontconfig-parser",
  "lru",
  "swash",
  "sys-locale",

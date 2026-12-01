@@ -19,7 +19,6 @@ cosmic-text = "0.19.0"
 # The rasterizer and scaler cosmic-text uses, for what it does not expose.
 swash = "0.2.10"
 etagere = "0.3.1"
-fontconfig-parser = "0.5.8"
 lru = "0.18.5"
 sys-locale = "0.3.2"
 thiserror = "2.0.21"

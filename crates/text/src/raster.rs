@@ -132,7 +132,7 @@ impl Rasterizer {
         let ppem = target.ppem_of(face);
         let source = self.color_source(face, glyph, ppem)?;
         let width = match fit {
-            Fit::Natural => 1,
+            Fit::Natural | Fit::Shrunk { .. } => 1,
             Fit::Cells { width } | Fit::Icon { width, .. } | Fit::Emoji { width } => width,
         };
         let natural = Ink {
@@ -192,6 +192,9 @@ fn fitted(face: &mut Face, glyph: u32, fit: Fit, target: Target) -> Option<Outli
     let ppem = target.ppem_of(face);
     match fit {
         Fit::Natural => face.outline(glyph, ppem, target.hinting),
+        Fit::Shrunk { scale } => {
+            face.outline(glyph, ppem * f32::from(scale) / 255.0, Hinting::None)
+        }
         Fit::Icon { symbol, width } => {
             let rule = symbol_rule(symbol).unwrap_or(&Rule::SYMBOL);
             // Moving or scaling would undo hinting.

@@ -299,16 +299,23 @@ impl Fonts {
                 .map(|glyph| part(glyph.glyph, Fit::Cells { width }, 0.0, 0.0))
                 .collect();
         }
+        let (fit, shrink) = if natural || advance <= room {
+            (Fit::Natural, 1.0)
+        } else {
+            let scale = shrink_to(room / advance);
+            (Fit::Shrunk { scale }, f32::from(scale) / 255.0)
+        };
+        let ppem = ppem * shrink;
         let mut pen = if natural {
             0.0
         } else {
-            ((room - advance) / 2.0).round()
+            ((room - advance * shrink) / 2.0).round()
         };
         let mut parts = Vec::new();
         for glyph in &self.shaped {
             if glyph.glyph != 0 {
                 let x = pen + glyph.x * ppem;
-                parts.push(part(glyph.glyph, Fit::Natural, x, glyph.y * ppem));
+                parts.push(part(glyph.glyph, fit, x, glyph.y * ppem));
             }
             pen += glyph.advance * ppem;
         }
@@ -430,4 +437,14 @@ fn is_icon(grapheme: &str) -> bool {
 )]
 fn pixels(length: f32) -> i32 {
     length.round() as i32
+}
+
+/// A ratio below one in 255ths, never so small that nothing is left.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to a byte"
+)]
+fn shrink_to(ratio: f32) -> u8 {
+    (ratio * 255.0).floor().clamp(1.0, 255.0) as u8
 }
