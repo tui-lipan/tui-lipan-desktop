@@ -926,7 +926,6 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
                 Some(window.clipboard_handle()),
                 effective_scheme,
                 self.scene.palette(),
-                window.drag_drop_support(),
             );
             let mut profile = HostProfile::new(
                 self.grid[0],
@@ -985,7 +984,6 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
         }
 
         let mut host_events = Vec::with_capacity(update.input.len());
-        let mut dropped_files = None;
         let mut color_scheme_update = None;
         for event in update.input {
             match event {
@@ -995,21 +993,29 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
                 Input::Focused(focused) => {
                     self.scene.set_focused(*focused);
                 }
+                Input::Clipboard(clip_event) => {
+                    if let Some(bridge) = &self.bridge {
+                        bridge.handle_clipboard_event(clip_event);
+                    }
+                }
+                Input::UrlOpened(url_event) => {
+                    if let Some(bridge) = &self.bridge {
+                        bridge.handle_url_event(url_event);
+                    }
+                }
+                Input::Notification(notif_event) => {
+                    if let Some(bridge) = &self.bridge {
+                        bridge.handle_notification_event(notif_event);
+                    }
+                }
                 _ => {}
             }
-            if let Some(files) =
-                self.input
-                    .translate(event, self.cell_pixels, self.grid, &mut host_events)
-            {
-                dropped_files = Some(files);
-            }
+            self.input
+                .translate(event, self.cell_pixels, self.grid, &mut host_events);
         }
 
         if let Some(scheme) = color_scheme_update {
             self.handle_color_scheme_change(scheme);
-        }
-        if let (Some(bridge), Some(files)) = (&self.bridge, dropped_files) {
-            bridge.set_dropped_files(files);
         }
 
         let Some(hosted) = &mut self.hosted else {
@@ -1019,21 +1025,10 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             hosted.dispatch(event);
         }
 
-        let wait = loop {
-            let wait = hosted.advance()?;
-            if let Some(bridge) = &self.bridge {
-                bridge.flush(&mut update.window, self.cell_pixels);
-                let synthetic = bridge.take_synthetic_events();
-                if synthetic.is_empty() || matches!(wait, Wait::Exit) {
-                    break wait;
-                }
-                for event in synthetic {
-                    hosted.dispatch(event);
-                }
-            } else {
-                break wait;
-            }
-        };
+        let wait = hosted.advance()?;
+        if let Some(bridge) = &self.bridge {
+            bridge.flush(&mut update.window, self.cell_pixels);
+        }
 
         if let Some(deadline) = self.capture_deadline
             && !self.capture_done

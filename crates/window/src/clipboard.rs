@@ -374,29 +374,6 @@ impl ClipboardService {
         id
     }
 
-    /// Reads `format` from `selection`, waiting up to the configured read deadline.
-    ///
-    /// Uses the same detached-reader and concurrency protections as [`Self::read`] so a stalled
-    /// clipboard owner cannot hang the caller indefinitely.
-    pub fn read_blocking(
-        &self,
-        selection: ClipboardSelection,
-        format: ClipboardFormat,
-    ) -> Result<Option<ClipboardContent>, ServiceError> {
-        let reply_rx = self.begin_read(selection, format)?;
-        let _guard = (!self.detached_reads).then(|| ReadGuard(Arc::clone(&self.in_flight_reads)));
-        match reply_rx.recv_timeout(self.read_timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(ServiceError::TimedOut {
-                service: selection.service_name(),
-            }),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ServiceError::Failed {
-                service: selection.service_name(),
-                detail: String::from("clipboard reader terminated before replying"),
-            }),
-        }
-    }
-
     fn begin_read(
         &self,
         selection: ClipboardSelection,

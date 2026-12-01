@@ -1,24 +1,19 @@
-use std::path::PathBuf;
-use std::sync::Arc;
-
 use tui_lipan::core::event::MouseKind;
-use tui_lipan::dnd::{DragPosition, DropOperations, TaggedEvent, TerminalEvent, URI_LIST};
 use tui_lipan::host::{
     HostEvent, HostModifiers, HostPointer, HostPointerKind, HostSize, PixelSize as HostPixelSize,
 };
-use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, Pointer, ScrollDelta};
+use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, ScrollDelta};
 
 /// Maximum discrete scroll notches emitted from a single scroll event.
 const MAX_SCROLL_NOTCHES: i32 = 64;
 
 /// Stateful translator from native window inputs to `tui-lipan` host events.
 ///
-/// Tracks the last pointer location (so button releases after leave and coordinate-less file drops
-/// still map cleanly) and accumulates fractional line or pixel scroll deltas into discrete notches
-/// until `tui-lipan` gains a native pixel-scroll event.
+/// Tracks the last pointer cell (so button releases after leave still map cleanly) and accumulates
+/// fractional line or pixel scroll deltas into discrete notches until `tui-lipan` gains a native
+/// pixel-scroll event.
 #[derive(Debug, Default)]
 pub(crate) struct InputAdapter {
-    last_pointer: Option<Pointer>,
     last_cell: Option<CellPointer>,
     scroll_x: f64,
     scroll_y: f64,
@@ -26,16 +21,13 @@ pub(crate) struct InputAdapter {
 
 impl InputAdapter {
     /// Translates one native window input into zero or more `tui-lipan` host events.
-    ///
-    /// Returns any dropped files alongside the translated events so the host service bridge can
-    /// serve `text/uri-list` data requests for the drop.
     pub(crate) fn translate(
         &mut self,
         input: &Input,
         cell_pixels: [u32; 2],
         grid: [u16; 2],
         out: &mut Vec<HostEvent>,
-    ) -> Option<Vec<PathBuf>> {
+    ) {
         match input {
             Input::Key(key) => {
                 out.push(HostEvent::Key(key.host));
@@ -53,9 +45,6 @@ impl InputAdapter {
                 kind,
                 mods,
             } => {
-                if let Some(pointer) = *position {
-                    self.last_pointer = Some(pointer);
-                }
                 let cell = position
                     .and_then(|pointer| pointer.cell(cell_pixels, grid))
                     .or_else(|| matches!(kind, MouseKind::Up(_)).then_some(self.last_cell)?);
@@ -70,7 +59,6 @@ impl InputAdapter {
                 }
             }
             Input::PointerLeft => {
-                self.last_pointer = None;
                 self.scroll_x = 0.0;
                 self.scroll_y = 0.0;
                 out.push(HostEvent::PointerLeft);
@@ -80,7 +68,6 @@ impl InputAdapter {
                 delta,
                 mods,
             } => {
-                self.last_pointer = Some(*position);
                 if let Some(cell) = position.cell(cell_pixels, grid) {
                     self.last_cell = Some(cell);
                     self.push_scroll(*delta, cell, cell_pixels, HostModifiers::from(*mods), out);
@@ -93,47 +80,20 @@ impl InputAdapter {
                 }
                 out.push(HostEvent::Focus(*focused));
             }
-            Input::DragDrop(dnd) => {
-                let position = self.drag_position(cell_pixels, grid);
-                match dnd {
-                    DragDrop::HoveredFiles(_) => {
-                        out.push(HostEvent::DragAndDrop(TaggedEvent {
-                            client_id: None,
-                            event: TerminalEvent::DragOver {
-                                position,
-                                operations: DropOperations::COPY,
-                                mimes: Some(vec![Arc::from(URI_LIST)]),
-                            },
-                        }));
-                    }
-                    DragDrop::Cancelled => {
-                        out.push(HostEvent::DragAndDrop(TaggedEvent {
-                            client_id: None,
-                            event: TerminalEvent::DragLeave,
-                        }));
-                    }
-                    DragDrop::DroppedFiles(paths) => {
-                        out.push(HostEvent::DragAndDrop(TaggedEvent {
-                            client_id: None,
-                            event: TerminalEvent::Drop {
-                                position,
-                                operations: DropOperations::COPY,
-                                mimes: vec![Arc::from(URI_LIST)],
-                            },
-                        }));
-                        return Some(paths.clone());
-                    }
+            Input::DragDrop(DragDrop::DroppedFiles(paths)) => {
+                if !paths.is_empty() {
+                    out.push(HostEvent::FilesDropped(paths.clone()));
                 }
             }
             Input::CloseRequested => out.push(HostEvent::CloseRequested),
-            // Handled at the frontend level (color scheme / palette sync) or drained as async
-            // service completions without producing host input events.
-            Input::ColorSchemeChanged(_)
+            // Handled at the frontend level (color scheme / palette sync and async service replies)
+            // or ignored (coordinate-less file hover/cancel) without producing host input events.
+            Input::DragDrop(DragDrop::HoveredFiles(_) | DragDrop::Cancelled)
+            | Input::ColorSchemeChanged(_)
             | Input::Clipboard(_)
             | Input::UrlOpened(_)
             | Input::Notification(_) => {}
         }
-        None
     }
 
     pub(crate) fn reset_scroll(&mut self) {
@@ -185,31 +145,6 @@ impl InputAdapter {
                 cell_pixels,
                 modifiers,
             )));
-        }
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    fn drag_position(&self, cell_pixels: [u32; 2], grid: [u16; 2]) -> DragPosition {
-        if let Some(pointer) = self.last_pointer {
-            let cell = pointer.cell(cell_pixels, grid).or(self.last_cell);
-            let (cell_x, cell_y) = cell.map_or((0, 0), |c| (u32::from(c.column), u32::from(c.row)));
-            DragPosition {
-                cell_x,
-                cell_y,
-                pixel_x: pointer.x.round().clamp(0.0, f64::from(i32::MAX)) as i32,
-                pixel_y: pointer.y.round().clamp(0.0, f64::from(i32::MAX)) as i32,
-            }
-        } else if let Some(cell) = self.last_cell {
-            DragPosition {
-                cell_x: u32::from(cell.column),
-                cell_y: u32::from(cell.row),
-                pixel_x: i32::try_from(u32::from(cell.column).saturating_mul(cell_pixels[0]))
-                    .unwrap_or(i32::MAX),
-                pixel_y: i32::try_from(u32::from(cell.row).saturating_mul(cell_pixels[1]))
-                    .unwrap_or(i32::MAX),
-            }
-        } else {
-            DragPosition::default()
         }
     }
 }
@@ -279,6 +214,7 @@ fn make_pointer(
 #[cfg(test)]
 mod tests {
     use tui_lipan::core::event::{KeyMods, MouseButton};
+    use tui_lipan_desktop_window::Pointer;
 
     use super::*;
 
@@ -430,45 +366,18 @@ mod tests {
     }
 
     #[test]
-    fn dropped_files_emit_dnd_drop_and_return_paths() {
+    fn dropped_files_emit_files_dropped_event() {
+        use std::path::PathBuf;
+
         let mut adapter = InputAdapter::default();
         let mut out = Vec::new();
-        adapter.translate(
-            &Input::Pointer {
-                position: Some(Pointer { x: 22.0, y: 44.0 }),
-                kind: MouseKind::Moved,
-                mods: KeyMods::NONE,
-            },
-            [10, 20],
-            [10, 10],
-            &mut out,
-        );
-        out.clear();
-
         let paths = vec![PathBuf::from("/tmp/hello.txt")];
-        let dropped = adapter.translate(
+        adapter.translate(
             &Input::DragDrop(DragDrop::DroppedFiles(paths.clone())),
             [10, 20],
             [10, 10],
             &mut out,
         );
-        assert_eq!(dropped, Some(paths));
-        assert_eq!(out.len(), 1);
-        assert!(matches!(
-            &out[0],
-            HostEvent::DragAndDrop(TaggedEvent {
-                client_id: None,
-                event: TerminalEvent::Drop {
-                    position: DragPosition {
-                        cell_x: 2,
-                        cell_y: 2,
-                        pixel_x: 22,
-                        pixel_y: 44,
-                    },
-                    operations: DropOperations::COPY,
-                    mimes,
-                },
-            }) if mimes.len() == 1 && mimes[0].as_ref() == URI_LIST
-        ));
+        assert_eq!(out, vec![HostEvent::FilesDropped(paths)]);
     }
 }

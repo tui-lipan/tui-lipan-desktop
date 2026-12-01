@@ -1,41 +1,41 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use tui_lipan::dnd::{
-    DataTarget, DndError, ErrorCode, ProgramCommand, TaggedCommand, TaggedEvent, TerminalEvent,
-    file_uri, format_uri_list,
-};
 use tui_lipan::host::{
-    HostEvent, HostServices, Notification as HostNotification, ServiceError as HostServiceError,
+    ClipboardFormat as HostClipboardFormat, ClipboardSelection as HostClipboardSelection,
+    HostServices, Notification as HostNotification, Reply, ServiceError as HostServiceError,
     ServiceResult,
 };
 use tui_lipan::style::{
     ColorScheme as HostColorScheme, HostTerminalColors, PointerShape, Rect as CellRect,
 };
-use tui_lipan::{
-    ClipboardContent as LipanClipboardContent, ClipboardError, ClipboardOperation,
-    ClipboardProvider, ImageContent, ImageFormat,
-};
+use tui_lipan::{ClipboardContent as LipanClipboardContent, ImageContent, ImageFormat};
 use tui_lipan_desktop_window::{
-    Attention, ClipboardContent, ClipboardFormat, ClipboardImage, ClipboardSelection,
-    ClipboardService, ColorScheme, DragDropSupport, Notification, NotificationTimeout,
-    NotificationUrgency, PhysicalRect, PointerCursor, ServiceError as WindowServiceError,
-    WindowServices,
+    Attention, ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
+    ClipboardRequestId, ClipboardSelection, ClipboardService, ColorScheme, Notification,
+    NotificationEvent, NotificationOutcome, NotificationRequestId, NotificationTimeout,
+    NotificationUrgency, PhysicalRect, PointerCursor, ServiceError as WindowServiceError, UrlEvent,
+    UrlOpenId, WindowServices,
 };
 
 use crate::palette::Palette;
 
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
-#[derive(Clone, Debug, PartialEq, Eq)]
 enum WindowAction {
     SetTitle(String),
     SetPointer(PointerCursor),
     SetCaretArea(Option<CellRect>),
-    Notify(Notification),
-    OpenUrl(String),
+    Notify {
+        notification: Notification,
+        reply: Reply,
+    },
+    OpenUrl {
+        url: String,
+        reply: Reply,
+    },
     RingBell,
 }
 
@@ -43,10 +43,11 @@ struct BridgeState {
     clipboard: Option<Arc<ClipboardService>>,
     color_scheme: Option<ColorScheme>,
     palette: HostTerminalColors,
-    drag_drop_support: DragDropSupport,
-    dropped_files: Option<Vec<PathBuf>>,
     actions: Vec<WindowAction>,
-    synthetic_events: Vec<HostEvent>,
+    pending_clipboard_reads: HashMap<ClipboardRequestId, Reply<Option<LipanClipboardContent>>>,
+    pending_clipboard_writes: HashMap<ClipboardRequestId, Reply>,
+    pending_urls: HashMap<UrlOpenId, Reply>,
+    pending_notifications: HashMap<NotificationRequestId, Reply>,
 }
 
 /// Event-loop-thread bridge between `tui_lipan::host::HostServices` (owned by `HostedApp`) and
@@ -61,17 +62,17 @@ impl ServiceBridge {
         clipboard: Option<Arc<ClipboardService>>,
         color_scheme: Option<ColorScheme>,
         palette: &Palette,
-        drag_drop_support: DragDropSupport,
     ) -> Self {
         Self {
             state: Rc::new(RefCell::new(BridgeState {
                 clipboard,
                 color_scheme,
                 palette: palette.to_host_colors(),
-                drag_drop_support,
-                dropped_files: None,
                 actions: Vec::new(),
-                synthetic_events: Vec::new(),
+                pending_clipboard_reads: HashMap::new(),
+                pending_clipboard_writes: HashMap::new(),
+                pending_urls: HashMap::new(),
+                pending_notifications: HashMap::new(),
             })),
         }
     }
@@ -90,14 +91,6 @@ impl ServiceBridge {
         self.state.borrow_mut().palette = palette.to_host_colors();
     }
 
-    pub(crate) fn set_dropped_files(&self, files: Vec<PathBuf>) {
-        self.state.borrow_mut().dropped_files = Some(files);
-    }
-
-    pub(crate) fn take_synthetic_events(&self) -> Vec<HostEvent> {
-        std::mem::take(&mut self.state.borrow_mut().synthetic_events)
-    }
-
     /// Applies queued host service actions onto the active native window.
     pub(crate) fn flush(&self, window: &mut WindowServices<'_>, cell_pixels: [u32; 2]) {
         let actions = std::mem::take(&mut self.state.borrow_mut().actions);
@@ -112,15 +105,77 @@ impl ServiceBridge {
                 WindowAction::SetCaretArea(None) => {
                     window.set_ime_allowed(false);
                 }
-                WindowAction::Notify(notification) => {
-                    let _ = window.notifications().send(notification);
+                WindowAction::Notify {
+                    notification,
+                    reply,
+                } => {
+                    let id = window.notifications().send(notification);
+                    self.state
+                        .borrow_mut()
+                        .pending_notifications
+                        .insert(id, reply);
                 }
-                WindowAction::OpenUrl(url) => {
-                    let _ = window.urls().open(&url);
-                }
+                WindowAction::OpenUrl { url, reply } => match window.urls().open(&url) {
+                    Ok(id) => {
+                        self.state.borrow_mut().pending_urls.insert(id, reply);
+                    }
+                    Err(err) => {
+                        reply.answer(Err(map_service_error(err)));
+                    }
+                },
                 WindowAction::RingBell => {
                     window.request_attention(Some(Attention::Informational));
                 }
+            }
+        }
+    }
+
+    pub(crate) fn handle_clipboard_event(&self, event: &ClipboardEvent) {
+        match &event.outcome {
+            ClipboardOutcome::Read(result) => {
+                let reply = self
+                    .state
+                    .borrow_mut()
+                    .pending_clipboard_reads
+                    .remove(&event.id);
+                if let Some(reply) = reply {
+                    reply.answer(convert_clipboard_read(result));
+                }
+            }
+            ClipboardOutcome::Write(result) => {
+                let reply = self
+                    .state
+                    .borrow_mut()
+                    .pending_clipboard_writes
+                    .remove(&event.id);
+                if let Some(reply) = reply {
+                    reply.answer(result.clone().map_err(map_service_error));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_url_event(&self, event: &UrlEvent) {
+        let reply = self.state.borrow_mut().pending_urls.remove(&event.id);
+        if let Some(reply) = reply {
+            reply.answer(event.outcome.clone().map_err(map_service_error));
+        }
+    }
+
+    pub(crate) fn handle_notification_event(&self, event: &NotificationEvent) {
+        if let NotificationOutcome::Sent(result) = &event.outcome {
+            let reply = self
+                .state
+                .borrow_mut()
+                .pending_notifications
+                .remove(&event.id);
+            if let Some(reply) = reply {
+                reply.answer(
+                    result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|err| map_service_error(err.clone())),
+                );
             }
         }
     }
@@ -132,9 +187,45 @@ pub(crate) struct DesktopHostServices {
 }
 
 impl HostServices for DesktopHostServices {
-    fn clipboard(&mut self) -> Option<Box<dyn ClipboardProvider>> {
-        let clipboard = self.state.borrow().clipboard.clone()?;
-        Some(Box::new(DesktopClipboard::new(clipboard)))
+    fn has_primary_selection(&self) -> bool {
+        cfg!(all(unix, not(target_os = "macos")))
+    }
+
+    fn read_clipboard(
+        &mut self,
+        selection: HostClipboardSelection,
+        format: HostClipboardFormat,
+        reply: Reply<Option<LipanClipboardContent>>,
+    ) {
+        let mut state = self.state.borrow_mut();
+        let Some(clipboard) = state.clipboard.clone() else {
+            reply.answer(Err(HostServiceError::Unsupported));
+            return;
+        };
+        let id = clipboard.read(map_selection(selection), map_format(format));
+        state.pending_clipboard_reads.insert(id, reply);
+    }
+
+    fn write_clipboard(
+        &mut self,
+        selection: HostClipboardSelection,
+        content: LipanClipboardContent,
+        reply: Reply,
+    ) {
+        let window_content = match convert_clipboard_write(content) {
+            Ok(content) => content,
+            Err(err) => {
+                reply.answer(Err(HostServiceError::Failed(err)));
+                return;
+            }
+        };
+        let mut state = self.state.borrow_mut();
+        let Some(clipboard) = state.clipboard.clone() else {
+            reply.answer(Err(HostServiceError::Unsupported));
+            return;
+        };
+        let id = clipboard.write(map_selection(selection), window_content);
+        state.pending_clipboard_writes.insert(id, reply);
     }
 
     fn set_title(&mut self, title: &str) -> ServiceResult {
@@ -162,28 +253,28 @@ impl HostServices for DesktopHostServices {
         Ok(())
     }
 
-    fn notify(&mut self, notification: &HostNotification) -> ServiceResult {
-        self.state
-            .borrow_mut()
-            .actions
-            .push(WindowAction::Notify(Notification {
+    fn notify(&mut self, notification: &HostNotification, reply: Reply) {
+        self.state.borrow_mut().actions.push(WindowAction::Notify {
+            notification: Notification {
                 summary: notification.title.clone(),
                 body: notification.body.clone(),
                 urgency: NotificationUrgency::Normal,
                 timeout: NotificationTimeout::Default,
                 replaces: None,
-            }));
-        Ok(())
+            },
+            reply,
+        });
     }
 
-    fn open_url(&mut self, url: &str) -> ServiceResult {
-        tui_lipan_desktop_window::validate_url(url)
-            .map_err(|err| HostServiceError::Failed(err.to_string()))?;
-        self.state
-            .borrow_mut()
-            .actions
-            .push(WindowAction::OpenUrl(url.to_owned()));
-        Ok(())
+    fn open_url(&mut self, url: &str, reply: Reply) {
+        if let Err(err) = tui_lipan_desktop_window::validate_url(url) {
+            reply.answer(Err(HostServiceError::Failed(err.to_string())));
+            return;
+        }
+        self.state.borrow_mut().actions.push(WindowAction::OpenUrl {
+            url: url.to_owned(),
+            reply,
+        });
     }
 
     fn ring_bell(&mut self) -> ServiceResult {
@@ -202,81 +293,70 @@ impl HostServices for DesktopHostServices {
     fn palette(&mut self) -> ServiceResult<HostTerminalColors> {
         Ok(self.state.borrow().palette)
     }
-
-    fn supports_drag_and_drop(&self) -> bool {
-        self.state.borrow().drag_drop_support == DragDropSupport::FilesOnly
-    }
-
-    fn drag_and_drop(&mut self, command: &TaggedCommand) -> ServiceResult {
-        let mut state = self.state.borrow_mut();
-        if state.drag_drop_support != DragDropSupport::FilesOnly {
-            return Err(HostServiceError::Unsupported);
-        }
-        match &command.command {
-            ProgramCommand::AcceptDrops { .. }
-            | ProgramCommand::StopAcceptingDrops
-            | ProgramCommand::DropMachineId(_)
-            | ProgramCommand::DropStatus { .. } => Ok(()),
-            ProgramCommand::RequestData(target) => {
-                match (*target, state.dropped_files.as_deref()) {
-                    (DataTarget::Mime { index: 1 }, Some(paths)) => {
-                        let uris: Vec<String> =
-                            paths.iter().filter_map(|path| file_uri(path)).collect();
-                        let bytes = format_uri_list(&uris);
-                        if !bytes.is_empty() {
-                            state
-                                .synthetic_events
-                                .push(HostEvent::DragAndDrop(TaggedEvent {
-                                    client_id: command.client_id,
-                                    event: TerminalEvent::Data {
-                                        target: *target,
-                                        kind: None,
-                                        remote: false,
-                                        bytes,
-                                        end: false,
-                                    },
-                                }));
-                        }
-                        state
-                            .synthetic_events
-                            .push(HostEvent::DragAndDrop(TaggedEvent {
-                                client_id: command.client_id,
-                                event: TerminalEvent::Data {
-                                    target: *target,
-                                    kind: None,
-                                    remote: false,
-                                    bytes: Vec::new(),
-                                    end: true,
-                                },
-                            }));
-                    }
-                    _ => {
-                        state
-                            .synthetic_events
-                            .push(HostEvent::DragAndDrop(TaggedEvent {
-                                client_id: command.client_id,
-                                event: TerminalEvent::DataError {
-                                    target: Some(*target),
-                                    error: DndError::new(ErrorCode::NotFound),
-                                },
-                            }));
-                    }
-                }
-                Ok(())
-            }
-            ProgramCommand::FinishDrop { .. } => {
-                state.dropped_files = None;
-                Ok(())
-            }
-            _ => Err(HostServiceError::Unsupported),
-        }
-    }
 }
 
 pub(crate) const fn to_host_color_scheme(scheme: ColorScheme) -> HostColorScheme {
     match scheme {
         ColorScheme::Light => HostColorScheme::Light,
         ColorScheme::Dark => HostColorScheme::Dark,
+    }
+}
+
+const fn map_selection(selection: HostClipboardSelection) -> ClipboardSelection {
+    match selection {
+        HostClipboardSelection::Clipboard => ClipboardSelection::Clipboard,
+        HostClipboardSelection::Primary => ClipboardSelection::Primary,
+    }
+}
+
+const fn map_format(format: HostClipboardFormat) -> ClipboardFormat {
+    match format {
+        HostClipboardFormat::Text => ClipboardFormat::Text,
+        HostClipboardFormat::Image => ClipboardFormat::Image,
+        HostClipboardFormat::Files => ClipboardFormat::Files,
+    }
+}
+
+fn map_service_error(err: WindowServiceError) -> HostServiceError {
+    match err {
+        WindowServiceError::Unsupported { .. } => HostServiceError::Unsupported,
+        WindowServiceError::InvalidInput { reason, .. } => HostServiceError::Failed(reason),
+        WindowServiceError::Failed { detail, .. } => HostServiceError::Failed(detail),
+        WindowServiceError::TimedOut { service } => {
+            HostServiceError::Failed(format!("{service} timed out"))
+        }
+    }
+}
+
+fn convert_clipboard_read(
+    result: &Result<Option<ClipboardContent>, WindowServiceError>,
+) -> ServiceResult<Option<LipanClipboardContent>> {
+    match result {
+        Ok(None) => Ok(None),
+        Ok(Some(ClipboardContent::Text(text))) => {
+            Ok(Some(LipanClipboardContent::Text(text.clone())))
+        }
+        Ok(Some(ClipboardContent::Files(files))) => {
+            Ok(Some(LipanClipboardContent::Files(files.clone())))
+        }
+        Ok(Some(ClipboardContent::Image(image))) => {
+            let encoded = encode_png(image).map_err(HostServiceError::Failed)?;
+            Ok(Some(LipanClipboardContent::Image(
+                ImageContent::from_bytes(&encoded, ImageFormat::Png),
+            )))
+        }
+        Err(err) => Err(map_service_error(err.clone())),
+    }
+}
+
+fn convert_clipboard_write(content: LipanClipboardContent) -> Result<ClipboardContent, String> {
+    match content {
+        LipanClipboardContent::Text(text) => Ok(ClipboardContent::Text(text)),
+        LipanClipboardContent::Files(files) => Ok(ClipboardContent::Files(files)),
+        LipanClipboardContent::Image(image) => {
+            let bytes = image.to_bytes().map_err(|err| err.to_string())?;
+            Ok(ClipboardContent::Image(decode_png(&bytes)?))
+        }
     }
 }
 
@@ -291,193 +371,6 @@ fn caret_rect_to_physical(area: CellRect, cell_pixels: [u32; 2]) -> PhysicalRect
         y: i32::try_from(y).unwrap_or(i32::MAX),
         width,
         height,
-    }
-}
-
-/// Adapts `tui_lipan_desktop_window::ClipboardService` to `tui_lipan`'s synchronous
-/// `ClipboardProvider` trait.
-///
-/// Writes enqueue immediately onto the clipboard owner thread without blocking. Reads use
-/// `ClipboardService::read_blocking`, which enforces the service's bounded timeout and detached
-/// reader safeguards until `tui-lipan` adds async clipboard reads.
-struct DesktopClipboard {
-    service: Arc<ClipboardService>,
-}
-
-impl DesktopClipboard {
-    fn new(service: Arc<ClipboardService>) -> Self {
-        Self { service }
-    }
-
-    fn read_text(
-        &self,
-        selection: ClipboardSelection,
-        op: ClipboardOperation,
-    ) -> Result<String, ClipboardError> {
-        match self
-            .service
-            .read_blocking(selection, ClipboardFormat::Text)
-            .map_err(|err| map_clipboard_error(op, err))?
-        {
-            Some(ClipboardContent::Text(text)) => Ok(text),
-            Some(_) | None => Ok(String::new()),
-        }
-    }
-}
-
-impl ClipboardProvider for DesktopClipboard {
-    fn read_clipboard_text(&mut self) -> Result<String, ClipboardError> {
-        self.read_text(
-            ClipboardSelection::Clipboard,
-            ClipboardOperation::ReadClipboard,
-        )
-    }
-
-    fn write_clipboard_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        let _ = self.service.write(
-            ClipboardSelection::Clipboard,
-            ClipboardContent::Text(text.to_owned()),
-        );
-        Ok(())
-    }
-
-    fn read_clipboard_content(&mut self) -> Result<Option<LipanClipboardContent>, ClipboardError> {
-        match self
-            .service
-            .read_blocking(ClipboardSelection::Clipboard, ClipboardFormat::Files)
-        {
-            Ok(Some(ClipboardContent::Files(files))) if !files.is_empty() => {
-                return Ok(Some(LipanClipboardContent::Files(files)));
-            }
-            Ok(_) | Err(WindowServiceError::Unsupported { .. }) => {}
-            Err(err) => {
-                return Err(map_clipboard_error(
-                    ClipboardOperation::ReadFileClipboard,
-                    err,
-                ));
-            }
-        }
-        match self
-            .service
-            .read_blocking(ClipboardSelection::Clipboard, ClipboardFormat::Image)
-        {
-            Ok(Some(ClipboardContent::Image(image))) => {
-                let encoded = encode_png(&image).map_err(|detail| {
-                    ClipboardError::provider(ClipboardOperation::ReadImageClipboard, detail)
-                })?;
-                return Ok(Some(LipanClipboardContent::Image(
-                    ImageContent::from_bytes(&encoded, ImageFormat::Png),
-                )));
-            }
-            Ok(_) | Err(WindowServiceError::Unsupported { .. }) => {}
-            Err(err) => {
-                return Err(map_clipboard_error(
-                    ClipboardOperation::ReadImageClipboard,
-                    err,
-                ));
-            }
-        }
-        match self
-            .service
-            .read_blocking(ClipboardSelection::Clipboard, ClipboardFormat::Text)
-            .map_err(|err| map_clipboard_error(ClipboardOperation::ReadClipboard, err))?
-        {
-            Some(ClipboardContent::Text(text)) => Ok(Some(LipanClipboardContent::Text(text))),
-            Some(_) | None => Ok(None),
-        }
-    }
-
-    fn read_primary_selection_text(&mut self) -> Result<String, ClipboardError> {
-        self.read_text(
-            ClipboardSelection::Primary,
-            ClipboardOperation::ReadPrimarySelection,
-        )
-    }
-
-    fn write_primary_selection_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        if !self.supports_primary_selection() {
-            return Err(ClipboardError::unsupported(
-                ClipboardOperation::WritePrimarySelection,
-            ));
-        }
-        let _ = self.service.write(
-            ClipboardSelection::Primary,
-            ClipboardContent::Text(text.to_owned()),
-        );
-        Ok(())
-    }
-
-    fn supports_primary_selection(&self) -> bool {
-        cfg!(all(unix, not(target_os = "macos")))
-    }
-
-    fn read_clipboard_image(&mut self) -> Result<ImageContent, ClipboardError> {
-        match self
-            .service
-            .read_blocking(ClipboardSelection::Clipboard, ClipboardFormat::Image)
-            .map_err(|err| map_clipboard_error(ClipboardOperation::ReadImageClipboard, err))?
-        {
-            Some(ClipboardContent::Image(image)) => {
-                let encoded = encode_png(&image).map_err(|detail| {
-                    ClipboardError::provider(ClipboardOperation::ReadImageClipboard, detail)
-                })?;
-                Ok(ImageContent::from_bytes(&encoded, ImageFormat::Png))
-            }
-            Some(_) | None => Err(ClipboardError::provider(
-                ClipboardOperation::ReadImageClipboard,
-                "clipboard does not contain an image",
-            )),
-        }
-    }
-
-    fn write_clipboard_image(&mut self, content: &ImageContent) -> Result<(), ClipboardError> {
-        let bytes = content.to_bytes().map_err(|err| {
-            ClipboardError::invalid_input(ClipboardOperation::WriteImageClipboard, err.to_string())
-        })?;
-        let image = decode_png(&bytes).map_err(|detail| {
-            ClipboardError::invalid_input(ClipboardOperation::WriteImageClipboard, detail)
-        })?;
-        let _ = self.service.write(
-            ClipboardSelection::Clipboard,
-            ClipboardContent::Image(image),
-        );
-        Ok(())
-    }
-
-    fn read_clipboard_files(&mut self) -> Result<Vec<PathBuf>, ClipboardError> {
-        match self
-            .service
-            .read_blocking(ClipboardSelection::Clipboard, ClipboardFormat::Files)
-            .map_err(|err| map_clipboard_error(ClipboardOperation::ReadFileClipboard, err))?
-        {
-            Some(ClipboardContent::Files(files)) => Ok(files),
-            Some(_) | None => Ok(Vec::new()),
-        }
-    }
-
-    fn write_clipboard_files(&mut self, paths: &[PathBuf]) -> Result<(), ClipboardError> {
-        let _ = self.service.write(
-            ClipboardSelection::Clipboard,
-            ClipboardContent::Files(paths.to_vec()),
-        );
-        Ok(())
-    }
-
-    fn supports_file_clipboard(&self) -> bool {
-        true
-    }
-}
-
-fn map_clipboard_error(op: ClipboardOperation, err: WindowServiceError) -> ClipboardError {
-    match err {
-        WindowServiceError::Unsupported { .. } => ClipboardError::unsupported(op),
-        WindowServiceError::InvalidInput { reason, .. } => {
-            ClipboardError::invalid_input(op, reason)
-        }
-        WindowServiceError::Failed { detail, .. } => ClipboardError::provider(op, detail),
-        WindowServiceError::TimedOut { .. } => {
-            ClipboardError::provider(op, "clipboard read timed out")
-        }
     }
 }
 
@@ -532,24 +425,83 @@ fn decode_png(bytes: &[u8]) -> Result<ClipboardImage, String> {
 
 #[cfg(test)]
 mod tests {
+    use tui_lipan::host::{HostProfile, HostedApp, PixelSize as HostPixelSize};
+    use tui_lipan::prelude::*;
+
     use super::*;
 
+    struct ServiceProbe;
+
+    #[derive(Clone, Debug)]
+    enum ProbeMsg {
+        Read(ServiceResult<Option<LipanClipboardContent>>),
+        Url(ServiceResult),
+        Notify(ServiceResult),
+    }
+
+    #[derive(Default)]
+    struct ProbeState {
+        read: Option<ServiceResult<Option<LipanClipboardContent>>>,
+        url: Option<ServiceResult>,
+        notify: Option<ServiceResult>,
+    }
+
+    impl Component for ServiceProbe {
+        type Message = ProbeMsg;
+        type Properties = ();
+        type State = ProbeState;
+
+        fn create_state(&self, _props: &()) -> ProbeState {
+            ProbeState::default()
+        }
+
+        fn init(&mut self, ctx: &mut Context<Self>) -> Update {
+            let _ = ctx.host().read_clipboard(
+                HostClipboardSelection::Clipboard,
+                HostClipboardFormat::Text,
+                ctx.link().callback(ProbeMsg::Read),
+            );
+            let _ = ctx.host().copy("hello");
+            let _ = ctx
+                .host()
+                .on_done(ctx.link().callback(ProbeMsg::Url))
+                .open_url("https://example.com");
+            let _ = ctx
+                .host()
+                .on_done(ctx.link().callback(ProbeMsg::Notify))
+                .notify(&HostNotification::new("Done", "Built"));
+            Update::none()
+        }
+
+        fn update(&mut self, msg: ProbeMsg, ctx: &mut Context<Self>) -> Update {
+            match msg {
+                ProbeMsg::Read(res) => ctx.state.read = Some(res),
+                ProbeMsg::Url(res) => ctx.state.url = Some(res),
+                ProbeMsg::Notify(res) => ctx.state.notify = Some(res),
+            }
+            Update::render()
+        }
+
+        fn view(&self, ctx: &Context<Self>) -> Element {
+            Text::new(format!(
+                "r={} u={} n={}",
+                ctx.state.read.is_some(),
+                ctx.state.url.is_some(),
+                ctx.state.notify.is_some(),
+            ))
+            .into()
+        }
+    }
+
     #[test]
-    fn host_services_bridge_queues_actions_and_serves_dropped_file_uri_list() {
+    fn host_services_bridge_reports_palette_scheme_and_immediate_actions() {
         let palette = Palette::dark();
-        let bridge = ServiceBridge::new(
-            None,
-            Some(ColorScheme::Dark),
-            &palette,
-            DragDropSupport::FilesOnly,
-        );
+        let bridge = ServiceBridge::new(None, Some(ColorScheme::Dark), &palette);
         let mut host = bridge.host_services();
 
         assert_eq!(host.color_scheme(), Ok(HostColorScheme::Dark));
         assert_eq!(host.palette(), Ok(palette.to_host_colors()));
-        assert!(host.supports_drag_and_drop());
-        assert!(host.open_url("not a url").is_err());
-        assert!(host.open_url("https://example.com").is_ok());
+        assert!(!host.supports_drag_and_drop());
         assert!(host.set_title("Editor").is_ok());
         assert!(host.set_pointer(Some(PointerShape::Text)).is_ok());
         assert!(
@@ -562,75 +514,73 @@ mod tests {
             .is_ok()
         );
         assert!(host.ring_bell().is_ok());
-        assert!(host.notify(&HostNotification::new("Done", "Built")).is_ok());
+    }
 
-        bridge.set_dropped_files(vec![
-            PathBuf::from("/tmp/a.txt"),
-            PathBuf::from("/tmp/b.txt"),
-        ]);
-        assert!(
-            host.drag_and_drop(&TaggedCommand {
-                client_id: Some(7),
-                command: ProgramCommand::RequestData(DataTarget::Mime { index: 1 }),
-            })
-            .is_ok()
+    #[test]
+    fn async_replies_round_trip_through_service_bridge_events() {
+        let palette = Palette::dark();
+        let bridge = ServiceBridge::new(None, Some(ColorScheme::Dark), &palette);
+        let profile = HostProfile::new(
+            40,
+            4,
+            HostPixelSize {
+                width: 8,
+                height: 16,
+            },
         );
-        let events = bridge.take_synthetic_events();
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            &events[0],
-            HostEvent::DragAndDrop(TaggedEvent {
-                client_id: Some(7),
-                event: TerminalEvent::Data {
-                    target: DataTarget::Mime { index: 1 },
-                    remote: false,
-                    bytes,
-                    end: false,
-                    ..
-                },
-            }) if String::from_utf8_lossy(bytes).contains("file:///tmp/a.txt")
-                && String::from_utf8_lossy(bytes).contains("file:///tmp/b.txt")
-        ));
-        assert!(matches!(
-            &events[1],
-            HostEvent::DragAndDrop(TaggedEvent {
-                client_id: Some(7),
-                event: TerminalEvent::Data {
-                    target: DataTarget::Mime { index: 1 },
-                    bytes,
-                    end: true,
-                    ..
-                },
-            }) if bytes.is_empty()
-        ));
+        let mut hosted = HostedApp::new(
+            App::new(),
+            ServiceProbe,
+            (),
+            profile,
+            bridge.host_services(),
+        )
+        .expect("hosted app");
 
+        // Advance once so init() issues clipboard, url, and notification requests.
+        let _ = hosted.advance().expect("advance");
+        // Without a ClipboardService attached, clipboard read/write answer Unsupported immediately;
+        // URL and notification actions are queued in the bridge awaiting flush.
+        let queued_actions = bridge.state.borrow().actions.len();
+        assert_eq!(queued_actions, 2);
+
+        // Answer both queued async replies and verify the component receives all four outcomes.
+        let actions = std::mem::take(&mut bridge.state.borrow_mut().actions);
+        let mut answered_url = false;
+        let mut answered_notif = false;
+        for action in actions {
+            match action {
+                WindowAction::OpenUrl { url, reply } => {
+                    assert_eq!(url, "https://example.com");
+                    reply.answer(Ok(()));
+                    answered_url = true;
+                }
+                WindowAction::Notify {
+                    notification,
+                    reply,
+                } => {
+                    assert_eq!(notification.summary, "Done");
+                    assert_eq!(notification.body, "Built");
+                    reply.answer(Ok(()));
+                    answered_notif = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(answered_url && answered_notif);
+
+        let _ = hosted.advance().expect("advance after replies");
+        let frame = hosted.frame().expect("frame").expect("rendered frame");
+        let row0: String = frame.surfaces[0]
+            .cells
+            .row(0)
+            .filter(|cell| !cell.is_continuation())
+            .map(|cell| cell.symbol())
+            .collect();
         assert!(
-            host.drag_and_drop(&TaggedCommand {
-                client_id: None,
-                command: ProgramCommand::FinishDrop {
-                    operation: tui_lipan::dnd::DropOperation::Copy,
-                },
-            })
-            .is_ok()
+            row0.contains("r=true u=true n=true"),
+            "expected all async replies delivered, got: {row0:?}"
         );
-        assert!(
-            host.drag_and_drop(&TaggedCommand {
-                client_id: None,
-                command: ProgramCommand::RequestData(DataTarget::Mime { index: 1 }),
-            })
-            .is_ok()
-        );
-        let after_finish = bridge.take_synthetic_events();
-        assert!(matches!(
-            &after_finish[0],
-            HostEvent::DragAndDrop(TaggedEvent {
-                event: TerminalEvent::DataError {
-                    target: Some(DataTarget::Mime { index: 1 }),
-                    error,
-                },
-                ..
-            }) if error.code == ErrorCode::NotFound
-        ));
     }
 
     #[test]
