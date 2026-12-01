@@ -194,12 +194,32 @@ impl Renderer {
 
 impl Live {
     fn new(output: &Output, choice: AdapterChoice) -> Result<Self, RenderError> {
-        let descriptor = match output {
+        if wgpu::Backends::from_env().is_some() {
+            return Self::with_backends(output, choice, None);
+        }
+        // Try primary backends (Vulkan / Metal / DX12) first so startup does not pay for
+        // EGL/OpenGL probing when a primary adapter is available, falling back to GL if needed.
+        match Self::with_backends(output, choice, Some(wgpu::Backends::PRIMARY)) {
+            Ok(live) => Ok(live),
+            Err(primary_err) => Self::with_backends(output, choice, Some(wgpu::Backends::GL))
+                .map_err(|_| primary_err),
+        }
+    }
+
+    fn with_backends(
+        output: &Output,
+        choice: AdapterChoice,
+        backends: Option<wgpu::Backends>,
+    ) -> Result<Self, RenderError> {
+        let mut descriptor = match output {
             Output::Offscreen => wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
             Output::Window(handle) => {
                 wgpu::InstanceDescriptor::new_with_display_handle_from_env(handle.display())
             }
         };
+        if let Some(backends) = backends {
+            descriptor.backends = backends;
+        }
         let instance = gpu::instance(descriptor);
         let window = match output {
             Output::Offscreen => None,
