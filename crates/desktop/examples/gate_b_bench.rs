@@ -41,6 +41,7 @@ struct BenchProps {
     flood_lines: u64,
     flood_duration_ms: u64,
     flood_delay_ms: u64,
+    flood_trigger: Option<PathBuf>,
     flood_report_dir: Option<PathBuf>,
     self_exe: Arc<str>,
 }
@@ -369,6 +370,11 @@ fn pane_pty_config(props: &BenchProps, pane_id: u16) -> TerminalPtyConfig {
             .arg(props.flood_duration_ms.to_string())
             .arg("--flood-delay-ms")
             .arg(props.flood_delay_ms.to_string());
+        if let Some(trigger) = &props.flood_trigger {
+            cfg = cfg
+                .arg("--flood-trigger")
+                .arg(trigger.to_string_lossy().into_owned());
+        }
         if let Some(dir) = &props.flood_report_dir {
             cfg = cfg
                 .arg("--flood-report-dir")
@@ -434,6 +440,7 @@ fn run_pane_flood(
     max_lines: u64,
     duration_ms: u64,
     delay_ms: u64,
+    trigger: Option<PathBuf>,
     report_dir: Option<PathBuf>,
 ) -> std::result::Result<(), String> {
     let mut out = io::stdout().lock();
@@ -443,7 +450,12 @@ fn run_pane_flood(
     );
     let _ = out.flush();
 
-    if delay_ms > 0 {
+    if let Some(trig_path) = trigger {
+        let wait_start = Instant::now();
+        while !trig_path.exists() && wait_start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else if delay_ms > 0 {
         std::thread::sleep(Duration::from_millis(delay_ms));
     }
 
@@ -454,6 +466,16 @@ fn run_pane_flood(
     let mut total_bytes: u64 = 0;
     let target = Duration::from_millis(duration_ms);
     let start_unix_us = unix_now_us();
+    if pane_id == 0
+        && let Some(dir) = &report_dir
+    {
+        let _ = fs::create_dir_all(dir);
+        let tmp_path = dir.join("flood-started.tmp");
+        let final_path = dir.join("flood-started.txt");
+        if fs::write(&tmp_path, format!("start_unix_us={start_unix_us}\n")).is_ok() {
+            let _ = fs::rename(&tmp_path, &final_path);
+        }
+    }
     let start = Instant::now();
 
     loop {
@@ -508,6 +530,7 @@ struct CliArgs {
     flood_lines: u64,
     flood_duration_ms: u64,
     flood_delay_ms: u64,
+    flood_trigger: Option<PathBuf>,
     flood_report_dir: Option<PathBuf>,
     pane_flood_id: Option<u16>,
     font_family: String,
@@ -547,6 +570,7 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
         flood_lines: 0,
         flood_duration_ms: 4000,
         flood_delay_ms: 600,
+        flood_trigger: None,
         flood_report_dir: None,
         pane_flood_id: None,
         font_family: String::from("JetBrainsMono Nerd Font"),
@@ -596,6 +620,9 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --flood-delay-ms '{val}'"))?;
             }
+            "--flood-trigger" => {
+                cli.flood_trigger = Some(PathBuf::from(next_arg(&mut args, "--flood-trigger")?));
+            }
             "--flood-report-dir" => {
                 cli.flood_report_dir =
                     Some(PathBuf::from(next_arg(&mut args, "--flood-report-dir")?));
@@ -637,6 +664,7 @@ fn run_main() -> std::result::Result<(), String> {
             cli.flood_lines,
             cli.flood_duration_ms,
             cli.flood_delay_ms,
+            cli.flood_trigger,
             cli.flood_report_dir,
         );
     }
@@ -654,6 +682,7 @@ fn run_main() -> std::result::Result<(), String> {
         flood_lines: cli.flood_lines,
         flood_duration_ms: cli.flood_duration_ms,
         flood_delay_ms: cli.flood_delay_ms,
+        flood_trigger: cli.flood_trigger,
         flood_report_dir: cli.flood_report_dir,
         self_exe,
     };

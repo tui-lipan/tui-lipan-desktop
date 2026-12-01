@@ -1,0 +1,1547 @@
+#!/usr/bin/env python3
+"""Gate B measurement harness: tui-lipan-desktop vs. Ghostty running the same tui-lipan app.
+
+Runs in an isolated headless sway compositor with private Ghostty configuration, identical font,
+size, and output scale, in the user's DEFAULT environment (never sets VK_DRIVER_FILES).
+
+Measures all seven Gate B items from dev/design/evaluation.md:
+  1. input  - Input to queue-present (>=500 keys): Wayland trace for both + MetricsLog for desktop
+  2. pacing - Frame pacing (wl_surface.commit intervals): 60Hz animation + output flood distribution
+  3. idle   - Idle (30s settled): frames, all-thread wakeups, CPU across process tree
+  4. flood  - Output flood (1, 4, 16 panes): throughput, input latency during flood, CPU, pacing
+  5. resize - Rapid resize storm: final size accuracy and pixel-exact check vs. fresh window
+  6. memory - Process-tree PSS (1 and 16 panes) from /proc/<pid>/smaps_rollup
+  7. cold   - Cold start from spawn to first non-empty wl_surface.commit (same method for both)
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import datetime as dt
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+import numpy as np
+
+FONT_FAMILY = "JetBrainsMono Nerd Font"
+DESKTOP_FONT_PX = 12.0
+GHOSTTY_FONT_PT = 9  # 9 pt * 4/3 == 12.0 logical px
+OUTPUT_NAME = "HEADLESS-1"
+OUTPUT_RES = "2000x1500"
+DEFAULT_SCALE = 1.25
+RESIZE_FINAL_POS = (100, 100)
+RESIZE_FINAL_SIZE = (1000, 700)  # At scale 1.25 -> exact 1250x875 px at (125, 125)
+RESIZE_SEQUENCE = [
+    (440, 320), (1360, 960), (600, 920), (1280, 440), (520, 400),
+    (1440, 1040), (760, 480), (1120, 880), (480, 760), (1320, 620),
+    (840, 360), (1240, 980), (560, 560), (1400, 720), (680, 940),
+    (1180, 500), (460, 380), (1300, 900), (880, 640), (1200, 460),
+    (640, 820), (1380, 860), (720, 520), (1100, 780), RESIZE_FINAL_SIZE,
+]
+# Fixed total lines across 1, 4, and 16 panes (~243 MB total at ~76 bytes/line, ~2.2-3.0s flood)
+FLOOD_TOTAL_LINES = 3_200_000
+
+WL_LINE_RE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\.(\d{6})\]\s*(.*)$")
+GET_XDG_RE = re.compile(
+    r"xdg_wm_base#\d+\.get_xdg_surface\(new id xdg_surface#(\d+),\s*wl_surface#(\d+)\)"
+)
+KEY_PRESS_RE = re.compile(r"wl_keyboard#\d+\.key\(\d+,\s*\d+,\s*(\d+),\s*1\)")
+KEY_METRICS_RE = re.compile(r"key_to_present_us=(\d+)")
+COLD_METRICS_RE = re.compile(r"first_frame\s+cold_start_us=(\d+)")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=5, help="runs per metric (default: 5)")
+    parser.add_argument(
+        "--metrics",
+        default="all",
+        help="comma-separated subset of: input,pacing,idle,flood,resize,memory,cold (default: all)",
+    )
+    parser.add_argument("--scale", type=float, default=DEFAULT_SCALE, help="headless sway scale (default: 1.25)")
+    parser.add_argument("--keys", type=int, default=520, help="keystrokes per input run (default: 520)")
+    parser.add_argument("--idle-seconds", type=float, default=30.0, help="idle observation duration (default: 30)")
+    parser.add_argument("--anim-seconds", type=float, default=3.5, help="animation observation duration (default: 3.5)")
+    parser.add_argument("--flood-total-lines", type=int, default=FLOOD_TOTAL_LINES, help="total lines across panes in flood")
+    parser.add_argument("--skip-build", action="store_true", help="skip cargo build --release of gate_b_bench")
+    parser.add_argument("--out", type=Path, default=None, help="output markdown path (default: stdout)")
+    parser.add_argument("--json", type=Path, default=None, help="optional raw JSON output path")
+    parser.add_argument("--quiet-note", default="not coordinated (check before final run)", help="machine quietness note")
+    return parser.parse_args()
+
+
+def percentile(values: list[float], p: float) -> float:
+    if not values:
+        return math.nan
+    s = sorted(values)
+    if len(s) == 1:
+        return s[0]
+    rank = (len(s) - 1) * (p / 100.0)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return s[lo]
+    return s[lo] + (s[hi] - s[lo]) * (rank - lo)
+
+
+def fmt_med_spread(values: list[float], unit: str = "", digits: int = 2) -> str:
+    clean = [v for v in values if not math.isnan(v)]
+    if not clean:
+        return "n/a"
+    med = statistics.median(clean)
+    lo = min(clean)
+    hi = max(clean)
+    suffix = f" {unit}" if unit else ""
+    return f"{med:.{digits}f}{suffix} ({lo:.{digits}f}–{hi:.{digits}f})"
+
+
+def fmt_dist_ms(values: list[float]) -> str:
+    if not values:
+        return "n=0"
+    return (
+        f"n={len(values)} min={min(values):.2f} p50={percentile(values, 50):.2f} "
+        f"p90={percentile(values, 90):.2f} p95={percentile(values, 95):.2f} "
+        f"p99={percentile(values, 99):.2f} max={max(values):.2f} ms"
+    )
+
+
+def dist_dict(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"count": 0}
+    return {
+        "count": len(values),
+        "min": min(values),
+        "p10": percentile(values, 10),
+        "p50": percentile(values, 50),
+        "p90": percentile(values, 90),
+        "p95": percentile(values, 95),
+        "p99": percentile(values, 99),
+        "max": max(values),
+    }
+
+
+def resolve_tui_lipan_dir(repo_root: Path) -> Path:
+    cfg = repo_root / ".cargo/config.toml"
+    if cfg.is_file():
+        for line in cfg.read_text().splitlines():
+            m = re.search(r'tui-lipan\s*=\s*\{[^}]*path\s*=\s*"([^"]+)"', line)
+            if m:
+                p = Path(m.group(1))
+                if (p / "Cargo.toml").is_file():
+                    return p.resolve()
+    return (repo_root / "../tui-lipan").resolve()
+
+
+def run_cmd_out(cmd: list[str], cwd: Path | None = None) -> str:
+    try:
+        res = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=10)
+        return (res.stdout or res.stderr).strip()
+    except Exception as exc:
+        return f"unavailable ({exc})"
+
+
+def collect_metadata(repo_root: Path, scale: float, sway_env: dict[str, str]) -> dict[str, str]:
+    tui_dir = resolve_tui_lipan_dir(repo_root)
+    rev = run_cmd_out(["git", "rev-parse", "--short", "HEAD"], cwd=repo_root)
+    dirty = "dirty" if run_cmd_out(["git", "status", "--porcelain"], cwd=repo_root) else "clean"
+    tui_rev = run_cmd_out(["git", "rev-parse", "--short", "HEAD"], cwd=tui_dir) if tui_dir.is_dir() else "unknown"
+    tui_dirty = (
+        "dirty"
+        if (tui_dir.is_dir() and run_cmd_out(["git", "status", "--porcelain"], cwd=tui_dir))
+        else "clean"
+    )
+
+    cpu_model = "unknown"
+    try:
+        for ln in Path("/proc/cpuinfo").read_text().splitlines():
+            if ln.startswith("model name"):
+                cpu_model = ln.split(":", 1)[1].strip()
+                break
+    except OSError:
+        pass
+
+    gpu_info = "unknown"
+    vk = run_cmd_out(["vulkaninfo", "--summary"])
+    gpus = [ln.strip() for ln in vk.splitlines() if "deviceName" in ln or "driverInfo" in ln]
+    if gpus:
+        gpu_info = "; ".join(gpus[:4])
+
+    power_profile = run_cmd_out(["powerprofilesctl", "get"])
+    if "unavailable" in power_profile or not power_profile:
+        try:
+            power_profile = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").read_text().strip()
+        except OSError:
+            power_profile = "unknown"
+
+    output_desc = f"{OUTPUT_RES} @ scale {scale}"
+    try:
+        out_json = subprocess.run(
+            ["swaymsg", "-t", "get_outputs"], env=sway_env, text=True, capture_output=True, timeout=5
+        ).stdout
+        outputs = json.loads(out_json)
+        for o in outputs:
+            if o.get("name") == OUTPUT_NAME:
+                mode = o.get("current_mode") or {}
+                hz = mode.get("refresh", 0) / 1000.0
+                output_desc = f"{mode.get('width')}x{mode.get('height')} @ {hz:.2f} Hz, scale {o.get('scale')}"
+                break
+    except Exception:
+        pass
+
+    return {
+        "date_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "desktop_rev": f"{rev} ({dirty})",
+        "tui_lipan_rev": f"{tui_rev} ({tui_dirty})",
+        "kernel": run_cmd_out(["uname", "-srm"]),
+        "cpu": cpu_model,
+        "gpu": gpu_info,
+        "power_profile": power_profile,
+        "sway": run_cmd_out(["sway", "--version"]),
+        "ghostty": run_cmd_out(["ghostty", "--version"]).splitlines()[0] if shutil.which("ghostty") else "missing",
+        "rustc": run_cmd_out(["rustc", "--version"]),
+        "display": output_desc,
+        "font": f"{FONT_FAMILY} (desktop {DESKTOP_FONT_PX} logical px / Ghostty {GHOSTTY_FONT_PT} pt)",
+        "vk_driver_files": os.environ.get("VK_DRIVER_FILES", "<unset (default environment)>"),
+    }
+
+
+class HeadlessSway:
+    def __init__(self, tmp: Path, scale: float) -> None:
+        self.tmp = tmp
+        self.scale = scale
+        self.runtime = tmp / "runtime"
+        self.sway_cfg_dir = tmp / "config/sway"
+        self.g_cfg = tmp / "gcfg"
+        self.g_state = tmp / "gstate"
+        self.g_data = tmp / "gdata"
+        self.g_cache = tmp / "gcache"
+        for d in (self.runtime, self.sway_cfg_dir, self.g_cfg, self.g_state, self.g_data, self.g_cache):
+            d.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.runtime, 0o700)
+
+        for src, dst in [
+            (Path.home() / ".config/fontconfig", self.g_cfg / "fontconfig"),
+            (Path.home() / ".local/share/fonts", self.g_data / "fonts"),
+        ]:
+            if src.exists() and not dst.exists():
+                dst.symlink_to(src)
+
+        self.cfg_path = self.sway_cfg_dir / "config"
+        self.cfg_path.write_text(
+            f"output {OUTPUT_NAME} mode {OUTPUT_RES}@60Hz scale {scale}\n"
+            "default_border none\n"
+            "default_floating_border none\n"
+            "focus_follows_mouse no\n"
+        )
+        self.proc: subprocess.Popen | None = None
+        self.wayland_display: str = ""
+        self.swaysock: str = ""
+        self.sway_env: dict[str, str] = {}
+
+    def start(self) -> None:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"}
+        }
+        env["XDG_RUNTIME_DIR"] = str(self.runtime)
+        env["XDG_CONFIG_HOME"] = str(self.tmp / "config")
+        env["WLR_BACKENDS"] = "headless"
+        env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+
+        log_fp = (self.tmp / "sway.log").open("wb")
+        self.proc = subprocess.Popen(
+            ["sway", "-c", str(self.cfg_path)],
+            env=env,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+        )
+        for _ in range(100):
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"sway exited early: {(self.tmp / 'sway.log').read_text(errors='replace')}")
+            if not self.wayland_display:
+                for p in sorted(self.runtime.glob("wayland-*")):
+                    if not p.name.endswith(".lock"):
+                        self.wayland_display = p.name
+                        break
+            if not self.swaysock:
+                for p in sorted(self.runtime.glob("sway-ipc.*.sock")):
+                    self.swaysock = str(p)
+                    break
+            if self.wayland_display and self.swaysock:
+                break
+            time.sleep(0.05)
+        if not self.wayland_display or not self.swaysock:
+            raise RuntimeError("timed out waiting for headless sway sockets")
+
+        self.sway_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"}
+        }
+        self.sway_env["XDG_RUNTIME_DIR"] = str(self.runtime)
+        self.sway_env["WAYLAND_DISPLAY"] = self.wayland_display
+        self.sway_env["SWAYSOCK"] = self.swaysock
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=1.0)
+
+    def client_env(self, frontend: str, wayland_debug: bool = False) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DEBUG"}
+        }
+        env["XDG_RUNTIME_DIR"] = str(self.runtime)
+        env["WAYLAND_DISPLAY"] = self.wayland_display
+        if frontend == "ghostty":
+            env["XDG_CONFIG_HOME"] = str(self.g_cfg)
+            env["XDG_STATE_HOME"] = str(self.g_state)
+            env["XDG_DATA_HOME"] = str(self.g_data)
+            env["XDG_CACHE_HOME"] = str(self.g_cache)
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={self.tmp}/no-bus"
+            env["GTK_USE_PORTAL"] = "0"
+            env["GDK_DEBUG"] = "no-portals"
+            env["GTK_A11Y"] = "none"
+            env["GIO_USE_VFS"] = "local"
+        if wayland_debug:
+            env["WAYLAND_DEBUG"] = "1"
+        return env
+
+    def swaymsg(self, *args: str) -> str:
+        res = subprocess.run(
+            ["swaymsg", *args], env=self.sway_env, text=True, capture_output=True, timeout=5
+        )
+        return res.stdout
+
+    def get_windows(self) -> list[dict[str, Any]]:
+        raw = self.swaymsg("-t", "get_tree")
+        if not raw.strip():
+            return []
+        tree = json.loads(raw)
+        wins: list[dict[str, Any]] = []
+
+        def walk(node: dict[str, Any]) -> None:
+            if node.get("pid") and node.get("type") in {"con", "floating_con"}:
+                wins.append(node)
+            for child in node.get("nodes", []):
+                walk(child)
+            for child in node.get("floating_nodes", []):
+                walk(child)
+
+        walk(tree)
+        return wins
+
+    def wait_for_window(self, pid: int, timeout: float = 10.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for win in self.get_windows():
+                if win.get("pid") == pid:
+                    return win
+            time.sleep(0.03)
+        raise RuntimeError(f"timed out waiting for window pid={pid}")
+
+    def capture_window(self, win_id: int, out_png: Path) -> tuple[dict[str, int], tuple[int, int]]:
+        raw_png = self.tmp / "full_output.png"
+        subprocess.run(
+            ["grim", "-o", OUTPUT_NAME, str(raw_png)],
+            env=self.sway_env,
+            check=True,
+            timeout=5,
+        )
+        win = None
+        for w in self.get_windows():
+            if w.get("id") == win_id:
+                win = w
+                break
+        if win is None:
+            raise RuntimeError(f"window id={win_id} disappeared before capture")
+        rect = win["rect"]
+        x = int(round(rect["x"] * self.scale))
+        y = int(round(rect["y"] * self.scale))
+        w = int(round(rect["width"] * self.scale))
+        h = int(round(rect["height"] * self.scale))
+        img = Image.open(raw_png).convert("RGB")
+        cropped = img.crop((x, y, x + w, y + h))
+        cropped.save(out_png)
+        return rect, cropped.size
+
+
+def build_command(
+    frontend: str,
+    bench_bin: Path,
+    mode: str,
+    extra_args: list[str] | None = None,
+    metrics_path: Path | None = None,
+) -> list[str]:
+    extra = list(extra_args or [])
+    if frontend == "desktop":
+        cmd = [
+            str(bench_bin),
+            "--desktop",
+            "--mode",
+            mode,
+            "--font-family",
+            FONT_FAMILY,
+            "--font-size",
+            f"{DESKTOP_FONT_PX}",
+            *extra,
+        ]
+        if metrics_path is not None:
+            cmd.extend(["--metrics", str(metrics_path)])
+        return cmd
+
+    return [
+        "ghostty",
+        "--config-default-files=false",
+        "--gtk-single-instance=false",
+        "--shell-integration=none",
+        "--window-decoration=none",
+        "--window-padding-x=0",
+        "--window-padding-y=0",
+        "--window-padding-balance=false",
+        "--resize-overlay=never",
+        "--cursor-style-blink=false",
+        "--gtk-toolbar-style=flat",
+        "--font-feature=-calt",
+        "--font-feature=-liga",
+        f"--font-family={FONT_FAMILY}",
+        f"--font-size={GHOSTTY_FONT_PT}",
+        "--foreground=e5e5e5",
+        "--background=000000",
+        "--quit-after-last-window-closed=true",
+        "--confirm-close-surface=false",
+        "-e",
+        str(bench_bin),
+        "--terminal",
+        "--mode",
+        mode,
+        *extra,
+    ]
+
+
+def terminate_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        proc.terminate()
+    try:
+        proc.wait(timeout=2.5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait(timeout=1.5)
+
+
+def spawn_app(
+    cmd: list[str],
+    env: dict[str, str],
+    stderr_path: Path,
+) -> tuple[subprocess.Popen, Any, float]:
+    err_fp = stderr_path.open("wb")
+    t_spawn = time.time()
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=err_fp,
+        start_new_session=True,
+    )
+    return proc, err_fp, t_spawn
+
+
+def parse_wayland_trace(log_path: Path, ref_utc_epoch: float | None = None) -> dict[str, Any]:
+    """Parse WAYLAND_DEBUG=1 stderr log for main-surface buffer commits and key press events.
+
+    Returns UTC epoch timestamps (or seconds-of-day if ref_utc_epoch is None) for:
+      - commits: buffer-presenting wl_surface.commit() on main xdg_surface after ack_configure
+      - key_presses: wl_keyboard.key(..., 1) press events
+      - main_surface: surface id string
+    """
+    text = log_path.read_text(errors="replace")
+    main_surface: str | None = None
+    xdg_surface: str | None = None
+    configured = False
+    pending_attach = False
+
+    commits: list[float] = []
+    key_presses: list[float] = []
+
+    ref_day_base = (math.floor(ref_utc_epoch / 86400.0) * 86400.0) if ref_utc_epoch is not None else 0.0
+    ref_sod = (ref_utc_epoch % 86400.0) if ref_utc_epoch is not None else None
+    day_offset = 0.0
+    prev_sod: float | None = None
+
+    for line in text.splitlines():
+        m = WL_LINE_RE.match(line)
+        if not m:
+            continue
+        hh, mm, ss, us, body = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5)
+        sod = hh * 3600.0 + mm * 60.0 + ss + us / 1_000_000.0
+        if prev_sod is None and ref_sod is not None:
+            if sod < ref_sod - 43200.0:
+                day_offset = 86400.0
+            elif sod > ref_sod + 43200.0:
+                day_offset = -86400.0
+        elif prev_sod is not None and sod < prev_sod - 43200.0:
+            day_offset += 86400.0
+        prev_sod = sod
+        ts = ref_day_base + day_offset + sod
+
+        if main_surface is None:
+            gm = GET_XDG_RE.search(body)
+            if gm:
+                xdg_surface = gm.group(1)
+                main_surface = gm.group(2)
+                continue
+
+        if xdg_surface is not None and f"xdg_surface#{xdg_surface}.ack_configure(" in body:
+            configured = True
+            continue
+
+        if main_surface is not None:
+            attach_prefix = f"-> wl_surface#{main_surface}.attach("
+            if attach_prefix in body:
+                pending_attach = f"-> wl_surface#{main_surface}.attach(nil" not in body
+                continue
+            if f"-> wl_surface#{main_surface}.commit()" in body:
+                if configured and pending_attach:
+                    commits.append(ts)
+                    pending_attach = False
+                continue
+
+        if KEY_PRESS_RE.search(body):
+            key_presses.append(ts)
+
+    return {
+        "main_surface": main_surface,
+        "commits": commits,
+        "key_presses": key_presses,
+    }
+
+
+def match_keys_to_commits(
+    key_presses: list[float],
+    commits: list[float],
+    window: tuple[float, float] | None = None,
+) -> tuple[list[float], int]:
+    """Match each key press to the next buffer-presenting commit (>= key_ts). Returns (latencies_ms, total_keys)."""
+    if window is not None:
+        lo, hi = window
+        keys = [k for k in key_presses if lo <= k <= hi]
+    else:
+        keys = key_presses
+    latencies_ms: list[float] = []
+    for k_ts in keys:
+        idx = bisect.bisect_left(commits, k_ts)
+        if idx < len(commits):
+            latencies_ms.append((commits[idx] - k_ts) * 1000.0)
+    return latencies_ms, len(keys)
+
+
+def parse_metrics_log(metrics_path: Path) -> dict[str, Any]:
+    if not metrics_path.is_file():
+        return {"cold_ms": None, "frames": 0, "key_ms": []}
+    cold_ms = None
+    frames = 0
+    key_ms: list[float] = []
+    for ln in metrics_path.read_text(errors="replace").splitlines():
+        if ln.startswith("first_frame "):
+            frames += 1
+            m = COLD_METRICS_RE.search(ln)
+            if m:
+                cold_ms = int(m.group(1)) / 1000.0
+        elif ln.startswith("frame "):
+            frames += 1
+        elif ln.startswith("key_to_present_us="):
+            m = KEY_METRICS_RE.search(ln)
+            if m:
+                key_ms.append(int(m.group(1)) / 1000.0)
+    return {"cold_ms": cold_ms, "frames": frames, "key_ms": key_ms}
+
+
+def list_process_tree(root_pid: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            rparen = stat.rfind(")")
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1])
+            children.setdefault(ppid, []).append(pid)
+        except OSError:
+            continue
+    result: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen or not Path(f"/proc/{cur}").is_dir():
+            continue
+        seen.add(cur)
+        result.append(cur)
+        stack.extend(children.get(cur, []))
+    return result
+
+
+def proc_cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+
+
+def read_pid_cpu_ticks(pid: int) -> int:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        rparen = stat.rfind(")")
+        fields = stat[rparen + 2 :].split()
+        # fields[0] is state (field 3), so utime (field 14) is fields[11], stime (field 15) is fields[12]
+        return int(fields[11]) + int(fields[12])
+    except OSError:
+        return 0
+
+
+def read_pid_all_thread_switches(pid: int) -> tuple[int, int]:
+    vol = 0
+    nonvol = 0
+    task_dir = Path(f"/proc/{pid}/task")
+    try:
+        tids = list(task_dir.iterdir())
+    except OSError:
+        return 0, 0
+    for tid_dir in tids:
+        try:
+            for ln in (tid_dir / "status").read_text().splitlines():
+                if ln.startswith("voluntary_ctxt_switches:"):
+                    vol += int(ln.split(":", 1)[1].strip())
+                elif ln.startswith("nonvoluntary_ctxt_switches:"):
+                    nonvol += int(ln.split(":", 1)[1].strip())
+        except OSError:
+            continue
+    return vol, nonvol
+
+
+def read_pid_pss_kb(pid: int) -> int:
+    rollup = Path(f"/proc/{pid}/smaps_rollup")
+    try:
+        for ln in rollup.read_text().splitlines():
+            if ln.startswith("Pss:"):
+                return int(ln.split()[1])
+    except OSError:
+        pass
+    try:
+        total = 0
+        for ln in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+            if ln.startswith("Pss:"):
+                total += int(ln.split()[1])
+        return total
+    except OSError:
+        return 0
+
+
+def snapshot_tree_cpu_wakeups(root_pid: int, exclude_substr: str | None = None) -> dict[str, Any]:
+    pids = list_process_tree(root_pid)
+    clk_tck = os.sysconf("SC_CLK_TCK")
+    cpu_ticks = 0
+    vol = 0
+    nonvol = 0
+    kept_pids: list[int] = []
+    for pid in pids:
+        if exclude_substr and exclude_substr in proc_cmdline(pid):
+            continue
+        kept_pids.append(pid)
+        cpu_ticks += read_pid_cpu_ticks(pid)
+        v, nv = read_pid_all_thread_switches(pid)
+        vol += v
+        nonvol += nv
+    return {
+        "pids": kept_pids,
+        "cpu_s": cpu_ticks / float(clk_tck),
+        "vol": vol,
+        "nonvol": nonvol,
+    }
+
+
+def send_wtype_keys(sway: HeadlessSway, count: int, delay_ms: int, start_delay_ms: int) -> subprocess.Popen:
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+    payload = "".join(alphabet[i % len(alphabet)] for i in range(count))
+    env = sway.client_env("desktop", wayland_debug=False)
+    return subprocess.Popen(
+        ["wtype", "-s", str(start_delay_ms), "-d", str(delay_ms), payload],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+# ─── Metric 1: Input to queue-present ────────────────────────────────────────
+
+def measure_input(sway: HeadlessSway, bench_bin: Path, runs: int, key_count: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for frontend in ("desktop", "ghostty"):
+        per_run = []
+        pooled_wl: list[float] = []
+        pooled_metrics: list[float] = []
+        for idx in range(runs):
+            err_path = sway.tmp / f"input_{frontend}_{idx}.wl"
+            metrics_path = sway.tmp / f"input_{frontend}_{idx}.metrics" if frontend == "desktop" else None
+            if metrics_path:
+                metrics_path.unlink(missing_ok=True)
+            cmd = build_command(frontend, bench_bin, "input", metrics_path=metrics_path)
+            proc, err_fp, t_spawn = spawn_app(cmd, sway.client_env(frontend, wayland_debug=True), err_path)
+            try:
+                sway.wait_for_window(proc.pid)
+                time.sleep(0.45)
+                wt = send_wtype_keys(sway, key_count, delay_ms=20, start_delay_ms=100)
+                wt.wait(timeout=max(30.0, key_count * 0.05 + 10.0))
+                time.sleep(0.4)
+            finally:
+                terminate_tree(proc)
+                err_fp.close()
+            time.sleep(0.1)
+
+            trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
+            wl_ms, total_keys = match_keys_to_commits(trace["key_presses"], trace["commits"])
+            pooled_wl.extend(wl_ms)
+            entry: dict[str, Any] = {
+                "run": idx + 1,
+                "total_keys": total_keys,
+                "matched_keys": len(wl_ms),
+                "wl": dist_dict(wl_ms),
+            }
+            if metrics_path is not None:
+                mlog = parse_metrics_log(metrics_path)
+                pooled_metrics.extend(mlog["key_ms"])
+                entry["metrics_log"] = dist_dict(mlog["key_ms"])
+            per_run.append(entry)
+            print(
+                f"  [input/{frontend} run {idx+1}/{runs}] keys={len(wl_ms)}/{total_keys} "
+                f"wl_p50={entry['wl'].get('p50', math.nan):.2f}ms wl_p99={entry['wl'].get('p99', math.nan):.2f}ms"
+                + (
+                    f" mlog_p50={entry['metrics_log'].get('p50', math.nan):.2f}ms mlog_p99={entry['metrics_log'].get('p99', math.nan):.2f}ms"
+                    if "metrics_log" in entry
+                    else ""
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        out[frontend] = {
+            "runs": per_run,
+            "pooled_wl": dist_dict(pooled_wl),
+            "pooled_metrics_log": dist_dict(pooled_metrics) if frontend == "desktop" else None,
+        }
+    return out
+
+
+# ─── Metric 2: Frame pacing (animation) ──────────────────────────────────────
+
+def measure_pacing_anim(sway: HeadlessSway, bench_bin: Path, runs: int, anim_seconds: float) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for frontend in ("desktop", "ghostty"):
+        per_run = []
+        pooled: list[float] = []
+        for idx in range(runs):
+            err_path = sway.tmp / f"anim_{frontend}_{idx}.wl"
+            cmd = build_command(frontend, bench_bin, "anim")
+            proc, err_fp, t_spawn = spawn_app(cmd, sway.client_env(frontend, wayland_debug=True), err_path)
+            try:
+                sway.wait_for_window(proc.pid)
+                time.sleep(0.5)
+                t_win_start = time.time()
+                time.sleep(anim_seconds)
+                t_win_end = time.time()
+            finally:
+                terminate_tree(proc)
+                err_fp.close()
+            time.sleep(0.1)
+
+            trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
+            win_commits = [c for c in trace["commits"] if t_win_start <= c <= t_win_end]
+            deltas = [(win_commits[i] - win_commits[i - 1]) * 1000.0 for i in range(1, len(win_commits))]
+            pooled.extend(deltas)
+            gt20 = (sum(1 for d in deltas if d > 20.0) / len(deltas) * 100.0) if deltas else 0.0
+            gt33 = (sum(1 for d in deltas if d > 33.33) / len(deltas) * 100.0) if deltas else 0.0
+            entry = {
+                "run": idx + 1,
+                "commits": len(win_commits),
+                "deltas": dist_dict(deltas),
+                "gt_20ms_pct": gt20,
+                "gt_33ms_pct": gt33,
+            }
+            per_run.append(entry)
+            print(
+                f"  [pacing-anim/{frontend} run {idx+1}/{runs}] {fmt_dist_ms(deltas)} >20ms={gt20:.1f}%",
+                file=sys.stderr,
+                flush=True,
+            )
+        out[frontend] = {
+            "runs": per_run,
+            "pooled_deltas": dist_dict(pooled),
+            "pooled_gt_20ms_pct": (sum(1 for d in pooled if d > 20.0) / len(pooled) * 100.0) if pooled else 0.0,
+            "pooled_gt_33ms_pct": (sum(1 for d in pooled if d > 33.33) / len(pooled) * 100.0) if pooled else 0.0,
+        }
+    return out
+
+
+# ─── Metric 3: Idle (30s settled) ────────────────────────────────────────────
+
+def measure_idle(sway: HeadlessSway, bench_bin: Path, runs: int, idle_seconds: float) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for frontend in ("desktop", "ghostty"):
+        per_run = []
+        for idx in range(runs):
+            err_path = sway.tmp / f"idle_{frontend}_{idx}.wl"
+            metrics_path = sway.tmp / f"idle_{frontend}_{idx}.metrics" if frontend == "desktop" else None
+            if metrics_path:
+                metrics_path.unlink(missing_ok=True)
+            cmd = build_command(frontend, bench_bin, "idle", metrics_path=metrics_path)
+            proc, err_fp, t_spawn = spawn_app(cmd, sway.client_env(frontend, wayland_debug=True), err_path)
+            try:
+                sway.wait_for_window(proc.pid)
+                time.sleep(2.5)
+                t0 = time.time()
+                mono0 = time.monotonic()
+                snap0 = snapshot_tree_cpu_wakeups(proc.pid)
+                m0 = parse_metrics_log(metrics_path)["frames"] if metrics_path else None
+                time.sleep(idle_seconds)
+                snap1 = snapshot_tree_cpu_wakeups(proc.pid)
+                m1 = parse_metrics_log(metrics_path)["frames"] if metrics_path else None
+                t1 = time.time()
+                wall_s = time.monotonic() - mono0
+            finally:
+                terminate_tree(proc)
+                err_fp.close()
+            time.sleep(0.1)
+
+            trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
+            wl_commits = sum(1 for c in trace["commits"] if t0 <= c <= t1)
+            cpu_ms = max(0.0, (snap1["cpu_s"] - snap0["cpu_s"]) * 1000.0)
+            vol = max(0, snap1["vol"] - snap0["vol"])
+            nonvol = max(0, snap1["nonvol"] - snap0["nonvol"])
+            entry = {
+                "run": idx + 1,
+                "wall_s": wall_s,
+                "pids": len(snap1["pids"]),
+                "wl_commits": wl_commits,
+                "metrics_frames": (m1 - m0) if (m0 is not None and m1 is not None) else None,
+                "vol_switches": vol,
+                "nonvol_switches": nonvol,
+                "total_switches": vol + nonvol,
+                "cpu_ms": cpu_ms,
+                "cpu_pct": (cpu_ms / (wall_s * 1000.0)) * 100.0,
+            }
+            per_run.append(entry)
+            print(
+                f"  [idle/{frontend} run {idx+1}/{runs}] commits={wl_commits} "
+                f"switches={vol+nonvol} (vol={vol}, nonvol={nonvol}) cpu={cpu_ms:.1f}ms ({entry['cpu_pct']:.3f}%)",
+                file=sys.stderr,
+                flush=True,
+            )
+        out[frontend] = {"runs": per_run}
+    return out
+
+
+# ─── Metric 4: Output flood (1, 4, 16 panes) ─────────────────────────────────
+
+def measure_flood(
+    sway: HeadlessSway, bench_bin: Path, runs: int, total_lines: int
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for panes in (1, 4, 16):
+        per_pane_lines = max(1000, total_lines // panes)
+        pane_key = str(panes)
+        out[pane_key] = {}
+        for frontend in ("desktop", "ghostty"):
+            per_run = []
+            pooled_key_wl: list[float] = []
+            pooled_key_mlog: list[float] = []
+            pooled_deltas: list[float] = []
+            for idx in range(runs):
+                rep_dir = sway.tmp / f"flood_{panes}_{frontend}_{idx}"
+                shutil.rmtree(rep_dir, ignore_errors=True)
+                rep_dir.mkdir(parents=True, exist_ok=True)
+                err_path = sway.tmp / f"flood_{panes}_{frontend}_{idx}.wl"
+                metrics_path = (
+                    sway.tmp / f"flood_{panes}_{frontend}_{idx}.metrics"
+                    if frontend == "desktop"
+                    else None
+                )
+                if metrics_path:
+                    metrics_path.unlink(missing_ok=True)
+
+                trigger_path = rep_dir / "go"
+                cmd = build_command(
+                    frontend,
+                    bench_bin,
+                    "panes",
+                    extra_args=[
+                        "--panes",
+                        str(panes),
+                        "--flood",
+                        "--flood-lines",
+                        str(per_pane_lines),
+                        "--flood-trigger",
+                        str(trigger_path),
+                        "--flood-report-dir",
+                        str(rep_dir),
+                    ],
+                    metrics_path=metrics_path,
+                )
+                proc, err_fp, t_spawn = spawn_app(
+                    cmd, sway.client_env(frontend, wayland_debug=True), err_path
+                )
+                wt_proc = None
+                try:
+                    sway.wait_for_window(proc.pid)
+                    # Let the window finish initial layout and spawn all pane PTYs before triggering flood.
+                    time.sleep(0.6)
+                    snap0 = snapshot_tree_cpu_wakeups(proc.pid, exclude_substr="--pane-flood")
+                    mono0 = time.monotonic()
+                    trigger_path.write_text("go\n")
+
+                    time.sleep(0.15)
+                    wt_proc = send_wtype_keys(sway, 40, delay_ms=40, start_delay_ms=50)
+
+                    # Wait for UI thread to finish draining all panes (ui-done.txt)
+                    deadline = time.monotonic() + 60.0
+                    ui_done_path = rep_dir / "ui-done.txt"
+                    while time.monotonic() < deadline and not ui_done_path.is_file():
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.02)
+                    snap1 = snapshot_tree_cpu_wakeups(proc.pid, exclude_substr="--pane-flood")
+                    wall_s = max(0.001, time.monotonic() - mono0)
+                    if wt_proc.poll() is None:
+                        try:
+                            wt_proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            wt_proc.terminate()
+                    time.sleep(0.15)
+                finally:
+                    if wt_proc is not None and wt_proc.poll() is None:
+                        wt_proc.terminate()
+                    terminate_tree(proc)
+                    err_fp.close()
+                time.sleep(0.1)
+
+                # Parse producer & UI completion reports
+                total_bytes = 0
+                lines_written = 0
+                starts: list[int] = []
+                ends: list[int] = []
+                for pfile in sorted(rep_dir.glob("pane-*.txt")):
+                    kv = dict(tok.split("=", 1) for tok in pfile.read_text().strip().split())
+                    total_bytes += int(kv["bytes"])
+                    lines_written += int(kv["lines"])
+                    starts.append(int(kv["start_unix_us"]))
+                    ends.append(int(kv["end_unix_us"]))
+
+                ui_done_us = None
+                app_keys_before_done = 0
+                if (rep_dir / "ui-done.txt").is_file():
+                    ukv = dict(
+                        tok.split("=", 1) for tok in (rep_dir / "ui-done.txt").read_text().strip().split()
+                    )
+                    ui_done_us = int(ukv["ui_done_unix_us"])
+                    app_keys_before_done = int(ukv.get("keys", "0"))
+
+                if starts and ui_done_us is not None:
+                    flood_start_s = min(starts) / 1_000_000.0
+                    flood_end_s = ui_done_us / 1_000_000.0
+                    e2e_s = max(0.001, flood_end_s - flood_start_s)
+                    prod_s = max(0.001, (max(ends) - min(starts)) / 1_000_000.0)
+                    mb_per_s = (total_bytes / 1_000_000.0) / e2e_s
+                    klines_per_s = (lines_written / 1000.0) / e2e_s
+                else:
+                    flood_start_s = t_spawn
+                    flood_end_s = time.time()
+                    e2e_s = math.nan
+                    prod_s = math.nan
+                    mb_per_s = math.nan
+                    klines_per_s = math.nan
+
+                trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
+                key_wl_ms, keys_in_flood = match_keys_to_commits(
+                    trace["key_presses"], trace["commits"], window=(flood_start_s, flood_end_s)
+                )
+                pooled_key_wl.extend(key_wl_ms)
+
+                flood_commits = [c for c in trace["commits"] if flood_start_s <= c <= flood_end_s]
+                deltas = [
+                    (flood_commits[i] - flood_commits[i - 1]) * 1000.0
+                    for i in range(1, len(flood_commits))
+                ]
+                pooled_deltas.extend(deltas)
+
+                cpu_s = max(0.0, snap1["cpu_s"] - snap0["cpu_s"])
+                cpu_pct = (cpu_s / e2e_s * 100.0) if not math.isnan(e2e_s) else (cpu_s / wall_s * 100.0)
+
+                entry: dict[str, Any] = {
+                    "run": idx + 1,
+                    "panes_reported": len(starts),
+                    "total_bytes": total_bytes,
+                    "total_lines": lines_written,
+                    "prod_s": prod_s,
+                    "e2e_s": e2e_s,
+                    "mb_per_s": mb_per_s,
+                    "klines_per_s": klines_per_s,
+                    "cpu_s": cpu_s,
+                    "cpu_pct_of_e2e": cpu_pct,
+                    "app_keys_during_flood": app_keys_before_done,
+                    "keys_in_flood": keys_in_flood,
+                    "key_wl": dist_dict(key_wl_ms),
+                    "commits_in_flood": len(flood_commits),
+                    "pacing": dist_dict(deltas),
+                }
+                if metrics_path is not None:
+                    mlog = parse_metrics_log(metrics_path)
+                    pooled_key_mlog.extend(mlog["key_ms"])
+                    entry["key_metrics_log"] = dist_dict(mlog["key_ms"])
+                per_run.append(entry)
+                print(
+                    f"  [flood-{panes}p/{frontend} run {idx+1}/{runs}] "
+                    f"{mb_per_s:.1f} MB/s ({klines_per_s:.0f} kL/s, e2e={e2e_s:.2f}s, prod={prod_s:.2f}s) "
+                    f"cpu={cpu_s:.2f}s ({cpu_pct:.0f}%) "
+                    f"app_keys={app_keys_before_done} wl_keys={len(key_wl_ms)}/{keys_in_flood} "
+                    f"key_p50={entry['key_wl'].get('p50', math.nan):.1f}ms commits={len(flood_commits)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            out[pane_key][frontend] = {
+                "runs": per_run,
+                "pooled_key_wl": dist_dict(pooled_key_wl),
+                "pooled_key_metrics_log": dist_dict(pooled_key_mlog) if frontend == "desktop" else None,
+                "pooled_pacing": dist_dict(pooled_deltas),
+            }
+    return out
+
+
+# ─── Metric 5: Rapid resize storm ────────────────────────────────────────────
+
+def measure_resize(sway: HeadlessSway, bench_bin: Path, runs: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    target_w, target_h = RESIZE_FINAL_SIZE
+    pos_x, pos_y = RESIZE_FINAL_POS
+    expected_px = (int(round(target_w * sway.scale)), int(round(target_h * sway.scale)))
+
+    for frontend in ("desktop", "ghostty"):
+        # Reference fresh window opened directly at the exact final size
+        ref_png = sway.tmp / f"resize_ref_{frontend}.png"
+        err_ref = sway.tmp / f"resize_ref_{frontend}.err"
+        cmd = build_command(frontend, bench_bin, "idle")
+        proc, err_fp, _ = spawn_app(cmd, sway.client_env(frontend, wayland_debug=False), err_ref)
+        try:
+            win = sway.wait_for_window(proc.pid)
+            wid = win["id"]
+            sway.swaymsg(
+                f"[con_id={wid}] floating enable, border none, "
+                f"resize set {target_w} px {target_h} px, move position {pos_x} {pos_y}"
+            )
+            time.sleep(0.8)
+            ref_rect, ref_size = sway.capture_window(wid, ref_png)
+        finally:
+            terminate_tree(proc)
+            err_fp.close()
+        time.sleep(0.15)
+        ref_arr = np.asarray(Image.open(ref_png).convert("RGB"), dtype=np.int16)
+
+        per_run = []
+        for idx in range(runs):
+            storm_png = sway.tmp / f"resize_storm_{frontend}_{idx}.png"
+            err_path = sway.tmp / f"resize_storm_{frontend}_{idx}.err"
+            proc, err_fp, _ = spawn_app(cmd, sway.client_env(frontend, wayland_debug=False), err_path)
+            try:
+                win = sway.wait_for_window(proc.pid)
+                wid = win["id"]
+                sway.swaymsg(
+                    f"[con_id={wid}] floating enable, border none, "
+                    f"resize set 800 px 600 px, move position {pos_x} {pos_y}"
+                )
+                time.sleep(0.4)
+                for rw, rh in RESIZE_SEQUENCE:
+                    sway.swaymsg(
+                        f"[con_id={wid}] resize set {rw} px {rh} px, move position {pos_x} {pos_y}"
+                    )
+                    time.sleep(0.025)
+                time.sleep(0.6)
+                storm_rect, storm_size = sway.capture_window(wid, storm_png)
+            finally:
+                terminate_tree(proc)
+                err_fp.close()
+            time.sleep(0.15)
+
+            size_ok = (
+                storm_rect["width"] == target_w
+                and storm_rect["height"] == target_h
+                and storm_size == expected_px
+                and storm_size == ref_size
+            )
+            if storm_size == ref_size:
+                storm_arr = np.asarray(Image.open(storm_png).convert("RGB"), dtype=np.int16)
+                diff = np.abs(storm_arr - ref_arr)
+                max_ch = int(diff.max())
+                diff_px = int(np.any(diff > 0, axis=2).sum())
+            else:
+                max_ch = -1
+                diff_px = -1
+            entry = {
+                "run": idx + 1,
+                "final_rect": f"{storm_rect['width']}x{storm_rect['height']}",
+                "final_px": f"{storm_size[0]}x{storm_size[1]}",
+                "ref_px": f"{ref_size[0]}x{ref_size[1]}",
+                "size_ok": size_ok,
+                "diff_pixels": diff_px,
+                "max_channel_diff": max_ch,
+            }
+            per_run.append(entry)
+            print(
+                f"  [resize/{frontend} run {idx+1}/{runs}] rect={entry['final_rect']} "
+                f"px={entry['final_px']} size_ok={size_ok} diff_px={diff_px} max_ch={max_ch}",
+                file=sys.stderr,
+                flush=True,
+            )
+        out[frontend] = {
+            "ref_rect": f"{ref_rect['width']}x{ref_rect['height']}",
+            "ref_px": f"{ref_size[0]}x{ref_size[1]}",
+            "runs": per_run,
+        }
+    return out
+
+
+# ─── Metric 6: Memory (PSS) ──────────────────────────────────────────────────
+
+def measure_memory(sway: HeadlessSway, bench_bin: Path, runs: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for panes in (1, 16):
+        pane_key = str(panes)
+        out[pane_key] = {}
+        for frontend in ("desktop", "ghostty"):
+            per_run = []
+            for idx in range(runs):
+                err_path = sway.tmp / f"mem_{panes}_{frontend}_{idx}.err"
+                cmd = build_command(frontend, bench_bin, "panes", extra_args=["--panes", str(panes)])
+                proc, err_fp, _ = spawn_app(cmd, sway.client_env(frontend, wayland_debug=False), err_path)
+                try:
+                    sway.wait_for_window(proc.pid)
+                    time.sleep(2.0)
+                    pids = list_process_tree(proc.pid)
+                    total_kb = 0
+                    host_kb = 0
+                    app_kb = 0
+                    child_kb = 0
+                    for pid in pids:
+                        kb = read_pid_pss_kb(pid)
+                        total_kb += kb
+                        cmdline = proc_cmdline(pid)
+                        if pid == proc.pid:
+                            if frontend == "desktop":
+                                app_kb += kb
+                            else:
+                                host_kb += kb
+                        elif "gate_b_bench" in cmdline:
+                            app_kb += kb
+                        else:
+                            child_kb += kb
+                finally:
+                    terminate_tree(proc)
+                    err_fp.close()
+                time.sleep(0.1)
+
+                entry = {
+                    "run": idx + 1,
+                    "pids": len(pids),
+                    "total_mib": total_kb / 1024.0,
+                    "host_mib": host_kb / 1024.0,
+                    "app_mib": app_kb / 1024.0,
+                    "children_mib": child_kb / 1024.0,
+                }
+                per_run.append(entry)
+                print(
+                    f"  [memory-{panes}p/{frontend} run {idx+1}/{runs}] total={entry['total_mib']:.2f} MiB "
+                    f"(host={entry['host_mib']:.2f} app={entry['app_mib']:.2f} children={entry['children_mib']:.2f}, pids={len(pids)})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            out[pane_key][frontend] = {"runs": per_run}
+    return out
+
+
+# ─── Metric 7: Cold start to first commit ────────────────────────────────────
+
+def measure_cold(sway: HeadlessSway, bench_bin: Path, runs: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for frontend in ("desktop", "ghostty"):
+        per_run = []
+        for idx in range(runs):
+            err_path = sway.tmp / f"cold_{frontend}_{idx}.wl"
+            metrics_path = sway.tmp / f"cold_{frontend}_{idx}.metrics" if frontend == "desktop" else None
+            if metrics_path:
+                metrics_path.unlink(missing_ok=True)
+            cmd = build_command(frontend, bench_bin, "idle", metrics_path=metrics_path)
+            proc, err_fp, t_spawn = spawn_app(cmd, sway.client_env(frontend, wayland_debug=True), err_path)
+            try:
+                sway.wait_for_window(proc.pid)
+                time.sleep(0.4)
+            finally:
+                terminate_tree(proc)
+                err_fp.close()
+            time.sleep(0.15)
+
+            trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
+            commits = trace["commits"]
+            first_ms = (commits[0] - t_spawn) * 1000.0 if commits else math.nan
+            second_ms = (commits[1] - t_spawn) * 1000.0 if len(commits) > 1 else math.nan
+            mlog_cold = parse_metrics_log(metrics_path)["cold_ms"] if metrics_path else None
+            entry = {
+                "run": idx + 1,
+                "first_commit_ms": first_ms,
+                "second_commit_ms": second_ms,
+                "total_startup_commits": len(commits),
+                "metrics_cold_ms": mlog_cold,
+            }
+            per_run.append(entry)
+            print(
+                f"  [cold/{frontend} run {idx+1}/{runs}] first_commit={first_ms:.1f}ms"
+                + (f" metrics_cold={mlog_cold:.1f}ms" if mlog_cold is not None else f" commit2={second_ms:.1f}ms"),
+                file=sys.stderr,
+                flush=True,
+            )
+        out[frontend] = {"runs": per_run}
+    return out
+
+
+# ─── Markdown Report Builder ─────────────────────────────────────────────────
+
+def render_report(
+    meta: dict[str, str],
+    args: argparse.Namespace,
+    results: dict[str, Any],
+) -> str:
+    lines: list[str] = [
+        f"# Gate B Measurement Run ({meta['date_utc'][:10]})",
+        "",
+        "## Environment",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| Date | {meta['date_utc']} |",
+        f"| `tui-lipan-desktop` rev | `{meta['desktop_rev']}` |",
+        f"| `tui-lipan` rev | `{meta['tui_lipan_rev']}` |",
+        f"| Build | release (`cargo build --release -p tui-lipan-desktop --example gate_b_bench`) |",
+        f"| Kernel | {meta['kernel']} |",
+        f"| CPU | {meta['cpu']} |",
+        f"| GPU / Driver | {meta['gpu']} |",
+        f"| Power profile | `{meta['power_profile']}` |",
+        f"| Compositor | `{meta['sway']}` (headless, `default_border none`) |",
+        f"| Display | {meta['display']} |",
+        f"| Reference | `{meta['ghostty']}` (private config, isolated XDG, no portal/bus) |",
+        f"| Font | {meta['font']} |",
+        f"| `rustc` | `{meta['rustc']}` |",
+        f"| `VK_DRIVER_FILES` | `{meta['vk_driver_files']}` |",
+        f"| Runs per metric | {args.runs} |",
+        f"| Machine quietness | {args.quiet_note} |",
+        "",
+        "> **Scope note**: Input and frame-pacing timestamps measure client-side input receipt to",
+        "> queue-present / `wl_surface.commit()` (not compositor scanout / visible light). All runs",
+        "> execute the exact same `tui-lipan` application (`gate_b_bench`) in the user's default",
+        "> environment with no `VK_DRIVER_FILES` override.",
+        "",
+    ]
+
+    if "input" in results:
+        r = results["input"]
+        d_wl_p50 = [x["wl"].get("p50", math.nan) for x in r["desktop"]["runs"]]
+        d_wl_p99 = [x["wl"].get("p99", math.nan) for x in r["desktop"]["runs"]]
+        d_ml_p50 = [x["metrics_log"].get("p50", math.nan) for x in r["desktop"]["runs"]]
+        d_ml_p99 = [x["metrics_log"].get("p99", math.nan) for x in r["desktop"]["runs"]]
+        g_wl_p50 = [x["wl"].get("p50", math.nan) for x in r["ghostty"]["runs"]]
+        g_wl_p99 = [x["wl"].get("p99", math.nan) for x in r["ghostty"]["runs"]]
+        lines.extend([
+            "## 1. Input to queue-present",
+            "",
+            f"Workload: `gate_b_bench --mode input`, {args.keys} keys/run via single `wtype -d 20` invocation.",
+            "",
+            "| Target & Method | Keys matched (pooled) | Per-run Median (spread) | Per-run p99 (spread) | Pooled p50 / p95 / p99 / max |",
+            "| --- | ---: | --- | --- | --- |",
+            f"| Desktop (`WAYLAND_DEBUG`) | {r['desktop']['pooled_wl'].get('count', 0)} | {fmt_med_spread(d_wl_p50, 'ms')} | {fmt_med_spread(d_wl_p99, 'ms')} | "
+            f"{r['desktop']['pooled_wl'].get('p50', math.nan):.2f} / {r['desktop']['pooled_wl'].get('p95', math.nan):.2f} / {r['desktop']['pooled_wl'].get('p99', math.nan):.2f} / {r['desktop']['pooled_wl'].get('max', math.nan):.2f} ms |",
+            f"| Desktop (`MetricsLog`) | {r['desktop']['pooled_metrics_log'].get('count', 0)} | {fmt_med_spread(d_ml_p50, 'ms')} | {fmt_med_spread(d_ml_p99, 'ms')} | "
+            f"{r['desktop']['pooled_metrics_log'].get('p50', math.nan):.2f} / {r['desktop']['pooled_metrics_log'].get('p95', math.nan):.2f} / {r['desktop']['pooled_metrics_log'].get('p99', math.nan):.2f} / {r['desktop']['pooled_metrics_log'].get('max', math.nan):.2f} ms |",
+            f"| Ghostty (`WAYLAND_DEBUG`) | {r['ghostty']['pooled_wl'].get('count', 0)} | {fmt_med_spread(g_wl_p50, 'ms')} | {fmt_med_spread(g_wl_p99, 'ms')} | "
+            f"{r['ghostty']['pooled_wl'].get('p50', math.nan):.2f} / {r['ghostty']['pooled_wl'].get('p95', math.nan):.2f} / {r['ghostty']['pooled_wl'].get('p99', math.nan):.2f} / {r['ghostty']['pooled_wl'].get('max', math.nan):.2f} ms |",
+            "",
+        ])
+
+    if "pacing" in results:
+        r = results["pacing"]
+        lines.extend([
+            "## 2. Frame pacing (animation)",
+            "",
+            f"Workload: `gate_b_bench --mode anim` (60 Hz target, {args.anim_seconds:.1f}s settled window per run), measured from `wl_surface.commit()` intervals.",
+            "",
+            "| Target | Pooled intervals | Min | p10 | p50 | p90 | p95 | p99 | Max | >20 ms | >33.3 ms |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for label, key in (("Desktop", "desktop"), ("Ghostty", "ghostty")):
+            d = r[key]["pooled_deltas"]
+            lines.append(
+                f"| {label} | {d.get('count', 0)} | {d.get('min', math.nan):.2f} ms | {d.get('p10', math.nan):.2f} ms | "
+                f"{d.get('p50', math.nan):.2f} ms | {d.get('p90', math.nan):.2f} ms | {d.get('p95', math.nan):.2f} ms | "
+                f"{d.get('p99', math.nan):.2f} ms | {d.get('max', math.nan):.2f} ms | "
+                f"{r[key]['pooled_gt_20ms_pct']:.2f}% | {r[key]['pooled_gt_33ms_pct']:.2f}% |"
+            )
+        lines.append("")
+        lines.append("Per-run pacing summary (p50 / p95 / p99 / max ms):")
+        lines.append("")
+        for label, key in (("Desktop", "desktop"), ("Ghostty", "ghostty")):
+            p50s = [x["deltas"].get("p50", math.nan) for x in r[key]["runs"]]
+            p99s = [x["deltas"].get("p99", math.nan) for x in r[key]["runs"]]
+            maxs = [x["deltas"].get("max", math.nan) for x in r[key]["runs"]]
+            lines.append(
+                f"- **{label}**: p50 {fmt_med_spread(p50s, 'ms')}, p99 {fmt_med_spread(p99s, 'ms')}, max {fmt_med_spread(maxs, 'ms')}"
+            )
+        lines.append("")
+
+    if "idle" in results:
+        r = results["idle"]
+        lines.extend([
+            f"## 3. Idle ({args.idle_seconds:.0f} s settled)",
+            "",
+            "Workload: `gate_b_bench --mode idle`, settled 2.5 s before sampling. Wakeups sum voluntary + nonvoluntary context switches across all threads in the entire process tree.",
+            "",
+            "| Target | Idle commits (spread) | Wakeups / 30s (spread) | CPU time / 30s (spread) | CPU % (spread) |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for label, key in (("Desktop", "desktop"), ("Ghostty + app", "ghostty")):
+            commits = [float(x["wl_commits"]) for x in r[key]["runs"]]
+            sw = [float(x["total_switches"]) for x in r[key]["runs"]]
+            cpu = [x["cpu_ms"] for x in r[key]["runs"]]
+            pct = [x["cpu_pct"] for x in r[key]["runs"]]
+            lines.append(
+                f"| {label} | {fmt_med_spread(commits, '', 0)} | {fmt_med_spread(sw, '', 0)} | "
+                f"{fmt_med_spread(cpu, 'ms', 1)} | {fmt_med_spread(pct, '%', 3)} |"
+            )
+        lines.append("")
+
+    if "flood" in results:
+        r = results["flood"]
+        lines.extend([
+            "## 4. Output flood (1, 4, and 16 panes) + frame pacing under flood",
+            "",
+            f"Workload: `gate_b_bench --mode panes --flood` with {args.flood_total_lines:,} total colored ANSI lines (~{args.flood_total_lines * 76 / 1_000_000:.1f} MB) split evenly across panes. Throughput is end-to-end (first pane start to UI-thread completion of all panes). CPU sums host + app processes (excluding `--pane-flood` generators).",
+            "",
+            "| Panes | Target | Throughput MB/s (spread) | k lines/s (spread) | Host+App CPU s (spread) | App keys handled / 40 (med) | WL key->commit p50 / p99 (pooled) | Flood commits / run (med) & pacing p50 / p95 / p99 / max |",
+            "| ---: | --- | --- | --- | --- | ---: | --- | --- |",
+        ])
+        for panes in ("1", "4", "16"):
+            if panes not in r:
+                continue
+            for label, key in (("Desktop", "desktop"), ("Ghostty + app", "ghostty")):
+                runs_data = r[panes][key]["runs"]
+                mbps = [x["mb_per_s"] for x in runs_data]
+                klps = [x["klines_per_s"] for x in runs_data]
+                cpus = [x["cpu_s"] for x in runs_data]
+                akeys = [float(x["app_keys_during_flood"]) for x in runs_data]
+                cnums = [float(x["commits_in_flood"]) for x in runs_data]
+                kw = r[panes][key]["pooled_key_wl"]
+                pc = r[panes][key]["pooled_pacing"]
+                key_str = (
+                    f"n={kw.get('count', 0)}: {kw.get('p50', math.nan):.1f} / {kw.get('p99', math.nan):.1f} ms"
+                    if kw.get("count", 0) > 0
+                    else "n=0"
+                )
+                pac_str = (
+                    f"med {statistics.median(cnums):.0f}; n={pc.get('count', 0)}: {pc.get('p50', math.nan):.1f} / {pc.get('p95', math.nan):.1f} / {pc.get('p99', math.nan):.1f} / {pc.get('max', math.nan):.1f} ms"
+                    if pc.get("count", 0) > 0
+                    else f"med {statistics.median(cnums):.0f} (no intervals)"
+                )
+                lines.append(
+                    f"| {panes} | {label} | {fmt_med_spread(mbps, 'MB/s', 1)} | {fmt_med_spread(klps, 'kL/s', 0)} | "
+                    f"{fmt_med_spread(cpus, 's', 2)} | {statistics.median(akeys):.0f} | {key_str} | {pac_str} |"
+                )
+        lines.append("")
+
+    if "resize" in results:
+        r = results["resize"]
+        lines.extend([
+            "## 5. Rapid resize storm",
+            "",
+            f"Workload: floating window (`border none`), {len(RESIZE_SEQUENCE)} rapid `swaymsg resize set` steps at 25 ms spacing ending at `{RESIZE_FINAL_SIZE[0]}x{RESIZE_FINAL_SIZE[1]}` logical (`{int(round(RESIZE_FINAL_SIZE[0]*args.scale))}x{int(round(RESIZE_FINAL_SIZE[1]*args.scale))}` px), compared pixel-for-pixel against a fresh window at the same size.",
+            "",
+            "| Target | Reference px | Runs with exact final size | Runs with 0 diff pixels | Diff pixels (spread) | Max channel diff (spread) |",
+            "| --- | --- | ---: | ---: | --- | --- |",
+        ])
+        for label, key in (("Desktop", "desktop"), ("Ghostty", "ghostty")):
+            runs_data = r[key]["runs"]
+            size_ok = sum(1 for x in runs_data if x["size_ok"])
+            exact_ok = sum(1 for x in runs_data if x["diff_pixels"] == 0)
+            dpx = [float(x["diff_pixels"]) for x in runs_data if x["diff_pixels"] >= 0]
+            mch = [float(x["max_channel_diff"]) for x in runs_data if x["max_channel_diff"] >= 0]
+            lines.append(
+                f"| {label} | `{r[key]['ref_px']}` | {size_ok}/{len(runs_data)} | {exact_ok}/{len(runs_data)} | "
+                f"{fmt_med_spread(dpx, '', 0)} | {fmt_med_spread(mch, '', 0)} |"
+            )
+        lines.append("")
+
+    if "memory" in results:
+        r = results["memory"]
+        lines.extend([
+            "## 6. Memory (PSS)",
+            "",
+            "Workload: `gate_b_bench --mode panes` with idle `sleep` pane children, settled 2.0 s. Sum of `Pss:` from `/proc/<pid>/smaps_rollup` across the full process tree.",
+            "",
+            "| Panes | Target | Total PSS MiB (spread) | Host PSS (med) | App PSS (med) | Children PSS (med) |",
+            "| ---: | --- | --- | ---: | ---: | ---: |",
+        ])
+        for panes in ("1", "16"):
+            if panes not in r:
+                continue
+            for label, key in (("Desktop", "desktop"), ("Ghostty + app", "ghostty")):
+                runs_data = r[panes][key]["runs"]
+                tot = [x["total_mib"] for x in runs_data]
+                host = statistics.median(x["host_mib"] for x in runs_data)
+                app = statistics.median(x["app_mib"] for x in runs_data)
+                ch = statistics.median(x["children_mib"] for x in runs_data)
+                lines.append(
+                    f"| {panes} | {label} | {fmt_med_spread(tot, 'MiB', 2)} | {host:.2f} MiB | {app:.2f} MiB | {ch:.2f} MiB |"
+                )
+        lines.append("")
+
+    if "cold" in results:
+        r = results["cold"]
+        d_wl = [x["first_commit_ms"] for x in r["desktop"]["runs"]]
+        d_ml = [x["metrics_cold_ms"] for x in r["desktop"]["runs"] if x["metrics_cold_ms"] is not None]
+        g_wl = [x["first_commit_ms"] for x in r["ghostty"]["runs"]]
+        g_c2 = [x["second_commit_ms"] for x in r["ghostty"]["runs"] if not math.isnan(x["second_commit_ms"])]
+        lines.extend([
+            "## 7. Cold start to first commit (default environment)",
+            "",
+            "Workload: `gate_b_bench --mode idle`, measured from `Popen` spawn to first non-empty `wl_surface.commit()` after `ack_configure` via `WAYLAND_DEBUG=1` (same method for both, default `VK_DRIVER_FILES`).",
+            "",
+            "| Target & Method | First commit ms (spread) | Secondary cross-check (spread) |",
+            "| --- | --- | --- |",
+            f"| Desktop (`WAYLAND_DEBUG`) | {fmt_med_spread(d_wl, 'ms', 1)} | MetricsLog `cold_start_us`: {fmt_med_spread(d_ml, 'ms', 1)} |",
+            f"| Ghostty (`WAYLAND_DEBUG`) | {fmt_med_spread(g_wl, 'ms', 1)} | 2nd commit (post-map): {fmt_med_spread(g_c2, 'ms', 1)} |",
+            "",
+        ])
+
+    lines.extend([
+        "## Raw per-run summary (JSON)",
+        "",
+        "```json",
+        json.dumps(results, indent=2, default=str),
+        "```",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def main() -> int:
+    args = parse_args()
+    repo_root = Path(__file__).resolve().parent.parent
+
+    if not args.skip_build:
+        build_env = dict(os.environ)
+        build_env.setdefault("CARGO_BUILD_JOBS", "4")
+        print("Building release gate_b_bench...", file=sys.stderr, flush=True)
+        res = subprocess.run(
+            ["cargo", "build", "--release", "-p", "tui-lipan-desktop", "--example", "gate_b_bench"],
+            cwd=str(repo_root),
+            env=build_env,
+        )
+        if res.returncode != 0:
+            return res.returncode
+
+    bench_bin = (repo_root / "target/release/examples/gate_b_bench").resolve()
+    if not bench_bin.is_file():
+        print(f"missing binary: {bench_bin}", file=sys.stderr)
+        return 1
+
+    all_metrics = ["input", "pacing", "idle", "flood", "resize", "memory", "cold"]
+    selected = all_metrics if args.metrics == "all" else [m.strip() for m in args.metrics.split(",") if m.strip()]
+    unknown = [m for m in selected if m not in all_metrics]
+    if unknown:
+        print(f"unknown metrics: {', '.join(unknown)}", file=sys.stderr)
+        return 2
+
+    tmp = Path(tempfile.mkdtemp(prefix="tui-lipan-gate-b."))
+    sway = HeadlessSway(tmp, args.scale)
+    results: dict[str, Any] = {}
+    try:
+        sway.start()
+        meta = collect_metadata(repo_root, args.scale, sway.sway_env)
+        print(f"Headless sway ready ({meta['display']}); running {selected} x {args.runs} runs...", file=sys.stderr, flush=True)
+
+        if "cold" in selected:
+            print("== 7. Cold start ==", file=sys.stderr, flush=True)
+            results["cold"] = measure_cold(sway, bench_bin, args.runs)
+        if "input" in selected:
+            print("== 1. Input to queue-present ==", file=sys.stderr, flush=True)
+            results["input"] = measure_input(sway, bench_bin, args.runs, args.keys)
+        if "pacing" in selected:
+            print("== 2. Frame pacing (animation) ==", file=sys.stderr, flush=True)
+            results["pacing"] = measure_pacing_anim(sway, bench_bin, args.runs, args.anim_seconds)
+        if "resize" in selected:
+            print("== 5. Rapid resize storm ==", file=sys.stderr, flush=True)
+            results["resize"] = measure_resize(sway, bench_bin, args.runs)
+        if "memory" in selected:
+            print("== 6. Memory (PSS) ==", file=sys.stderr, flush=True)
+            results["memory"] = measure_memory(sway, bench_bin, args.runs)
+        if "flood" in selected:
+            print("== 4. Output flood (1, 4, 16 panes) ==", file=sys.stderr, flush=True)
+            results["flood"] = measure_flood(sway, bench_bin, args.runs, args.flood_total_lines)
+        if "idle" in selected:
+            print(f"== 3. Idle ({args.idle_seconds:.0f}s settled) ==", file=sys.stderr, flush=True)
+            results["idle"] = measure_idle(sway, bench_bin, args.runs, args.idle_seconds)
+    finally:
+        sway.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    report = render_report(meta, args, results)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(report)
+        print(f"Wrote report to {args.out}", file=sys.stderr, flush=True)
+    else:
+        sys.stdout.write(report)
+
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps({"meta": meta, "results": results}, indent=2, default=str))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

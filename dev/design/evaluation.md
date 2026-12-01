@@ -40,9 +40,38 @@ cannot, and have people who use rozi confirm they would switch for them. Without
 
 ## Method
 
-- Record revision, dirty state, GPU and driver, compositor, display scale and refresh rate, font.
-- Idle machine, fixed power profile, at least five runs; report median and spread.
-- Count wakeups and CPU for the process, and for the reference count Ghostty plus the application.
+- Run `scripts/gate-b --runs 5 --out dev/measurements/<run-set>.md` (builds release
+  `crates/desktop/examples/gate_b_bench.rs` and runs the same `tui-lipan` component tree in both
+  `--desktop` and `--terminal` inside Ghostty).
+- Isolated headless `sway` (`2000x1500@60Hz`, scale `1.25`, `default_border none`), private
+  Ghostty config (`--config-default-files=false`, isolated `XDG_*`, no D-Bus/portals), identical
+  font (`JetBrainsMono Nerd Font`, `12` logical px / `9` pt), default environment (never overrides
+  `VK_DRIVER_FILES`).
+- Record revision, dirty state, upstream `tui-lipan` revision, GPU and driver, compositor,
+  display scale and refresh rate, font, and power profile.
+- Idle machine (coordinate a quiet window if shared), at least five runs; report median and spread.
+- Measurement definitions:
+  - **Input to queue-present**: `>= 500` keys via one persistent `wtype` stream. Measured for both
+    desktop and Ghostty from `WAYLAND_DEBUG=1` timestamps (`wl_keyboard.key(..., 1)` to next
+    non-empty main-surface `wl_surface.commit()`), and cross-checked on desktop via
+    `DesktopOptions::with_metrics` (`key_to_present_us`).
+  - **Frame pacing**: inter-commit intervals on the main `wl_surface` under 60 Hz animation and
+    during output flood; report the full distribution (`min`, `p10`/`p50`/`p90`/`p95`/`p99`, `max`).
+  - **Idle**: 30 s settled window after 2.5 s settle; count main-surface commits, all-thread
+    context switches (`/proc/<pid>/task/*/status`), and CPU (`utime + stime`) across the entire
+    process tree (desktop vs. Ghostty + app).
+  - **Output flood (1, 4, 16 panes)**: bounded colored ANSI output across `ManagedTerminal` panes
+    synchronized via a trigger file; end-to-end throughput from flood start to UI-thread completion
+    of all panes, host + app CPU (excluding flood generators), app keys handled before completion,
+    Wayland key-to-commit latency, and commit pacing during the flood.
+  - **Rapid resize storm**: 25 rapid floating `swaymsg resize set` steps at 25 ms spacing ending
+    at `1000x700` logical (`1250x875` px at 1.25 scale); check final geometry and pixel-for-pixel
+    equality against a fresh window opened directly at the same size.
+  - **Memory (PSS)**: sum of `Pss:` from `/proc/<pid>/smaps_rollup` across the entire process tree
+    with 1 and 16 idle panes after settling.
+  - **Cold start to first commit**: `Popen` spawn to first non-empty main-surface
+    `wl_surface.commit()` after `ack_configure` via `WAYLAND_DEBUG=1` (same method for both;
+    desktop cross-checked with `cold_start_us`), in the default environment.
 - Submitting GPU work is not presentation. State which one a number measures.
 - Keep results in `dev/measurements/`, one file per run set, with the raw data's summary.
 
