@@ -37,17 +37,24 @@ for all flags (`--font-family`, `--font-size`, `--grid`, `--theme`, `--release`)
 
 ## Capturing a running window
 
-Any application using `tui_lipan_desktop::run` can save its rendered GPU surface to PNG via
-`DesktopOptions::with_capture` or environment variables:
+`DesktopOptions::default()` reads no environment variables and writes no files. To capture a
+running window's GPU surface to PNG, opt in via `DesktopOptions::with_capture` (or call
+`CaptureOptions::from_env()`, as `gallery` does):
 
 ```sh
-TUI_LIPAN_DESKTOP_CAPTURE=captures/shot.png \
-TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS=200 \
-TUI_LIPAN_DESKTOP_CAPTURE_EXIT=1 \
-  cargo run -p tui-lipan-desktop --example gallery -- todo
+cargo run -p tui-lipan-desktop --example gallery -- \
+  --capture captures/shot.png --capture-delay 200 --capture-exit todo
 ```
+
+When using `CaptureOptions::from_env()` (or `gallery`), these variables are supported:
 
 - `TUI_LIPAN_DESKTOP_CAPTURE`: output PNG path.
 - `TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS`: optional settle delay after the first presented frame
   (reset on resize or scale change, useful on tiling or wlroots compositors).
 - `TUI_LIPAN_DESKTOP_CAPTURE_EXIT=1`: exit cleanly after writing the PNG.
+
+To smoke-test every runnable `tui-lipan` example in an isolated headless `sway` compositor:
+
+```sh
+scripts/test-gallery
+```

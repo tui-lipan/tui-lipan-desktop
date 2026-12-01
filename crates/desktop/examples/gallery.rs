@@ -17,6 +17,7 @@ Runs any runnable tui-lipan example unchanged in a native window.
 
 options:
   --list                     list runnable and non-runnable tui-lipan examples
+  --build-all                build all runnable examples in one batch and print <name>\t<binary>
   --tui-lipan <dir>          path to tui-lipan checkout (default: .cargo/config.toml patch or ../tui-lipan)
   --terminal                 run the same example in the current terminal for comparison
   --font-family <name>       primary font family (repeatable)
@@ -101,6 +102,7 @@ enum Mode {
     Desktop,
     Terminal,
     List,
+    BuildAll,
     Help,
 }
 
@@ -131,6 +133,7 @@ fn parse_args() -> Result<Cli, String> {
                 return Ok(cli);
             }
             "--list" => cli.mode = Mode::List,
+            "--build-all" => cli.mode = Mode::BuildAll,
             "--terminal" => cli.mode = Mode::Terminal,
             "--release" => cli.release = true,
             "--capture-exit" => cli.capture_exit = true,
@@ -445,6 +448,29 @@ tui-lipan = {{ path = {tui_lipan:?} }}\n",
 
     write_if_changed(&runner_dir.join("Cargo.toml"), &cargo_toml)?;
     write_if_changed(&src_dir.join("lib.rs"), SHIM_LIB_RS)?;
+    link_examples_dir(runner_dir, tui_lipan_dir)?;
+    Ok(())
+}
+
+fn link_examples_dir(runner_dir: &Path, tui_lipan_dir: &Path) -> io::Result<()> {
+    let dst = runner_dir.join("examples");
+    let src = tui_lipan_dir.join("examples");
+    if let Ok(existing) = fs::read_link(&dst) {
+        if existing == src {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&dst);
+    } else if dst.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&src, &dst)?;
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(&src, &dst)?;
+    }
     Ok(())
 }
 
@@ -530,6 +556,137 @@ fn run_in_desktop(
     Ok(())
 }
 
+fn generate_batch_runner_crate(
+    runner_dir: &Path,
+    workspace_root: &Path,
+    tui_lipan_dir: &Path,
+    examples: &BTreeMap<String, PathBuf>,
+    features: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<String>, io::Error> {
+    let src_dir = runner_dir.join("src");
+    fs::create_dir_all(&src_dir)?;
+
+    let mut feature_list = vec![String::from("clipboard")];
+    let mut runnable = Vec::new();
+    let mut bins = String::new();
+    let mut needs_image = false;
+    let mut needs_base64 = false;
+
+    for (name, path) in examples {
+        if non_runnable_reason(name).is_some() {
+            continue;
+        }
+        runnable.push(name.clone());
+        if let Some(reqs) = features.get(name) {
+            for feat in reqs {
+                if !feature_list.contains(feat) {
+                    feature_list.push(feat.clone());
+                }
+            }
+        }
+        let src = fs::read_to_string(path).unwrap_or_default();
+        needs_image |= src.contains("use image::");
+        needs_base64 |= src.contains("use base64::");
+        let _ = writeln!(
+            bins,
+            "[[bin]]\nname = {name:?}\npath = {:?}\n",
+            path.display().to_string()
+        );
+    }
+
+    let features_toml = feature_list
+        .iter()
+        .map(|f| format!("\"{f}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut feature_defs = String::from("[features]\n");
+    let _ = writeln!(feature_defs, "default = [{features_toml}]");
+    for feat in &feature_list {
+        let _ = writeln!(feature_defs, "\"{feat}\" = []");
+    }
+
+    let mut extra_deps = String::new();
+    if needs_image {
+        extra_deps.push_str(
+            "image = { version = \"0.25.10\", default-features = false, features = [\"png\", \"jpeg\", \"gif\", \"webp\"] }\n",
+        );
+    }
+    if needs_base64 {
+        extra_deps.push_str("base64 = \"0.23.1\"\n");
+    }
+
+    let desktop_crate = workspace_root.join("crates/desktop");
+    let cargo_toml = format!(
+        "[workspace]\n\
+\n\
+[package]\n\
+name = \"tui-lipan\"\n\
+version = \"0.0.0\"\n\
+edition = \"2024\"\n\
+publish = false\n\
+\n\
+[lib]\n\
+name = \"tui_lipan\"\n\
+path = \"src/lib.rs\"\n\
+\n\
+{bins}\
+{feature_defs}\n\
+[dependencies]\n\
+tui-lipan-real = {{ package = \"tui-lipan\", path = {tui_lipan:?}, default-features = false, features = [{features_toml}] }}\n\
+tui-lipan-desktop = {{ path = {desktop_crate:?} }}\n\
+{extra_deps}\n\
+[patch.crates-io]\n\
+tui-lipan = {{ path = {tui_lipan:?} }}\n",
+        tui_lipan = tui_lipan_dir.display().to_string(),
+        desktop_crate = desktop_crate.display().to_string(),
+    );
+
+    write_if_changed(&runner_dir.join("Cargo.toml"), &cargo_toml)?;
+    write_if_changed(&src_dir.join("lib.rs"), SHIM_LIB_RS)?;
+    link_examples_dir(runner_dir, tui_lipan_dir)?;
+    Ok(runnable)
+}
+
+fn build_all_examples(
+    workspace_root: &Path,
+    tui_lipan_dir: &Path,
+    examples: &BTreeMap<String, PathBuf>,
+    features: &BTreeMap<String, Vec<String>>,
+    cli: &Cli,
+) -> Result<(), Box<dyn Error>> {
+    let runner_dir = workspace_root.join("target/desktop-gallery-batch-runner");
+    let target_dir = workspace_root.join("target/desktop-gallery-target");
+    let runnable = generate_batch_runner_crate(
+        &runner_dir,
+        workspace_root,
+        tui_lipan_dir,
+        examples,
+        features,
+    )?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build")
+        .arg("--manifest-path")
+        .arg(runner_dir.join("Cargo.toml"))
+        .arg("--bins")
+        .env("CARGO_TARGET_DIR", &target_dir);
+    if cli.release {
+        cmd.arg("--release");
+    }
+    let status = cmd.status()?;
+    if !status.success() {
+        return Err(format!("batch build of gallery examples failed with {status}").into());
+    }
+    let profile = if cli.release { "release" } else { "debug" };
+    let mut out = io::stdout().lock();
+    for name in runnable {
+        let bin = target_dir.join(profile).join(&name);
+        writeln!(out, "{name}\t{}", bin.display())?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = parse_args().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     if cli.mode == Mode::Help {
@@ -545,6 +702,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if cli.mode == Mode::List {
         list_examples(&examples, &features)?;
         return Ok(());
+    }
+    if cli.mode == Mode::BuildAll {
+        return build_all_examples(&root, &tui_lipan_dir, &examples, &features, &cli);
     }
 
     let Some(example) = &cli.example else {

@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Run all runnable tui-lipan examples in an isolated headless sway compositor.
+
+Checks that every runnable example compiles unchanged through the gallery
+launcher, presents at least one frame, does not panic or exit non-zero, and
+measures settled idle frames/sec.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tui-lipan", type=Path, default=None, help="path to tui-lipan checkout")
+    parser.add_argument("--release", action="store_true", help="build and run examples in release mode")
+    parser.add_argument("--settle", type=float, default=0.8, help="seconds to settle before measuring idle frames")
+    parser.add_argument("--window", type=float, default=1.2, help="seconds of idle observation window")
+    parser.add_argument("--scale", default="1.25", help="headless sway output scale")
+    parser.add_argument("--only", default=None, help="comma-separated subset of examples to run")
+    parser.add_argument("--out", type=Path, default=None, help="optional path to write markdown table")
+    return parser.parse_args()
+
+
+def resolve_tui_lipan_dir(explicit: Path | None, repo_root: Path) -> Path:
+    if explicit is not None:
+        return explicit.resolve()
+    env_dir = os.environ.get("TUI_LIPAN_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+    cfg = repo_root / ".cargo/config.toml"
+    if cfg.is_file():
+        for line in cfg.read_text().splitlines():
+            m = re.search(r'tui-lipan\s*=\s*\{[^}]*path\s*=\s*"([^"]+)"', line)
+            if m:
+                p = Path(m.group(1))
+                if (p / "Cargo.toml").is_file():
+                    return p.resolve()
+    return (repo_root / "../tui-lipan").resolve()
+
+
+def start_headless_sway(tmp: Path, scale: str) -> tuple[subprocess.Popen, dict[str, str]]:
+    runtime = tmp / "runtime"
+    config_dir = tmp / "config/sway"
+    runtime.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(runtime, 0o700)
+
+    res = "2004x1500" if scale == "1.5" else "2000x1500"
+    cfg_path = config_dir / "config"
+    cfg_path.write_text(f"output HEADLESS-1 resolution {res} scale {scale}\n")
+
+    sway_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"}
+    }
+    sway_env["XDG_RUNTIME_DIR"] = str(runtime)
+    sway_env["XDG_CONFIG_HOME"] = str(tmp / "config")
+    sway_env["WLR_BACKENDS"] = "headless"
+    sway_env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+
+    sway_log = (tmp / "sway.log").open("wb")
+    proc = subprocess.Popen(
+        ["sway", "-c", str(cfg_path)],
+        env=sway_env,
+        stdout=sway_log,
+        stderr=subprocess.STDOUT,
+    )
+
+    wayland_display = None
+    for _ in range(80):
+        if proc.poll() is not None:
+            raise RuntimeError(f"headless sway exited early: {(tmp / 'sway.log').read_text(errors='replace')}")
+        for p in sorted(runtime.glob("wayland-*")):
+            if not p.name.endswith(".lock"):
+                wayland_display = p.name
+                break
+        if wayland_display:
+            break
+        time.sleep(0.05)
+    if not wayland_display:
+        proc.terminate()
+        raise RuntimeError("timed out waiting for headless sway socket")
+
+    app_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"DISPLAY", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"}
+    }
+    app_env["XDG_RUNTIME_DIR"] = str(runtime)
+    app_env["WAYLAND_DISPLAY"] = wayland_display
+    # Avoid a 1s+ Vulkan loader stall if a stale nvidia_icd.json is present on an AMD-only host.
+    if (
+        "VK_DRIVER_FILES" not in app_env
+        and not Path("/dev/nvidia0").exists()
+        and Path("/usr/share/vulkan/icd.d/radeon_icd.json").is_file()
+    ):
+        app_env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/radeon_icd.json"
+    return proc, app_env
+
+
+def count_frames(metrics_file: Path) -> tuple[int, int | None]:
+    if not metrics_file.is_file():
+        return 0, None
+    frames = 0
+    cold_us = None
+    for line in metrics_file.read_text(errors="replace").splitlines():
+        if line.startswith("first_frame "):
+            frames += 1
+            m = re.search(r"cold_start_us=(\d+)", line)
+            if m:
+                cold_us = int(m.group(1))
+        elif line.startswith("frame "):
+            frames += 1
+    return frames, cold_us
+
+
+def run_one(
+    name: str,
+    binary: Path,
+    tui_lipan_dir: Path,
+    app_env: dict[str, str],
+    tmp: Path,
+    settle: float,
+    window: float,
+) -> dict:
+    metrics_file = tmp / f"{name}.metrics"
+    stderr_file = tmp / f"{name}.err"
+    metrics_file.unlink(missing_ok=True)
+
+    env = dict(app_env)
+    env["TUI_LIPAN_DESKTOP_METRICS"] = str(metrics_file)
+
+    with stderr_file.open("wb") as err_fp:
+        proc = subprocess.Popen(
+            [str(binary)],
+            cwd=str(tui_lipan_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_fp,
+        )
+
+        t_start = time.monotonic()
+        exited_early = False
+        while time.monotonic() - t_start < settle:
+            if proc.poll() is not None:
+                exited_early = True
+                break
+            time.sleep(0.05)
+
+        frames_before, cold_us = count_frames(metrics_file)
+        if not exited_early:
+            t_win = time.monotonic()
+            while time.monotonic() - t_win < window:
+                if proc.poll() is not None:
+                    exited_early = True
+                    break
+                time.sleep(0.05)
+            elapsed_win = max(time.monotonic() - t_win, 0.001)
+        else:
+            elapsed_win = 0.0
+
+        frames_after, cold_us2 = count_frames(metrics_file)
+        if cold_us is None:
+            cold_us = cold_us2
+
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            rc_label = "term"
+            bad_exit = False
+        else:
+            rc = proc.returncode
+            rc_label = str(rc)
+            bad_exit = rc != 0
+    time.sleep(0.05)
+
+    stderr_text = stderr_file.read_text(errors="replace")
+    panicked = bool(re.search(r"panicked at|thread '.*' panicked", stderr_text))
+    idle_fps = ((frames_after - frames_before) / elapsed_win) if elapsed_win > 0.1 else None
+    passed = (not panicked) and (not bad_exit) and (frames_after >= 1)
+
+    note = ""
+    if panicked:
+        for line in stderr_text.splitlines():
+            if "panicked" in line:
+                note = line.strip()[:120]
+                break
+    elif bad_exit:
+        lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip() and "WARNING: radv" not in ln]
+        note = lines[-1][:120] if lines else f"exit {rc_label}"
+    elif frames_after == 0:
+        note = "no frame presented"
+
+    return {
+        "name": name,
+        "status": "pass" if passed else "FAIL",
+        "exit": rc_label,
+        "panic": "yes" if panicked else "no",
+        "frames": frames_after,
+        "cold_ms": f"{cold_us / 1000.0:.1f}" if cold_us is not None else "-",
+        "idle_fps": f"{idle_fps:.1f}" if idle_fps is not None else "exited",
+        "note": note,
+    }
+
+
+def main() -> int:
+    args = parse_args()
+    repo_root = Path(__file__).resolve().parent.parent
+    tui_lipan_dir = resolve_tui_lipan_dir(args.tui_lipan, repo_root)
+
+    build_cmd = [
+        "cargo",
+        "run",
+        "-p",
+        "tui-lipan-desktop",
+        "--example",
+        "gallery",
+        "--",
+        "--build-all",
+        "--tui-lipan",
+        str(tui_lipan_dir),
+    ]
+    if args.release:
+        build_cmd.append("--release")
+
+    build_env = dict(os.environ)
+    build_env.setdefault("CARGO_BUILD_JOBS", "4")
+    print("Building all runnable tui-lipan examples via gallery --build-all...", file=sys.stderr, flush=True)
+    res = subprocess.run(build_cmd, cwd=str(repo_root), env=build_env, text=True, capture_output=True)
+    if res.returncode != 0:
+        sys.stderr.write(res.stderr)
+        sys.stderr.write(res.stdout)
+        return res.returncode
+
+    entries: list[tuple[str, Path]] = []
+    only_set = {x.strip() for x in args.only.split(",")} if args.only else None
+    for line in res.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        name, path = line.split("\t", 1)
+        if only_set is not None and name not in only_set:
+            continue
+        entries.append((name, Path(path)))
+
+    tmp = Path(tempfile.mkdtemp(prefix="tui-lipan-gallery-test."))
+    sway_proc = None
+    try:
+        sway_proc, app_env = start_headless_sway(tmp, args.scale)
+        results = []
+        total = len(entries)
+        for idx, (name, binary) in enumerate(entries, 1):
+            row = run_one(name, binary, tui_lipan_dir, app_env, tmp, args.settle, args.window)
+            results.append(row)
+            print(
+                f"[{idx:3d}/{total}] {row['status']:4s} {name:30s} frames={row['frames']:3d} "
+                f"cold={row['cold_ms']:>6s}ms idle_fps={row['idle_fps']:>6s} exit={row['exit']} {row['note']}",
+                file=sys.stderr,
+                flush=True,
+            )
+    finally:
+        if sway_proc is not None:
+            sway_proc.terminate()
+            try:
+                sway_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                sway_proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    passed = sum(1 for r in results if r["status"] == "pass")
+    failed = len(results) - passed
+    zero_idle = sum(1 for r in results if r["idle_fps"] == "0.0")
+    lines = [
+        f"Summary: {passed}/{len(results)} passed, {failed} failed, {zero_idle} at 0.0 idle fps "
+        f"(settle={args.settle}s, window={args.window}s, scale={args.scale}).",
+        "",
+        "| Example | Status | Exit | Panic | Frames | Cold (ms) | Idle fps | Note |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    for r in results:
+        lines.append(
+            f"| `{r['name']}` | {r['status']} | {r['exit']} | {r['panic']} | "
+            f"{r['frames']} | {r['cold_ms']} | {r['idle_fps']} | {r['note']} |"
+        )
+    report = "\n".join(lines) + "\n"
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(report)
+    sys.stdout.write(report)
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

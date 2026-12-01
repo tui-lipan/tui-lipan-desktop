@@ -51,15 +51,17 @@ For a deterministic image of the application's cells, without any host's pixels,
 
 ## Native window
 
-Capture any running `tui_lipan_desktop::run` application (including any `tui-lipan` example through
-`gallery`) by setting `TUI_LIPAN_DESKTOP_CAPTURE`, `TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS` (to let
-tiling WMs or wlroots fractional-scale negotiation settle), and `TUI_LIPAN_DESKTOP_CAPTURE_EXIT=1`:
+Capture any `tui-lipan` example through `gallery` (which opts in via `CaptureOptions::from_env()`)
+or in an app using `DesktopOptions::with_capture`:
 
 ```bash
 cargo run -p tui-lipan-desktop --example gallery -- --grid 80x36 \
   --font-family "JetBrainsMono Nerd Font" --font-size 16 --theme dark \
   --capture captures/todo.png --capture-delay 200 --capture-exit todo
 ```
+
+`DesktopOptions::default()` reads no environment variables; pass `--capture` / `--capture-delay` /
+`--capture-exit` to `gallery`, or opt in explicitly with `CaptureOptions::from_env()` in a binary.
 
 Add `--theme light` for the light theme. Run the same example in Ghostty with `--terminal` or
 `scripts/ghostty-reference`. Unset `NO_COLOR` for a terminal run if it is inherited.
