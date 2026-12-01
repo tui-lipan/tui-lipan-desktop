@@ -807,7 +807,6 @@ impl<C: Component + 'static> DesktopApp<C> {
         if scale_changed {
             self.scene.set_scale(scale)?;
             self.scale = scale;
-            self.input.reset_scroll();
         }
         self.maybe_request_initial_cell_size(viewport, scale_changed, window);
         let cell = self.scene.metrics().cell;

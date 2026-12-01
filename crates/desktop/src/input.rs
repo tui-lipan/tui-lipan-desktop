@@ -1,22 +1,17 @@
 use tui_lipan::core::event::MouseKind;
 use tui_lipan::host::{
-    HostEvent, HostModifiers, HostPointer, HostPointerKind, HostSize, PixelSize as HostPixelSize,
+    HostEvent, HostKey, HostModifiers, HostPointer, HostPointerKind, HostScroll, HostSize,
+    PixelSize as HostPixelSize, ScrollDelta as HostScrollDelta,
 };
 use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, ScrollDelta};
 
-/// Maximum discrete scroll notches emitted from a single scroll event.
-const MAX_SCROLL_NOTCHES: i32 = 64;
-
 /// Stateful translator from native window inputs to `tui-lipan` host events.
 ///
-/// Tracks the last pointer cell (so button releases after leave still map cleanly) and accumulates
-/// fractional line or pixel scroll deltas into discrete notches until `tui-lipan` gains a native
-/// pixel-scroll event.
+/// Tracks the last pointer cell so button releases delivered after `PointerLeft` still map to the
+/// cell where the press began.
 #[derive(Debug, Default)]
 pub(crate) struct InputAdapter {
     last_cell: Option<CellPointer>,
-    scroll_x: f64,
-    scroll_y: f64,
 }
 
 impl InputAdapter {
@@ -29,15 +24,10 @@ impl InputAdapter {
         out: &mut Vec<HostEvent>,
     ) {
         match input {
-            Input::Key(key) => {
-                out.push(HostEvent::Key(key.host));
-                if let Some(text) = &key.text {
-                    out.push(HostEvent::Paste(text.clone()));
-                }
-            }
+            Input::Key(key) => translate_key(key.host, key.text.as_deref(), out),
             Input::TextCommit(text) => {
                 if !text.is_empty() {
-                    out.push(HostEvent::Paste(text.clone()));
+                    out.push(HostEvent::Text(text.clone()));
                 }
             }
             Input::Pointer {
@@ -58,11 +48,7 @@ impl InputAdapter {
                     )));
                 }
             }
-            Input::PointerLeft => {
-                self.scroll_x = 0.0;
-                self.scroll_y = 0.0;
-                out.push(HostEvent::PointerLeft);
-            }
+            Input::PointerLeft => out.push(HostEvent::PointerLeft),
             Input::Scroll {
                 position,
                 delta,
@@ -70,16 +56,17 @@ impl InputAdapter {
             } => {
                 if let Some(cell) = position.cell(cell_pixels, grid) {
                     self.last_cell = Some(cell);
-                    self.push_scroll(*delta, cell, cell_pixels, HostModifiers::from(*mods), out);
+                    if let Some(host_delta) = map_scroll_delta(*delta) {
+                        out.push(HostEvent::Scroll(make_scroll(
+                            host_delta,
+                            cell,
+                            cell_pixels,
+                            HostModifiers::from(*mods),
+                        )));
+                    }
                 }
             }
-            Input::Focused(focused) => {
-                if !focused {
-                    self.scroll_x = 0.0;
-                    self.scroll_y = 0.0;
-                }
-                out.push(HostEvent::Focus(*focused));
-            }
+            Input::Focused(focused) => out.push(HostEvent::Focus(*focused)),
             Input::DragDrop(DragDrop::DroppedFiles(paths)) => {
                 if !paths.is_empty() {
                     out.push(HostEvent::FilesDropped(paths.clone()));
@@ -93,58 +80,6 @@ impl InputAdapter {
             | Input::Clipboard(_)
             | Input::UrlOpened(_)
             | Input::Notification(_) => {}
-        }
-    }
-
-    pub(crate) fn reset_scroll(&mut self) {
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
-    }
-
-    fn push_scroll(
-        &mut self,
-        delta: ScrollDelta,
-        cell: CellPointer,
-        cell_pixels: [u32; 2],
-        modifiers: HostModifiers,
-        out: &mut Vec<HostEvent>,
-    ) {
-        let (dx, dy) = match delta {
-            ScrollDelta::Lines { x, y } => (f64::from(x), f64::from(y)),
-            ScrollDelta::Pixels { x, y } => (
-                x / f64::from(cell_pixels[0].max(1)),
-                y / f64::from(cell_pixels[1].max(1)),
-            ),
-        };
-
-        let y_notches = accumulate_notches(&mut self.scroll_y, dy);
-        let y_kind = if y_notches > 0 {
-            HostPointerKind::ScrollUp
-        } else {
-            HostPointerKind::ScrollDown
-        };
-        for _ in 0..y_notches.unsigned_abs() {
-            out.push(HostEvent::Pointer(make_pointer(
-                y_kind,
-                cell,
-                cell_pixels,
-                modifiers,
-            )));
-        }
-
-        let x_notches = accumulate_notches(&mut self.scroll_x, dx);
-        let x_kind = if x_notches > 0 {
-            HostPointerKind::ScrollLeft
-        } else {
-            HostPointerKind::ScrollRight
-        };
-        for _ in 0..x_notches.unsigned_abs() {
-            out.push(HostEvent::Pointer(make_pointer(
-                x_kind,
-                cell,
-                cell_pixels,
-                modifiers,
-            )));
         }
     }
 }
@@ -169,18 +104,28 @@ pub(crate) fn grid_for_pixels(physical_size: [u32; 2], cell_pixels: [u32; 2]) ->
     ]
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn accumulate_notches(accumulator: &mut f64, delta: f64) -> i32 {
-    if !delta.is_finite() || delta == 0.0 {
-        return 0;
+/// Reports entered key input as either `HostEvent::Text` or `HostEvent::Key`, never both.
+fn translate_key(host: HostKey, text: Option<&str>, out: &mut Vec<HostEvent>) {
+    if let Some(text) = text {
+        if !text.is_empty() {
+            out.push(HostEvent::Text(text.to_owned()));
+        }
+    } else {
+        out.push(HostEvent::Key(host));
     }
-    if (*accumulator > 0.0 && delta < 0.0) || (*accumulator < 0.0 && delta > 0.0) {
-        *accumulator = 0.0;
+}
+
+fn map_scroll_delta(delta: ScrollDelta) -> Option<HostScrollDelta> {
+    match delta {
+        ScrollDelta::Lines { x, y } => {
+            let x = f64::from(x);
+            let y = f64::from(y);
+            (x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0))
+                .then_some(HostScrollDelta::Notches { x, y })
+        }
+        ScrollDelta::Pixels { x, y } => (x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0))
+            .then_some(HostScrollDelta::Pixels { x, y }),
     }
-    *accumulator += delta;
-    let whole = accumulator.trunc();
-    *accumulator -= whole;
-    (whole as i32).clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES)
 }
 
 const fn map_mouse_kind(kind: MouseKind) -> HostPointerKind {
@@ -195,20 +140,36 @@ const fn map_mouse_kind(kind: MouseKind) -> HostPointerKind {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn cell_sub_pixel(cell: CellPointer, cell_pixels: [u32; 2]) -> (u16, u16) {
+    let max_x = f64::from(cell_pixels[0].saturating_sub(1).min(u32::from(u16::MAX)));
+    let max_y = f64::from(cell_pixels[1].saturating_sub(1).min(u32::from(u16::MAX)));
+    let sub_x = cell.offset.x.floor().clamp(0.0, max_x) as u16;
+    let sub_y = cell.offset.y.floor().clamp(0.0, max_y) as u16;
+    (sub_x, sub_y)
+}
+
 fn make_pointer(
     kind: HostPointerKind,
     cell: CellPointer,
     cell_pixels: [u32; 2],
     modifiers: HostModifiers,
 ) -> HostPointer {
-    let max_x = f64::from(cell_pixels[0].saturating_sub(1).min(u32::from(u16::MAX)));
-    let max_y = f64::from(cell_pixels[1].saturating_sub(1).min(u32::from(u16::MAX)));
-    let sub_x = cell.offset.x.floor().clamp(0.0, max_x) as u16;
-    let sub_y = cell.offset.y.floor().clamp(0.0, max_y) as u16;
     let mut pointer = HostPointer::new(kind, cell.column, cell.row);
-    pointer.sub_cell = Some((sub_x, sub_y));
+    pointer.sub_cell = Some(cell_sub_pixel(cell, cell_pixels));
     pointer.modifiers = modifiers;
     pointer
+}
+
+fn make_scroll(
+    delta: HostScrollDelta,
+    cell: CellPointer,
+    cell_pixels: [u32; 2],
+    modifiers: HostModifiers,
+) -> HostScroll {
+    let mut scroll = HostScroll::new(delta, cell.column, cell.row);
+    scroll.sub_cell = Some(cell_sub_pixel(cell, cell_pixels));
+    scroll.modifiers = modifiers;
+    scroll
 }
 
 #[cfg(test)]
@@ -219,95 +180,143 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pixel_scroll_accumulates_fractional_deltas_and_resets_on_reversal() {
+    fn scroll_maps_lines_natural_signs_and_drops_invalid_deltas() {
         let mut adapter = InputAdapter::default();
-        let cell = [10, 20];
         let grid = [80, 24];
-        let pos = Pointer { x: 25.0, y: 45.0 };
         let mut out = Vec::new();
 
-        // 12px is less than one 20px row: no notch yet.
+        // Fractional line delta passes through unrounded as Notches, preserving signs (+y up, +x left).
         adapter.translate(
             &Input::Scroll {
-                position: pos,
-                delta: ScrollDelta::Pixels { x: 0.0, y: -12.0 },
-                mods: KeyMods::NONE,
+                position: Pointer { x: 25.0, y: 45.0 },
+                delta: ScrollDelta::Lines { x: 0.25, y: -0.5 },
+                mods: KeyMods::SHIFT,
             },
-            cell,
-            grid,
-            &mut out,
-        );
-        assert!(out.is_empty());
-
-        // Another -12px crosses -20px (-24px total -> 1 down notch, -0.2 remainder).
-        adapter.translate(
-            &Input::Scroll {
-                position: pos,
-                delta: ScrollDelta::Pixels { x: 0.0, y: -12.0 },
-                mods: KeyMods::NONE,
-            },
-            cell,
+            [10, 20],
             grid,
             &mut out,
         );
         assert_eq!(out.len(), 1);
         assert!(matches!(
             out[0],
-            HostEvent::Pointer(HostPointer {
-                kind: HostPointerKind::ScrollDown,
+            HostEvent::Scroll(HostScroll {
+                delta: HostScrollDelta::Notches { x, y },
                 column: 2,
                 row: 2,
                 sub_cell: Some((5, 5)),
-                ..
-            })
-        ));
-        out.clear();
-
-        // Reversing direction discards the -0.2 remainder so +20px emits 1 up notch immediately.
-        adapter.translate(
-            &Input::Scroll {
-                position: pos,
-                delta: ScrollDelta::Pixels { x: 0.0, y: 20.0 },
-                mods: KeyMods::SHIFT,
-            },
-            cell,
-            grid,
-            &mut out,
-        );
-        assert_eq!(out.len(), 1);
-        assert!(matches!(
-            out[0],
-            HostEvent::Pointer(HostPointer {
-                kind: HostPointerKind::ScrollUp,
                 modifiers,
                 ..
-            }) if modifiers.shift
+            }) if (x - 0.25).abs() < f64::EPSILON
+                && (y - (-0.5)).abs() < f64::EPSILON
+                && modifiers.shift
         ));
         out.clear();
 
-        // Horizontal scroll: positive x reveals content to the left; negative x to the right.
+        // Natural scrolling reverses the platform delta sign and is passed through untouched.
         adapter.translate(
             &Input::Scroll {
-                position: pos,
-                delta: ScrollDelta::Pixels { x: -20.0, y: 0.0 },
+                position: Pointer { x: 25.0, y: 45.0 },
+                delta: ScrollDelta::Pixels { x: 4.0, y: -9.5 },
                 mods: KeyMods::NONE,
             },
-            cell,
+            [10, 20],
             grid,
             &mut out,
         );
-        assert_eq!(out.len(), 2);
-        assert!(out.iter().all(|event| matches!(
-            event,
-            HostEvent::Pointer(HostPointer {
-                kind: HostPointerKind::ScrollRight,
+        assert!(matches!(
+            out[0],
+            HostEvent::Scroll(HostScroll {
+                delta: HostScrollDelta::Pixels { x, y },
                 ..
-            })
-        )));
+            }) if (x - 4.0).abs() < f64::EPSILON && (y - (-9.5)).abs() < f64::EPSILON
+        ));
+        out.clear();
+
+        // Zero and non-finite deltas are dropped.
+        for bad in [
+            ScrollDelta::Lines { x: 0.0, y: 0.0 },
+            ScrollDelta::Pixels {
+                x: f64::NAN,
+                y: 1.0,
+            },
+            ScrollDelta::Pixels {
+                x: 0.0,
+                y: f64::INFINITY,
+            },
+        ] {
+            adapter.translate(
+                &Input::Scroll {
+                    position: Pointer { x: 25.0, y: 45.0 },
+                    delta: bad,
+                    mods: KeyMods::NONE,
+                },
+                [10, 20],
+                grid,
+                &mut out,
+            );
+        }
+        assert!(out.is_empty());
     }
 
     #[test]
-    fn pointer_release_after_leave_uses_last_cell_and_ime_commit_becomes_paste() {
+    fn scroll_maps_pixels_unrounded_across_scales() {
+        let mut adapter = InputAdapter::default();
+        let grid = [80, 24];
+        let mut out = Vec::new();
+
+        // Pixel delta at 1x vs 2x scale: physical position and physical delta map to the same cell
+        // with scaled sub-cell offset and unrounded physical pixel delta on both axes.
+        for (scale, cell, pos, dx, dy, expected_sub) in [
+            (
+                1.0_f64,
+                [10, 20],
+                Pointer { x: 25.0, y: 45.0 },
+                -6.5,
+                12.25,
+                (5, 5),
+            ),
+            (
+                2.0_f64,
+                [20, 40],
+                Pointer { x: 50.0, y: 90.0 },
+                -13.0,
+                24.5,
+                (10, 10),
+            ),
+        ] {
+            adapter.translate(
+                &Input::Scroll {
+                    position: pos,
+                    delta: ScrollDelta::Pixels { x: dx, y: dy },
+                    mods: KeyMods::NONE,
+                },
+                cell,
+                grid,
+                &mut out,
+            );
+            assert_eq!(out.len(), 1, "scale={scale}");
+            assert!(
+                matches!(
+                    out[0],
+                    HostEvent::Scroll(HostScroll {
+                        delta: HostScrollDelta::Pixels { x, y },
+                        column: 2,
+                        row: 2,
+                        sub_cell: Some(sub),
+                        ..
+                    }) if (x - dx).abs() < f64::EPSILON
+                        && (y - dy).abs() < f64::EPSILON
+                        && sub == expected_sub
+                ),
+                "unexpected scroll event at scale={scale}: {:?}",
+                out[0]
+            );
+            out.clear();
+        }
+    }
+
+    #[test]
+    fn pointer_release_after_leave_uses_last_cell_and_ime_commit_becomes_text() {
         let mut adapter = InputAdapter::default();
         let mut out = Vec::new();
         adapter.translate(
@@ -362,7 +371,27 @@ mod tests {
             [10, 10],
             &mut out,
         );
-        assert_eq!(out, vec![HostEvent::Paste(String::from("日本語"))]);
+        assert_eq!(out, vec![HostEvent::Text(String::from("日本語"))]);
+    }
+
+    #[test]
+    fn key_with_text_emits_only_text_never_both_key_and_text() {
+        use tui_lipan::core::event::KeyCode;
+        use tui_lipan::host::{HostKeyCode, KeyEventKind};
+
+        let mut out = Vec::new();
+        let multi = HostKey::new(HostKeyCode::Other, KeyEventKind::Press, HostModifiers::NONE);
+        translate_key(multi, Some("e\u{0301}"), &mut out);
+        assert_eq!(out, vec![HostEvent::Text(String::from("e\u{0301}"))]);
+        out.clear();
+
+        let single = HostKey::new(
+            HostKeyCode::Key(KeyCode::Char('a')),
+            KeyEventKind::Press,
+            HostModifiers::NONE,
+        );
+        translate_key(single, None, &mut out);
+        assert_eq!(out, vec![HostEvent::Key(single)]);
     }
 
     #[test]
