@@ -8,11 +8,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+arboard.workspace = true
 tui-lipan.workspace = true
 winit.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
 zbus.workspace = true
 
 [lints]

@@ -28,6 +28,7 @@ unicode-script = "0.5.9"
 unicode-width = "0.2"
 png = "0.18.1"
 pollster = "1.0.3"
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
 wgpu = "30.0.2"
 # 0.31 is in beta, and accesskit_winit 0.34 (accessibility milestone) needs 0.30.
 winit = "0.30.13"

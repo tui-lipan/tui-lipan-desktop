@@ -5,10 +5,11 @@ use tui_lipan::PointerShape;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
 
+use crate::clipboard::ClipboardService;
 use crate::host::Viewport;
 
 /// Errors reported by native host services.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ServiceError {
     /// The current platform or session does not support this service.
     #[error("{service} is not supported on this platform")]
@@ -184,6 +185,7 @@ impl WindowServiceState {
 pub struct WindowServices<'a> {
     window: &'a Window,
     state: &'a mut WindowServiceState,
+    clipboard: &'a ClipboardService,
     viewport: Viewport,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -192,14 +194,21 @@ impl<'a> WindowServices<'a> {
     pub(crate) fn new(
         window: &'a Window,
         state: &'a mut WindowServiceState,
+        clipboard: &'a ClipboardService,
         viewport: Viewport,
     ) -> Self {
         Self {
             window,
             state,
+            clipboard,
             viewport,
             _not_send_sync: PhantomData,
         }
+    }
+
+    /// Non-blocking clipboard and primary-selection service.
+    pub fn clipboard(&self) -> &ClipboardService {
+        self.clipboard
     }
 
     /// Current window viewport in physical pixels and scale factor.

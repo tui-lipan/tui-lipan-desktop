@@ -12,5 +12,11 @@ Supported operating systems, display servers and native window services.
 | System color scheme and live changes | XDG Desktop Portal (`org.freedesktop.appearance`) | Supported | Supported |
 | Window chrome theme override | Wayland CSD / X11 `_GTK_THEME_VARIANT` | Supported | Supported |
 | Scale changes and display moves | Supported | Supported | Supported |
+| Clipboard (text, image, file list) | Wayland (`data-control`) and X11 | Supported | Supported |
+| Primary selection | Wayland (`data-control` v2+) and X11 | Unsupported | Unsupported |
+
+Wayland clipboard access currently requires a compositor exposing `zwlr_data_control_manager_v1`
+or `ext_data_control_manager_v1` (such as wlroots compositors and KWin); compositors without it
+fall back to X11 when available.
 
 GPU requirements and packaging are not finalized yet.

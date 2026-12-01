@@ -1,10 +1,15 @@
 //! The native event loop, input translation and platform window services.
 
+mod clipboard;
 mod color_scheme;
 mod host;
 mod input;
 mod services;
 
+pub use clipboard::{
+    ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
+    ClipboardRequestId, ClipboardSelection, ClipboardService, DEFAULT_READ_TIMEOUT,
+};
 pub use host::{
     DrawStatus, Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp, WindowError,
     WindowOptions, run,

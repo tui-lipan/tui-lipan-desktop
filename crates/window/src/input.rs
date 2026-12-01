@@ -7,6 +7,7 @@ use winit::event::{
 };
 use winit::keyboard::{Key, KeyCode as PhysicalCode, ModifiersKeyState, NamedKey, PhysicalKey};
 
+use crate::clipboard::ClipboardEvent;
 use crate::services::ColorScheme;
 
 /// A platform key together with the subset the current tui-lipan API can dispatch.
@@ -115,6 +116,7 @@ pub enum Input {
     },
     Focused(bool),
     ColorSchemeChanged(Option<ColorScheme>),
+    Clipboard(ClipboardEvent),
     CloseRequested,
 }
 

@@ -6,3 +6,9 @@ axes in the platform's units and can report the pointer's position within a cell
 
 The demo sends vertical wheel steps to tui-lipan. With a precision touchpad, it accumulates
 pixel movement until it crosses a cell height.
+
+## Clipboard
+
+The window host supports reading, writing and clearing text, RGBA images and file lists on the
+standard clipboard, plus the primary selection on Linux. Contents copied by the application remain
+available while the window runs. Reads time out if another application does not respond.

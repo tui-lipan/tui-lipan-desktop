@@ -35,6 +35,9 @@
 - On Linux, winit 0.30 does not report the system color scheme or `ThemeChanged`; `crates/window`
   reads and watches `org.freedesktop.portal.Settings` off-thread via `zbus` and wakes the loop
   through `Waker`.
+- Clipboard and primary selection run off-thread with a per-read deadline and wake the loop via
+  `Waker`. On Wayland, `arboard`'s `wayland-data-control` backend isolates reads from the owner
+  thread so a stalled peer cannot block subsequent writes or the event loop.
 
 ## Lifecycle
 

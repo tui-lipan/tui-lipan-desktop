@@ -13,6 +13,7 @@ use winit::raw_window_handle::{
 };
 use winit::window::{Window, WindowId};
 
+use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::input::{Input, InputTranslator};
 use crate::services::{ColorScheme, WindowServiceState, WindowServices};
@@ -150,6 +151,7 @@ struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
     services: WindowServiceState,
+    clipboard: ClipboardService,
     color_scheme_watcher: ColorSchemeWatcher,
     translator: InputTranslator,
     input: Vec<Input>,
@@ -177,6 +179,7 @@ impl OpenWindow {
                 physical_size: [size.width, size.height],
                 scale,
             },
+            clipboard: ClipboardService::new(waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
             window,
             services,
@@ -192,7 +195,12 @@ impl OpenWindow {
     }
 
     fn services(&mut self) -> WindowServices<'_> {
-        WindowServices::new(&self.window, &mut self.services, self.viewport)
+        WindowServices::new(
+            &self.window,
+            &mut self.services,
+            &self.clipboard,
+            self.viewport,
+        )
     }
 
     fn set_viewport(&mut self, viewport: Viewport) {
@@ -218,11 +226,14 @@ impl OpenWindow {
         });
     }
 
-    fn drain_portal_updates(&mut self) {
+    fn drain_async_updates(&mut self) {
         if let Some(update) = self.color_scheme_watcher.poll_latest()
             && self.services.set_system_color_scheme(update.0)
         {
             self.enqueue(Input::ColorSchemeChanged(update.0));
+        }
+        for event in self.clipboard.drain_events() {
+            self.enqueue(Input::Clipboard(event));
         }
     }
 
@@ -276,7 +287,7 @@ impl OpenWindow {
         app: &mut A,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), A::Error> {
-        self.drain_portal_updates();
+        self.drain_async_updates();
         self.flush_motion();
         let now = Instant::now();
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
@@ -287,7 +298,12 @@ impl OpenWindow {
             viewport: self.viewport,
             now,
             input: &self.input,
-            window: WindowServices::new(&self.window, &mut self.services, self.viewport),
+            window: WindowServices::new(
+                &self.window,
+                &mut self.services,
+                &self.clipboard,
+                self.viewport,
+            ),
         })?;
         self.input.clear();
         self.update_pending = false;
@@ -352,7 +368,7 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
 
     fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
         if let Some(window) = &mut self.window {
-            window.drain_portal_updates();
+            window.drain_async_updates();
             window.update_pending = true;
         }
     }
