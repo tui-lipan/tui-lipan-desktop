@@ -40,5 +40,12 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 
 ## Images
 
-- Image bytes arrive decoded and validated by tui-lipan. Cap texture memory, evict what no placed
-  image uses, and reject sizes the device cannot hold.
+- Image bytes arrive decoded by tui-lipan, behind an `ImageSource` the scene keeps while the image
+  shows. Textures are made per id and revision, and read their pixels only then, or after a loss.
+- Damage comes from comparing placements and revisions with what was drawn, never from the frame.
+- Texels are premultiplied in linear light before any filtering, in the shader: transparent texels
+  lend no color, and nothing outside the source rectangle bleeds in. Minified images average the
+  pixel's footprint on a mip level (box filter); magnified ones are bilinear.
+- Memory is bounded in `textures.rs`: shown images are never evicted, hidden ones go by last use
+  past the budget, and one image over its limit is scaled down on the CPU. `docs/graphics.md`
+  states the limits.

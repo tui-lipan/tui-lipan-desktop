@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use tui_lipan::capture::{CellModifiers, CursorShape as HostCursorShape, UnderlineStyle};
 use tui_lipan::host::{
-    CellRow, Damage as HostDamage, Hyperlink, PresentationFrame, Surface as HostSurface,
-    SurfaceId as HostSurfaceId,
+    CellRow, Damage as HostDamage, Hyperlink, ImagePlane as HostImagePlane, ImageRevision,
+    ImageScene, ImageSource as HostImageSource, ImageSourceKey, PixelRect as HostPixelRect,
+    PresentationFrame, Surface as HostSurface, SurfaceId as HostSurfaceId,
 };
 use tui_lipan::style::Color;
 use tui_lipan_desktop_render::{
     BackgroundRun, Cursor, CursorShape, Damage as RenderDamage, Decoration, DecorationKind, Glyph,
-    PixelPoint, Rgba, Row, Scene, Surface as RenderSurface, SurfaceId as RenderSurfaceId,
+    Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Rgba, Row,
+    Scene, Surface as RenderSurface, SurfaceId as RenderSurfaceId,
 };
 use tui_lipan_desktop_text::{
     CellMetrics, FaceStyle, FontError, Fonts, PixelOffset, PixelRect, PixelSize, ScaleFactor,
@@ -34,14 +37,15 @@ struct RetainedFrame {
 
 /// Converts [`PresentationFrame`]s into retained [`Scene`]s with row-level damage.
 ///
-/// Cell text, backgrounds, underlines, strikethroughs, cursor, surface geometry and OSC 8
-/// hyperlink runs are tracked incrementally per surface. Retained images (`Surface::images`) are
-/// intentionally left undrawn until milestone 5.
+/// Cell text, backgrounds, underlines, strikethroughs, cursor, surface geometry, images and OSC 8
+/// hyperlink runs are tracked incrementally per surface. A surface's images are converted only
+/// when the frame says they changed.
 pub struct FrameScene {
     fonts: Fonts,
     palette: Palette,
     surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
     next_surface_id: u64,
+    images: Images,
     retained: Option<RetainedFrame>,
     focused: bool,
     #[cfg(test)]
@@ -55,6 +59,7 @@ impl FrameScene {
             palette,
             surface_ids: HashMap::new(),
             next_surface_id: 1,
+            images: Images::default(),
             retained: None,
             focused: true,
             #[cfg(test)]
@@ -147,16 +152,23 @@ impl FrameScene {
         let mut hyperlinks = HashMap::with_capacity(frame.surfaces.len());
         let mut live_ids = HashSet::with_capacity(frame.surfaces.len());
 
+        self.images.begin();
         for (index, host_surface) in frame.surfaces.iter().enumerate() {
             live_ids.insert(host_surface.id);
             let render_id = self.render_surface_id(host_surface.id);
             let paint_reset_bg = index == 0;
             let prev = previous.remove(&render_id);
-            let (surface, links) =
+            let (mut surface, links) =
                 self.convert_surface(host_surface, render_id, frame_bg, paint_reset_bg, prev);
+            if host_surface.images_changed || surface.damage == RenderDamage::Full {
+                surface.images = self.images.convert(host_surface.images);
+            } else {
+                self.images.keep(&surface.images);
+            }
             surfaces.push(surface);
             hyperlinks.insert(render_id, links);
         }
+        let images = self.images.finish();
 
         self.surface_ids.retain(|id, _| live_ids.contains(id));
 
@@ -167,6 +179,7 @@ impl FrameScene {
             background,
             surfaces,
             cursor,
+            images,
         };
         self.retained = Some(RetainedFrame {
             scene,
@@ -292,6 +305,7 @@ impl FrameScene {
             prev_surface.origin = origin;
             prev_surface.clip = clip;
             prev_surface.opacity = opacity;
+            // Kept unless the frame says they changed.
             prev_surface.damage = if dirty_rows.is_empty() {
                 RenderDamage::None
             } else {
@@ -325,6 +339,7 @@ impl FrameScene {
             opacity,
             columns,
             rows,
+            images: Vec::new(),
             damage: RenderDamage::Full,
         };
         (surface, links)
@@ -381,6 +396,153 @@ impl FrameScene {
             shape,
             color,
         })
+    }
+}
+
+/// The images of the scene, and the ids the renderer knows them by.
+#[derive(Default)]
+struct Images {
+    /// Every image a frame showed lately. One that comes back keeps its id and, with the same
+    /// pixels, its revision, so the renderer may still have its texture.
+    ids: HashMap<ImageSourceKey, Known>,
+    /// Counts ids and revisions given.
+    given: u64,
+    frames: u64,
+    /// Those the scene shows, with their pixels.
+    shown: HashMap<ImageId, Image>,
+    /// Being collected for the frame being converted.
+    next: HashMap<ImageId, Image>,
+}
+
+/// Ids kept for images no frame shows, past those it shows.
+const RETIRED_IMAGE_IDS: usize = 256;
+
+/// What an image is known by.
+struct Known {
+    id: ImageId,
+    host: ImageRevision,
+    revision: u64,
+    /// The last frame that showed it.
+    seen: u64,
+}
+
+impl Images {
+    fn begin(&mut self) {
+        self.frames += 1;
+        self.next.clear();
+    }
+
+    /// The placements of `images`, taking the pixels of each image the scene did not have.
+    fn convert(&mut self, images: ImageScene<'_>) -> Vec<ImagePlacement> {
+        let mut placements = Vec::with_capacity(images.placements().len());
+        for placement in images.placements() {
+            let (id, revision) = self.id(placement.source, placement.revision);
+            let known = (self.shown.get(&id))
+                .filter(|image| image.revision == revision)
+                .cloned();
+            let image = known.or_else(|| {
+                let source = images.source(placement.source)?;
+                Some(Image {
+                    id,
+                    revision,
+                    source: Rc::new(HostPixels(source)),
+                })
+            });
+            if let Some(image) = image {
+                self.next.insert(id, image);
+            }
+            placements.push(ImagePlacement {
+                image: id,
+                source: pixel_rect(placement.source_rect),
+                dest: pixel_rect(placement.dest),
+                visible: images
+                    .region(placement.visible)
+                    .iter()
+                    .copied()
+                    .map(pixel_rect)
+                    .collect(),
+                plane: match placement.plane {
+                    HostImagePlane::BelowText => ImagePlane::BelowText,
+                    HostImagePlane::AboveText => ImagePlane::AboveText,
+                },
+            });
+        }
+        placements
+    }
+
+    /// Keeps showing the images of `placements`, as the scene had them.
+    fn keep(&mut self, placements: &[ImagePlacement]) {
+        for placement in placements {
+            if let Some(image) = self.shown.get(&placement.image) {
+                self.next.insert(placement.image, image.clone());
+            }
+        }
+    }
+
+    /// The images of the converted frame.
+    fn finish(&mut self) -> Vec<Image> {
+        self.shown = std::mem::take(&mut self.next);
+        let shown = self.shown.len();
+        if self.ids.len() > shown + RETIRED_IMAGE_IDS {
+            let mut seen: Vec<u64> = self.ids.values().map(|known| known.seen).collect();
+            seen.sort_unstable();
+            let cut = seen[seen.len() - shown - RETIRED_IMAGE_IDS];
+            self.ids.retain(|_, known| known.seen >= cut);
+        }
+        let mut images: Vec<Image> = self.shown.values().cloned().collect();
+        images.sort_unstable_by_key(|image| image.id);
+        images
+    }
+
+    /// The id and revision the renderer knows an image by.
+    fn id(&mut self, key: ImageSourceKey, host: ImageRevision) -> (ImageId, u64) {
+        let given = &mut self.given;
+        let mut give = || {
+            *given += 1;
+            *given
+        };
+        let known = self.ids.entry(key).or_insert_with(|| Known {
+            id: ImageId(give()),
+            host,
+            revision: 0,
+            seen: 0,
+        });
+        if known.revision == 0 || known.host != host {
+            known.host = host;
+            known.revision = give();
+        }
+        known.seen = self.frames;
+        (known.id, known.revision)
+    }
+}
+
+/// The pixels of a frame's image, kept while the scene shows it.
+struct HostPixels(HostImageSource);
+
+impl ImageSource for HostPixels {
+    fn pixels(&self) -> Option<ImagePixels<'_>> {
+        let pixels = self.0.pixels()?;
+        Some(ImagePixels {
+            size: PixelSize {
+                width: pixels.width(),
+                height: pixels.height(),
+            },
+            stride: pixels.stride(),
+            data: pixels.data(),
+        })
+    }
+}
+
+fn pixel_rect(rect: HostPixelRect) -> PixelRect {
+    PixelRect {
+        origin: PixelOffset {
+            x: rect.x,
+            y: rect.y,
+        },
+        size: PixelSize {
+            width: rect.width,
+            height: rect.height,
+        },
     }
 }
 

@@ -12,8 +12,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use support::{Line, add, cursor, draw, fonts, renderer, rgb, scene};
-use tui_lipan_desktop_render::{Cursor, CursorShape, DecorationKind, Pixels, Renderer, Rgba};
+use support::{
+    Line, add, add_image, cursor, draw, fonts, picture, place, rect, renderer, rgb, scene,
+};
+use tui_lipan_desktop_render::{
+    Cursor, CursorShape, DecorationKind, ImagePlane, Pixels, Renderer, Rgba,
+};
 use tui_lipan_desktop_text::{FaceStyle, PixelOffset, PixelRect, PixelSize};
 
 /// Largest difference of a channel that still counts as the same color.
@@ -217,4 +221,195 @@ fn surfaces() {
     let mut renderer = renderer();
     let pixels = draw(&mut renderer, &mut fonts, &scene);
     assert_reference("surfaces", &renderer, &pixels);
+}
+
+/// Images over cell backgrounds, below and above text, blended in linear light with their own
+/// alpha, shown only where visible, and faded with their surface.
+#[test]
+fn images() {
+    let mut fonts = fonts(1.0);
+    let mut scene = scene(&fonts, 20, 6, rgb(0x0018_1825));
+    let text = rgb(0x00cd_d6f4);
+    let lines = (0..6)
+        .map(|row| {
+            Line::default()
+                .background(
+                    0..10,
+                    if row % 2 == 0 {
+                        rgb(0x0031_3244)
+                    } else {
+                        rgb(0x00a6_e3a1)
+                    },
+                )
+                .regular(&mut fonts, 0, "under and over text", text)
+        })
+        .collect();
+    add(&mut scene, 1, (0.0, 0.0), 20, lines);
+    // Red to blue, transparent at the left to opaque at the right.
+    add_image(
+        &mut scene,
+        1,
+        0,
+        picture(60, 60, |x, y| {
+            let along = |value: u32| u8::try_from(value * 255 / 59).unwrap_or(u8::MAX);
+            [along(59 - y), 40, along(y), along(x)]
+        }),
+    );
+    place(
+        &mut scene,
+        1,
+        rect(0, 0, 60, 60),
+        rect(4, 4, 60, 60),
+        ImagePlane::BelowText,
+    );
+    // Half transparent white over text, showing only in two places.
+    add_image(
+        &mut scene,
+        2,
+        0,
+        picture(70, 40, |_, _| [255, 255, 255, 128]),
+    );
+    place(
+        &mut scene,
+        2,
+        rect(0, 0, 70, 40),
+        rect(80, 10, 70, 40),
+        ImagePlane::AboveText,
+    );
+    scene.surfaces[0].images[1].visible = vec![rect(80, 10, 30, 40), rect(120, 30, 30, 20)];
+    // An opaque checkerboard in a surface at half opacity, over the first image.
+    add_image(
+        &mut scene,
+        3,
+        0,
+        picture(20, 20, |x, y| {
+            if (x / 5 + y / 5) % 2 == 0 {
+                [250, 179, 135, 255]
+            } else {
+                [17, 17, 27, 255]
+            }
+        }),
+    );
+    let over = (0..2)
+        .map(|_| Line::default().regular(&mut fonts, 0, "fade", text))
+        .collect();
+    add(&mut scene, 2, (40.0, 40.0), 4, over);
+    scene.surfaces[1].opacity = 0.5;
+    place(
+        &mut scene,
+        3,
+        rect(0, 0, 20, 20),
+        rect(0, 0, 20, 20),
+        ImagePlane::AboveText,
+    );
+
+    let mut renderer = renderer();
+    let pixels = draw(&mut renderer, &mut fonts, &scene);
+    assert_reference("images", &renderer, &pixels);
+}
+
+/// Images scaled up are interpolated between texels; scaled down, they average what they cover.
+/// Neither bleeds the color of transparent texels or of texels outside the source.
+#[test]
+fn images_scaled() {
+    let mut fonts = fonts(1.0);
+    let mut scene = scene(&fonts, 24, 6, rgb(0x00ef_f1f5));
+    add(&mut scene, 1, (0.0, 0.0), 24, Vec::new());
+    // Four colors, scaled up 16 times.
+    add_image(
+        &mut scene,
+        1,
+        0,
+        picture(2, 2, |x, y| match (x, y) {
+            (0, 0) => [210, 15, 57, 255],
+            (1, 0) => [64, 160, 43, 255],
+            (0, 1) => [30, 102, 245, 255],
+            _ => [223, 142, 29, 255],
+        }),
+    );
+    place(
+        &mut scene,
+        1,
+        rect(0, 0, 2, 2),
+        rect(4, 4, 32, 32),
+        ImagePlane::AboveText,
+    );
+    // One-texel stripes, scaled down to a third and to a fifth: an even gray.
+    add_image(
+        &mut scene,
+        2,
+        0,
+        picture(96, 96, |x, _| {
+            if x % 2 == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            }
+        }),
+    );
+    place(
+        &mut scene,
+        2,
+        rect(0, 0, 96, 96),
+        rect(44, 4, 32, 32),
+        ImagePlane::AboveText,
+    );
+    place(
+        &mut scene,
+        2,
+        rect(0, 0, 96, 96),
+        rect(84, 4, 19, 19),
+        ImagePlane::AboveText,
+    );
+    // An opaque square inside transparent white, scaled up: no gray fringe.
+    add_image(
+        &mut scene,
+        3,
+        0,
+        picture(8, 8, |x, y| {
+            if (2..6).contains(&x) && (2..6).contains(&y) {
+                [136, 57, 239, 255]
+            } else {
+                [255, 255, 255, 0]
+            }
+        }),
+    );
+    place(
+        &mut scene,
+        3,
+        rect(0, 0, 8, 8),
+        rect(112, 4, 40, 40),
+        ImagePlane::AboveText,
+    );
+    // The middle of a picture whose outside is red: none of the red shows.
+    add_image(
+        &mut scene,
+        4,
+        0,
+        picture(12, 12, |x, y| {
+            if (4..8).contains(&x) && (4..8).contains(&y) {
+                [4, 165, 229, u8::try_from(x * 40 + 60).unwrap_or(u8::MAX)]
+            } else {
+                [255, 0, 0, 255]
+            }
+        }),
+    );
+    place(
+        &mut scene,
+        4,
+        rect(4, 4, 4, 4),
+        rect(160, 4, 30, 30),
+        ImagePlane::AboveText,
+    );
+    place(
+        &mut scene,
+        4,
+        rect(4, 4, 4, 4),
+        rect(160, 50, 3, 3),
+        ImagePlane::AboveText,
+    );
+
+    let mut renderer = renderer();
+    let pixels = draw(&mut renderer, &mut fonts, &scene);
+    assert_reference("images-scaled", &renderer, &pixels);
 }

@@ -4,9 +4,10 @@
 
 mod support;
 
-use support::{Line, add, cursor, draw, fonts, renderer, rgb, scene};
+use support::{Line, add, add_image, cursor, draw, fonts, picture, rect, renderer, rgb, scene};
 use tui_lipan_desktop_render::{
-    CursorShape, Damage, DecorationKind, Outcome, Pixels, Renderer, Rgba, Scene, Skip,
+    CursorShape, Damage, DecorationKind, ImageId, ImagePlacement, ImagePlane, Outcome, Pixels,
+    Renderer, Rgba, Scene, Skip,
 };
 use tui_lipan_desktop_text::{Fonts, PixelSize};
 
@@ -79,6 +80,33 @@ const STEPS: &[Step] = &[
             scene.surfaces[0].damage = Damage::Rows(vec![3]);
         },
     ),
+    ("an image appears below text", |scene, _| {
+        add_image(scene, 1, 0, gradient(0));
+        scene.surfaces[0]
+            .images
+            .push(placement(1, rect(10, 5, 30, 50), ImagePlane::BelowText));
+    }),
+    (
+        "an image appears above the surface's text, scaled",
+        |scene, _| {
+            add_image(scene, 2, 0, gradient(90));
+            let mut over = placement(2, rect(3, 2, 70, 20), ImagePlane::AboveText);
+            over.visible = vec![rect(3, 2, 30, 20), rect(50, 12, 23, 10)];
+            scene.surfaces[1].images.push(over);
+        },
+    ),
+    ("an image gets new pixels", |scene, _| {
+        add_image(scene, 1, 1, gradient(200));
+    }),
+    ("an image moves", |scene, _| {
+        scene.surfaces[0].images[0] = placement(1, rect(60, 30, 30, 50), ImagePlane::BelowText);
+    }),
+    ("less of an image shows", |scene, _| {
+        scene.surfaces[0].images[0].visible = vec![rect(60, 30, 30, 12)];
+    }),
+    ("an image goes", |scene, _| {
+        scene.surfaces[0].images.clear();
+    }),
     ("a surface moves by a fraction", |scene, _| {
         scene.surfaces[1].origin.x += 7.7;
         scene.surfaces[1].origin.y += 3.2;
@@ -98,6 +126,34 @@ const STEPS: &[Step] = &[
         scene.background = rgb(0x00ef_f1f5);
     }),
 ];
+
+/// A translucent picture, 30 by 50.
+fn gradient(shift: u8) -> support::Picture {
+    picture(30, 50, move |x, y| {
+        let level = |value: u32| u8::try_from(value * 5).unwrap_or(u8::MAX);
+        [
+            level(x).wrapping_add(shift),
+            level(y),
+            180,
+            64 + level(x + y) / 2,
+        ]
+    })
+}
+
+/// All of image `id`, scaled into `dest`.
+fn placement(
+    id: u64,
+    dest: tui_lipan_desktop_text::PixelRect,
+    plane: ImagePlane,
+) -> ImagePlacement {
+    ImagePlacement {
+        image: ImageId(id),
+        source: rect(0, 0, 30, 50),
+        dest,
+        visible: vec![dest],
+        plane,
+    }
+}
 
 #[test]
 fn partial_redraws_equal_full_ones() {

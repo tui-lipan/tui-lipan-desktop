@@ -3,7 +3,9 @@
 //! A scene holds everything that is on screen, not a delta. [`Damage`] only says which rows differ
 //! from the scene last given to the renderer.
 
+use std::fmt;
 use std::ops::Range;
+use std::rc::Rc;
 
 use tui_lipan_desktop_text::{CellMetrics, PixelRect, PixelSize, PlacedGlyph};
 
@@ -27,6 +29,8 @@ pub struct Scene {
     pub background: Rgba,
     pub surfaces: Vec<Surface>,
     pub cursor: Option<Cursor>,
+    /// Every image a surface places, each once.
+    pub images: Vec<Image>,
 }
 
 /// Identifies a surface from one scene to the next. Unique within a scene.
@@ -46,8 +50,10 @@ pub struct Surface {
     pub opacity: f32,
     pub columns: u16,
     pub rows: Vec<Row>,
-    /// What changed inside the rows. A changed origin, clip, opacity or stacking order, and a new or
-    /// removed surface, are noticed without it.
+    /// Drawn over the cell backgrounds: those below text first, then each plane back to front.
+    pub images: Vec<ImagePlacement>,
+    /// What changed inside the rows. A changed origin, clip, opacity or stacking order, a new or
+    /// removed surface, and any change of images, are noticed without it.
     pub damage: Damage,
 }
 
@@ -130,4 +136,67 @@ pub enum CursorShape {
     Hollow,
     Bar,
     Underline,
+}
+
+/// Names an image from one scene to the next, and never another image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ImageId(pub u64);
+
+/// An image at one revision. Its pixels differ only when the revision does.
+#[derive(Clone)]
+pub struct Image {
+    pub id: ImageId,
+    pub revision: u64,
+    /// Read when the renderer has nothing for this revision, such as after losing the device.
+    pub source: Rc<dyn ImageSource>,
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("id", &self.id)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.revision == other.revision
+    }
+}
+
+/// Where an image's pixels come from.
+pub trait ImageSource {
+    /// `None` when there are none, which leaves the image undrawn.
+    fn pixels(&self) -> Option<ImagePixels<'_>>;
+}
+
+/// 8-bit sRGB with straight alpha, in rows from the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePixels<'a> {
+    pub size: PixelSize,
+    /// Bytes from one row to the next, at least four per pixel.
+    pub stride: usize,
+    pub data: &'a [u8],
+}
+
+/// Part of an image drawn into a surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePlacement {
+    pub image: ImageId,
+    /// In the image's pixels.
+    pub source: PixelRect,
+    /// Where `source` is scaled to, in surface pixels: relative to the surface's origin.
+    pub dest: PixelRect,
+    /// The parts of `dest` that show, in surface pixels. They do not overlap.
+    pub visible: Vec<PixelRect>,
+    pub plane: ImagePlane,
+}
+
+/// Both planes are above cell backgrounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImagePlane {
+    BelowText,
+    AboveText,
 }

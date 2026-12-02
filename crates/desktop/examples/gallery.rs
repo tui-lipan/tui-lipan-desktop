@@ -55,30 +55,6 @@ const NON_RUNNABLE: &[(&str, &str)] = &[
 /// Examples that run, with caveats worth noting in `--list`.
 const RUNNABLE_NOTES: &[(&str, &str)] = &[
     (
-        "image",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "image_backdrop",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "image_modes",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "messenger",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "terminal_images",
-        "runs embedded PTY text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "terminal_patch_layers",
-        "runs embedded PTY text; retained images are milestone 5 and left undrawn",
-    ),
-    (
         "inline",
         "runs fullscreen in the window (inline scrollback / exit_view only applies in a TTY)",
     ),
