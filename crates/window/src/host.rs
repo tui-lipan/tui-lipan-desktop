@@ -8,7 +8,9 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::error::{EventLoopError, OsError};
 use winit::event::{Ime, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{
+    ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
+};
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
@@ -66,6 +68,8 @@ impl Waker {
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    /// A compositor token to use when creating the first window.
+    pub activation_token: Option<tui_lipan::host::ActivationToken>,
     pub title: String,
     /// Initial width and height in logical pixels.
     pub logical_size: [f64; 2],
@@ -257,6 +261,7 @@ impl OpenWindow {
         accessibility: AccessibilityAdapter,
         options: &WindowOptions,
         waker: Waker,
+        display: OwnedDisplayHandle,
     ) -> Self {
         let size = window.inner_size();
         let scale = valid_scale(window.scale_factor()).unwrap_or(1.0);
@@ -266,6 +271,7 @@ impl OpenWindow {
             options.theme,
             initial_color_scheme,
             window.has_focus(),
+            display,
         );
         Self {
             viewport: Viewport {
@@ -437,6 +443,7 @@ impl OpenWindow {
         self.drain_async_updates(shared);
         self.flush_coalesced();
         let now = Instant::now();
+        self.services.finish_activation(&self.window, now);
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
         if !self.update_pending && !due && self.input.is_empty() {
             return Ok(());
@@ -491,11 +498,27 @@ impl<A: WindowApp> Host<A> {
             .with_title(&self.options.title)
             .with_inner_size(LogicalSize::new(width, height))
             .with_theme(self.options.theme.map(Into::into));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let attributes = {
+            use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+            use winit::window::ActivationToken;
+            if let Some(token) = self.options.activation_token.take() {
+                attributes.with_activation_token(ActivationToken::from_raw(token.into_string()))
+            } else {
+                attributes
+            }
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
         let accessibility = AccessibilityAdapter::new(event_loop, &window, self.proxy.clone());
         window.set_visible(true);
         let target = SurfaceTarget(Arc::clone(&window));
-        let mut open = OpenWindow::new(window, accessibility, &self.options, self.waker.clone());
+        let mut open = OpenWindow::new(
+            window,
+            accessibility,
+            &self.options,
+            self.waker.clone(),
+            event_loop.owned_display_handle(),
+        );
         self.app
             .resume(target, &mut open.services(&self.shared), self.waker.clone())
             .map_err(WindowError::App)?;
@@ -630,7 +653,12 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         if window.redraw.is_pending() && window.can_draw() {
             window.window.request_redraw();
         }
-        let deadline = window.deadline.into_iter().chain(window.retry).min();
+        let deadline = window
+            .deadline
+            .into_iter()
+            .chain(window.retry)
+            .chain(window.services.activation.deadline())
+            .min();
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

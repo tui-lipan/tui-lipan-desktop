@@ -51,3 +51,10 @@ Applications depend on `tui-lipan-desktop` only.
 - Enums over booleans and `Option` pairs for state. Make invalid states unrepresentable.
 - Recoverable GPU states (lost device, outdated surface, out of memory) are handled, not panics.
 - One module, one responsibility. No speculative machinery: build for the roadmap.
+
+
+Unsafe code is denied throughout the workspace except in
+`crates/window/src/activation/wayland.rs`. Winit 0.30 accepts a launch token only during
+window creation. The adapter borrows winit's live display and surface for
+`xdg_activation_v1.activate`. Remove the exception when winit can apply an activation token
+to an existing window. The check script rejects other unsafe-code allowances.

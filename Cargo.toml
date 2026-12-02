@@ -46,7 +46,7 @@ serde_json = "1.0.145"
 zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 unreachable_pub = "warn"
 
 [workspace.lints.clippy]

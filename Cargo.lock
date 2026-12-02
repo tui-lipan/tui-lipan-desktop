@@ -4541,6 +4541,7 @@ dependencies = [
  "tui-lipan",
  "unicode-width",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-misc",
  "windows 0.62.2",
  "winit",

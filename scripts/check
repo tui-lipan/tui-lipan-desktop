@@ -5,6 +5,10 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s\n' "$*"; "$@"; }
 
+if git grep -n -E '(allow|expect).*unsafe_code' -- '*.rs' ':!crates/window/src/activation/wayland.rs'; then
+    echo "check: only the Wayland activation adapter may allow unsafe code" >&2
+    exit 1
+fi
 step scripts/fmt --check
 step cargo clippy --locked --workspace --all-targets -- -D warnings
 step cargo test --locked --workspace
