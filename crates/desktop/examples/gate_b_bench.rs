@@ -6,8 +6,8 @@
 
 use std::cell::Cell;
 use std::env;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ struct BenchProps {
     mode: BenchMode,
     panes: u16,
     flood: bool,
+    focus_echo: bool,
     flood_lines: u64,
     flood_duration_ms: u64,
     flood_delay_ms: u64,
@@ -109,6 +110,9 @@ impl Component for BenchApp {
             ctx.link().send(BenchMsg::Quit);
             return KeyUpdate::handled(Update::none());
         }
+        if ctx.props.focus_echo {
+            return KeyUpdate::unhandled(Update::none());
+        }
         match key.code {
             KeyCode::Char(ch) => {
                 ctx.link().send(BenchMsg::KeyChar(ch));
@@ -163,9 +167,14 @@ impl Component for BenchApp {
             BenchMsg::PaneStatus(ManagedTerminalStatus::Exited(_)) => {
                 ctx.state.panes_exited = ctx.state.panes_exited.saturating_add(1);
                 let total = ctx.props.panes.max(1);
+                let expected = if ctx.props.focus_echo {
+                    total.saturating_sub(1).max(1)
+                } else {
+                    total
+                };
                 if ctx.props.flood
                     && !ctx.state.ui_done_written
-                    && ctx.state.panes_exited >= total
+                    && ctx.state.panes_exited >= expected
                     && let Some(dir) = &ctx.props.flood_report_dir
                 {
                     ctx.state.ui_done_written = true;
@@ -174,7 +183,7 @@ impl Component for BenchApp {
                     let tmp_path = dir.join("ui-done.tmp");
                     let final_path = dir.join("ui-done.txt");
                     let content = format!(
-                        "panes={total} keys={} ui_done_unix_us={now_us}\n",
+                        "panes={expected} keys={} ui_done_unix_us={now_us}\n",
                         ctx.state.key_count
                     );
                     if fs::write(&tmp_path, content).is_ok() {
@@ -370,6 +379,19 @@ fn unix_now_us() -> u128 {
 }
 
 fn pane_pty_config(props: &BenchProps, pane_id: u16) -> TerminalPtyConfig {
+    if props.focus_echo && pane_id == 0 {
+        let mut cfg = TerminalPtyConfig::new("/bin/sh")
+            .arg("-c")
+            .arg("stty raw -echo && exec \"$0\" --pane-echo --flood-report-dir \"$1\"")
+            .arg(props.self_exe.as_ref());
+        let dir = props
+            .flood_report_dir
+            .as_ref()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        cfg = cfg.arg(dir);
+        return cfg;
+    }
     if props.flood {
         let mut cfg = TerminalPtyConfig::new(Arc::clone(&props.self_exe))
             .arg("--pane-flood")
@@ -405,8 +427,9 @@ fn view_panes(ctx: &Context<BenchApp>) -> Element {
     let (cols, rows) = grid_dims(total);
 
     let status_bar = Text::new(format!(
-        "panes={total} flood={} keys={:05} last={} done={}/{total} grid={}x{}",
+        "panes={total} flood={} echo={} keys={:05} last={} done={}/{total} grid={}x{}",
         if props.flood { "on" } else { "off" },
+        if props.focus_echo { "on" } else { "off" },
         ctx.state.key_count,
         ctx.state.last_key,
         ctx.state.panes_exited,
@@ -422,15 +445,21 @@ fn view_panes(ctx: &Context<BenchApp>) -> Element {
         for col_idx in 0..cols {
             if pane_id < total {
                 let config = pane_pty_config(props, pane_id);
+                let is_echo_pane = props.focus_echo && pane_id == 0;
                 let terminal = ManagedTerminal::new()
                     .config(config)
                     .scrollback(2000)
-                    .focusable(false)
-                    .tab_stop(false)
+                    .focusable(is_echo_pane)
+                    .tab_stop(is_echo_pane)
                     .forward_mouse(false)
                     .on_status(ctx.link().callback(BenchMsg::PaneStatus));
+                let title = if is_echo_pane {
+                    String::from("p0-echo")
+                } else {
+                    format!("p{pane_id}")
+                };
                 let pane_elem = Frame::new()
-                    .title(format!("p{pane_id}"))
+                    .title(title)
                     .border(true)
                     .width(Length::Flex(1))
                     .height(Length::Flex(1))
@@ -532,11 +561,61 @@ fn run_pane_flood(
     Ok(())
 }
 
+fn run_pane_echo(report_dir: Option<PathBuf>) -> std::result::Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(b"echo-ready\r\n");
+    let _ = stdout.flush();
+
+    let mut log_file = if let Some(dir) = report_dir.filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(&dir).map_err(|err| format!("create echo report dir: {err}"))?;
+        let tmp_ready = dir.join("pane-0-ready.tmp");
+        let ready = dir.join("pane-0-ready.txt");
+        fs::write(&tmp_ready, format!("ready_unix_us={}\n", unix_now_us()))
+            .map_err(|err| format!("write echo ready: {err}"))?;
+        fs::rename(&tmp_ready, &ready).map_err(|err| format!("rename echo ready: {err}"))?;
+        Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("pane-0-echo.txt"))
+                .map_err(|err| format!("open echo log: {err}"))?,
+        )
+    } else {
+        None
+    };
+
+    let mut stdin = io::stdin().lock();
+    let mut buf = [0u8; 64];
+    let mut seq: u64 = 0;
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if stdout.write_all(&[b]).is_err() || stdout.flush().is_err() {
+                        return Ok(());
+                    }
+                    let ts_us = unix_now_us();
+                    if let Some(file) = log_file.as_mut() {
+                        let _ = writeln!(file, "{seq} {b} {ts_us}");
+                        let _ = file.flush();
+                    }
+                    seq = seq.saturating_add(1);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 struct CliArgs {
     frontend: Frontend,
     mode: BenchMode,
     panes: u16,
     flood: bool,
+    focus_echo: bool,
     flood_lines: u64,
     flood_duration_ms: u64,
     flood_delay_ms: u64,
@@ -544,6 +623,7 @@ struct CliArgs {
     flood_report_dir: Option<PathBuf>,
     first_view_file: Option<PathBuf>,
     pane_flood_id: Option<u16>,
+    pane_echo: bool,
     font_family: String,
     font_size: f32,
     cols: u16,
@@ -578,6 +658,7 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
         mode: BenchMode::Idle,
         panes: 1,
         flood: false,
+        focus_echo: false,
         flood_lines: 0,
         flood_duration_ms: 4000,
         flood_delay_ms: 600,
@@ -585,6 +666,7 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
         flood_report_dir: None,
         first_view_file: None,
         pane_flood_id: None,
+        pane_echo: false,
         font_family: String::from("JetBrainsMono Nerd Font"),
         font_size: 12.0,
         cols: 120,
@@ -614,6 +696,8 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --panes '{val}'"))?;
             }
             "--flood" => cli.flood = true,
+            "--focus-echo" => cli.focus_echo = true,
+            "--pane-echo" => cli.pane_echo = true,
             "--flood-lines" => {
                 let val = next_arg(&mut args, "--flood-lines")?;
                 cli.flood_lines = val
@@ -674,6 +758,9 @@ fn parse_cli() -> std::result::Result<CliArgs, String> {
 
 fn run_main() -> std::result::Result<(), String> {
     let cli = parse_cli()?;
+    if cli.pane_echo {
+        return run_pane_echo(cli.flood_report_dir);
+    }
     if let Some(pane_id) = cli.pane_flood_id {
         return run_pane_flood(
             pane_id,
@@ -695,6 +782,7 @@ fn run_main() -> std::result::Result<(), String> {
         mode: cli.mode,
         panes: cli.panes,
         flood: cli.flood,
+        focus_echo: cli.focus_echo,
         flood_lines: cli.flood_lines,
         flood_duration_ms: cli.flood_duration_ms,
         flood_delay_ms: cli.flood_delay_ms,
@@ -704,7 +792,10 @@ fn run_main() -> std::result::Result<(), String> {
         self_exe,
     };
 
-    let app = App::new().title("tui-lipan Gate B").frame_rate(ANIM_FPS);
+    let mut app = App::new().title("tui-lipan Gate B").frame_rate(ANIM_FPS);
+    if cli.focus_echo {
+        app = app.focus_policy(FocusPolicy::Auto);
+    }
 
     match cli.frontend {
         Frontend::Desktop => {

@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--metrics",
         default="all",
-        help="comma-separated subset of: input,pacing,idle,flood,resize,memory,cold (default: all)",
+        help="comma-separated subset of: input,pacing,idle,flood,flood_echo,resize,memory,cold (default: all)",
     )
     parser.add_argument("--scale", type=float, default=DEFAULT_SCALE, help="headless sway scale (default: 1.25)")
     parser.add_argument("--keys", type=int, default=520, help="keystrokes per input run (default: 520)")
@@ -673,7 +673,36 @@ def read_pid_pss_kb(pid: int) -> int:
         return 0
 
 
-def snapshot_tree_cpu_wakeups(root_pid: int, exclude_substr: str | None = None) -> dict[str, Any]:
+def sample_load() -> dict[str, Any]:
+    load1 = load5 = load15 = math.nan
+    try:
+        parts = Path("/proc/loadavg").read_text().split()
+        load1, load5, load15 = float(parts[0]), float(parts[1]), float(parts[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    build_procs: list[str] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            if comm in {"cargo", "rustc"}:
+                build_procs.append(f"{pid}:{comm}")
+        except OSError:
+            continue
+    return {
+        "utc": dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%S UTC"),
+        "load1": load1,
+        "load5": load5,
+        "load15": load15,
+        "build_procs": build_procs,
+    }
+
+
+def snapshot_tree_cpu_wakeups(
+    root_pid: int, exclude_substrs: tuple[str, ...] = ()
+) -> dict[str, Any]:
     pids = list_process_tree(root_pid)
     clk_tck = os.sysconf("SC_CLK_TCK")
     cpu_ticks = 0
@@ -681,7 +710,8 @@ def snapshot_tree_cpu_wakeups(root_pid: int, exclude_substr: str | None = None) 
     nonvol = 0
     kept_pids: list[int] = []
     for pid in pids:
-        if exclude_substr and exclude_substr in proc_cmdline(pid):
+        cmd = proc_cmdline(pid) if exclude_substrs else ""
+        if exclude_substrs and any(sub in cmd for sub in exclude_substrs):
             continue
         kept_pids.append(pid)
         cpu_ticks += read_pid_cpu_ticks(pid)
@@ -694,6 +724,10 @@ def snapshot_tree_cpu_wakeups(root_pid: int, exclude_substr: str | None = None) 
         "vol": vol,
         "nonvol": nonvol,
     }
+
+
+def sample_pids_pss_mib(pids: list[int]) -> float:
+    return sum(read_pid_pss_kb(pid) for pid in pids) / 1024.0
 
 
 def send_wtype_keys(sway: HeadlessSway, count: int, delay_ms: int, start_delay_ms: int) -> subprocess.Popen:
@@ -930,7 +964,10 @@ def measure_flood(
                     sway.wait_for_window(proc.pid)
                     # Let the window finish initial layout and spawn all pane PTYs before triggering flood.
                     time.sleep(0.6)
-                    snap0 = snapshot_tree_cpu_wakeups(proc.pid, exclude_substr="--pane-flood")
+                    snap0 = snapshot_tree_cpu_wakeups(proc.pid, exclude_substrs=("--pane-flood",))
+                    host_app_pids = snap0["pids"]
+                    peak_pss_mib = sample_pids_pss_mib(host_app_pids)
+                    last_pss_sample = time.monotonic()
                     mono0 = time.monotonic()
                     trigger_path.write_text("go\n")
 
@@ -943,8 +980,13 @@ def measure_flood(
                     while time.monotonic() < deadline and not ui_done_path.is_file():
                         if proc.poll() is not None:
                             break
+                        now_m = time.monotonic()
+                        if now_m - last_pss_sample >= 0.08:
+                            peak_pss_mib = max(peak_pss_mib, sample_pids_pss_mib(host_app_pids))
+                            last_pss_sample = now_m
                         time.sleep(0.02)
-                    snap1 = snapshot_tree_cpu_wakeups(proc.pid, exclude_substr="--pane-flood")
+                    peak_pss_mib = max(peak_pss_mib, sample_pids_pss_mib(host_app_pids))
+                    snap1 = snapshot_tree_cpu_wakeups(proc.pid, exclude_substrs=("--pane-flood",))
                     wall_s = max(0.001, time.monotonic() - mono0)
                     if wt_proc.poll() is None:
                         try:
@@ -1022,6 +1064,7 @@ def measure_flood(
                     "klines_per_s": klines_per_s,
                     "cpu_s": cpu_s,
                     "cpu_pct_of_e2e": cpu_pct,
+                    "peak_pss_mib": peak_pss_mib,
                     "app_keys_during_flood": app_keys_before_done,
                     "keys_in_flood": keys_in_flood,
                     "key_wl": dist_dict(key_wl_ms),
@@ -1036,7 +1079,7 @@ def measure_flood(
                 print(
                     f"  [flood-{panes}p/{frontend} run {idx+1}/{runs}] "
                     f"{mb_per_s:.1f} MB/s ({klines_per_s:.0f} kL/s, e2e={e2e_s:.2f}s, prod={prod_s:.2f}s) "
-                    f"cpu={cpu_s:.2f}s ({cpu_pct:.0f}%) "
+                    f"cpu={cpu_s:.2f}s ({cpu_pct:.0f}%) peak_pss={peak_pss_mib:.1f}MiB "
                     f"app_keys={app_keys_before_done} wl_keys={len(key_wl_ms)}/{keys_in_flood} "
                     f"key_p50={entry['key_wl'].get('p50', math.nan):.1f}ms commits={len(flood_commits)}",
                     file=sys.stderr,
@@ -1046,6 +1089,230 @@ def measure_flood(
                 "runs": per_run,
                 "pooled_key_wl": dist_dict(pooled_key_wl),
                 "pooled_key_metrics_log": dist_dict(pooled_key_mlog) if frontend == "desktop" else None,
+                "pooled_pacing": dist_dict(pooled_deltas),
+            }
+    return out
+
+
+# ─── Metric 4b: Focused pane echo beside 3 and 15 flooding panes ─────────────
+
+def measure_flood_echo(
+    sway: HeadlessSway, bench_bin: Path, runs: int, total_lines: int
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for panes in (4, 16):
+        flood_panes = panes - 1
+        per_pane_lines = max(1000, total_lines // flood_panes)
+        pane_key = f"1+{flood_panes}"
+        out[pane_key] = {}
+        for frontend in ("desktop", "ghostty"):
+            per_run = []
+            pooled_key_to_echo: list[float] = []
+            pooled_key_to_commit: list[float] = []
+            pooled_echo_to_commit: list[float] = []
+            pooled_deltas: list[float] = []
+            for idx in range(runs):
+                rep_dir = sway.tmp / f"flood_echo_{panes}_{frontend}_{idx}"
+                shutil.rmtree(rep_dir, ignore_errors=True)
+                rep_dir.mkdir(parents=True, exist_ok=True)
+                err_path = sway.tmp / f"flood_echo_{panes}_{frontend}_{idx}.wl"
+                metrics_path = (
+                    sway.tmp / f"flood_echo_{panes}_{frontend}_{idx}.metrics"
+                    if frontend == "desktop"
+                    else None
+                )
+                if metrics_path:
+                    metrics_path.unlink(missing_ok=True)
+
+                trigger_path = rep_dir / "go"
+                ready_path = rep_dir / "pane-0-ready.txt"
+                cmd = build_command(
+                    frontend,
+                    bench_bin,
+                    "panes",
+                    extra_args=[
+                        "--panes",
+                        str(panes),
+                        "--flood",
+                        "--focus-echo",
+                        "--flood-lines",
+                        str(per_pane_lines),
+                        "--flood-trigger",
+                        str(trigger_path),
+                        "--flood-report-dir",
+                        str(rep_dir),
+                    ],
+                    metrics_path=metrics_path,
+                )
+                proc, err_fp, t_spawn = spawn_app(
+                    cmd, sway.client_env(frontend, wayland_debug=True), err_path
+                )
+                wt_proc = None
+                try:
+                    sway.wait_for_window(proc.pid)
+                    ready_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < ready_deadline and not ready_path.is_file():
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.02)
+                    # Give flooding pane PTYs a moment to reach trigger wait too.
+                    time.sleep(0.4)
+                    snap0 = snapshot_tree_cpu_wakeups(
+                        proc.pid, exclude_substrs=("--pane-flood", "--pane-echo")
+                    )
+                    host_app_pids = snap0["pids"]
+                    peak_pss_mib = sample_pids_pss_mib(host_app_pids)
+                    last_pss_sample = time.monotonic()
+                    mono0 = time.monotonic()
+                    trigger_path.write_text("go\n")
+
+                    time.sleep(0.15)
+                    wt_proc = send_wtype_keys(sway, 40, delay_ms=40, start_delay_ms=50)
+
+                    deadline = time.monotonic() + 60.0
+                    ui_done_path = rep_dir / "ui-done.txt"
+                    while time.monotonic() < deadline and not ui_done_path.is_file():
+                        if proc.poll() is not None:
+                            break
+                        now_m = time.monotonic()
+                        if now_m - last_pss_sample >= 0.08:
+                            peak_pss_mib = max(peak_pss_mib, sample_pids_pss_mib(host_app_pids))
+                            last_pss_sample = now_m
+                        time.sleep(0.02)
+                    peak_pss_mib = max(peak_pss_mib, sample_pids_pss_mib(host_app_pids))
+                    snap1 = snapshot_tree_cpu_wakeups(
+                        proc.pid, exclude_substrs=("--pane-flood", "--pane-echo")
+                    )
+                    wall_s = max(0.001, time.monotonic() - mono0)
+                    if wt_proc.poll() is None:
+                        try:
+                            wt_proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            wt_proc.terminate()
+                    time.sleep(0.15)
+                finally:
+                    if wt_proc is not None and wt_proc.poll() is None:
+                        wt_proc.terminate()
+                    terminate_tree(proc)
+                    err_fp.close()
+                time.sleep(0.1)
+
+                total_bytes = 0
+                lines_written = 0
+                starts: list[int] = []
+                ends: list[int] = []
+                for pfile in sorted(rep_dir.glob("pane-*.txt")):
+                    if pfile.name in {"pane-0-ready.txt", "pane-0-echo.txt"}:
+                        continue
+                    kv = dict(tok.split("=", 1) for tok in pfile.read_text().strip().split())
+                    total_bytes += int(kv["bytes"])
+                    lines_written += int(kv["lines"])
+                    starts.append(int(kv["start_unix_us"]))
+                    ends.append(int(kv["end_unix_us"]))
+
+                ui_done_us = None
+                if (rep_dir / "ui-done.txt").is_file():
+                    ukv = dict(
+                        tok.split("=", 1)
+                        for tok in (rep_dir / "ui-done.txt").read_text().strip().split()
+                    )
+                    ui_done_us = int(ukv["ui_done_unix_us"])
+
+                if starts and ui_done_us is not None:
+                    flood_start_s = min(starts) / 1_000_000.0
+                    flood_end_s = ui_done_us / 1_000_000.0
+                    e2e_s = max(0.001, flood_end_s - flood_start_s)
+                    prod_s = max(0.001, (max(ends) - min(starts)) / 1_000_000.0)
+                    mb_per_s = (total_bytes / 1_000_000.0) / e2e_s
+                    klines_per_s = (lines_written / 1000.0) / e2e_s
+                else:
+                    flood_start_s = t_spawn
+                    flood_end_s = time.time()
+                    e2e_s = math.nan
+                    prod_s = math.nan
+                    mb_per_s = math.nan
+                    klines_per_s = math.nan
+
+                echo_ts: list[float] = []
+                echo_path = rep_dir / "pane-0-echo.txt"
+                if echo_path.is_file():
+                    for ln in echo_path.read_text().splitlines():
+                        parts = ln.split()
+                        if len(parts) == 3:
+                            echo_ts.append(int(parts[2]) / 1_000_000.0)
+
+                trace = parse_wayland_trace(err_path, ref_utc_epoch=t_spawn)
+                keys_after_start = [k for k in trace["key_presses"] if k >= flood_start_s]
+                keys_in_flood = sum(1 for k in keys_after_start if k <= flood_end_s)
+                echoed_in_flood = sum(1 for e in echo_ts if flood_start_s <= e <= flood_end_s)
+
+                key_to_echo_ms: list[float] = []
+                key_to_commit_ms: list[float] = []
+                echo_to_commit_ms: list[float] = []
+                commits = trace["commits"]
+                for k_ts, e_ts in zip(keys_after_start, echo_ts):
+                    if k_ts > flood_end_s:
+                        break
+                    if e_ts >= k_ts:
+                        key_to_echo_ms.append((e_ts - k_ts) * 1000.0)
+                        c_idx = bisect.bisect_left(commits, e_ts)
+                        if c_idx < len(commits):
+                            c_ts = commits[c_idx]
+                            key_to_commit_ms.append((c_ts - k_ts) * 1000.0)
+                            echo_to_commit_ms.append((c_ts - e_ts) * 1000.0)
+
+                pooled_key_to_echo.extend(key_to_echo_ms)
+                pooled_key_to_commit.extend(key_to_commit_ms)
+                pooled_echo_to_commit.extend(echo_to_commit_ms)
+
+                flood_commits = [c for c in commits if flood_start_s <= c <= flood_end_s]
+                deltas = [
+                    (flood_commits[i] - flood_commits[i - 1]) * 1000.0
+                    for i in range(1, len(flood_commits))
+                ]
+                pooled_deltas.extend(deltas)
+
+                cpu_s = max(0.0, snap1["cpu_s"] - snap0["cpu_s"])
+                cpu_pct = (cpu_s / e2e_s * 100.0) if not math.isnan(e2e_s) else (cpu_s / wall_s * 100.0)
+
+                entry: dict[str, Any] = {
+                    "run": idx + 1,
+                    "flood_panes_reported": len(starts),
+                    "total_bytes": total_bytes,
+                    "total_lines": lines_written,
+                    "prod_s": prod_s,
+                    "e2e_s": e2e_s,
+                    "mb_per_s": mb_per_s,
+                    "klines_per_s": klines_per_s,
+                    "cpu_s": cpu_s,
+                    "cpu_pct_of_e2e": cpu_pct,
+                    "peak_pss_mib": peak_pss_mib,
+                    "keys_in_flood": keys_in_flood,
+                    "echoed_in_flood": echoed_in_flood,
+                    "echoed_total": len(echo_ts),
+                    "key_to_echo_ms": dist_dict(key_to_echo_ms),
+                    "key_to_echo_commit_ms": dist_dict(key_to_commit_ms),
+                    "echo_to_commit_ms": dist_dict(echo_to_commit_ms),
+                    "commits_in_flood": len(flood_commits),
+                    "pacing": dist_dict(deltas),
+                }
+                per_run.append(entry)
+                print(
+                    f"  [flood-echo-{pane_key}/{frontend} run {idx+1}/{runs}] "
+                    f"{mb_per_s:.1f} MB/s e2e={e2e_s:.2f}s peak_pss={peak_pss_mib:.1f}MiB "
+                    f"echoed={echoed_in_flood}/{keys_in_flood} (tot={len(echo_ts)}) "
+                    f"key->echo={entry['key_to_echo_ms'].get('p50', math.nan):.1f}ms "
+                    f"key->commit={entry['key_to_echo_commit_ms'].get('p50', math.nan):.1f}/"
+                    f"{entry['key_to_echo_commit_ms'].get('p99', math.nan):.1f}ms "
+                    f"commits={len(flood_commits)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            out[pane_key][frontend] = {
+                "runs": per_run,
+                "pooled_key_to_echo_ms": dist_dict(pooled_key_to_echo),
+                "pooled_key_to_echo_commit_ms": dist_dict(pooled_key_to_commit),
+                "pooled_echo_to_commit_ms": dist_dict(pooled_echo_to_commit),
                 "pooled_pacing": dist_dict(pooled_deltas),
             }
     return out
@@ -1316,6 +1583,21 @@ def render_report(
         "",
     ]
 
+    if "load_log" in results and results["load_log"]:
+        lines.extend([
+            "## Machine load log (start & end of every set)",
+            "",
+            "| Set | Phase | Time | Loadavg (1m / 5m / 15m) | `cargo`/`rustc` procs |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for row in results["load_log"]:
+            procs = ", ".join(row["build_procs"]) if row["build_procs"] else "none"
+            lines.append(
+                f"| `{row['set']}` | {row['phase']} | {row['utc']} | "
+                f"{row['load1']:.2f} / {row['load5']:.2f} / {row['load15']:.2f} | {procs} |"
+            )
+        lines.append("")
+
     if "input" in results:
         r = results["input"]
         d_wl_p50 = [x["wl"].get("p50", math.nan) for x in r["desktop"]["runs"]]
@@ -1398,8 +1680,8 @@ def render_report(
             "",
             f"Workload: `gate_b_bench --mode panes --flood` with {args.flood_total_lines:,} total colored ANSI lines (~{args.flood_total_lines * 76 / 1_000_000:.1f} MB) split evenly across panes. Throughput is end-to-end (first pane start to UI-thread completion of all panes). CPU sums host + app processes (excluding `--pane-flood` generators).",
             "",
-            "| Panes | Target | Throughput MB/s (spread) | k lines/s (spread) | Host+App CPU s (spread) | App keys handled / 40 (med) | WL key->commit p50 / p99 (pooled) | Flood commits / run (med) & pacing p50 / p95 / p99 / max |",
-            "| ---: | --- | --- | --- | --- | ---: | --- | --- |",
+            "| Panes | Target | Throughput MB/s (spread) | k lines/s (spread) | Host+App CPU s (spread) | Peak Host+App PSS (spread) | App keys handled / 40 (med) | WL key->commit p50 / p99 (pooled) | Flood commits / run (med) & pacing p50 / p95 / p99 / max |",
+            "| ---: | --- | --- | --- | --- | --- | ---: | --- | --- |",
         ])
         for panes in ("1", "4", "16"):
             if panes not in r:
@@ -1409,6 +1691,7 @@ def render_report(
                 mbps = [x["mb_per_s"] for x in runs_data]
                 klps = [x["klines_per_s"] for x in runs_data]
                 cpus = [x["cpu_s"] for x in runs_data]
+                psss = [x.get("peak_pss_mib", math.nan) for x in runs_data]
                 akeys = [float(x["app_keys_during_flood"]) for x in runs_data]
                 cnums = [float(x["commits_in_flood"]) for x in runs_data]
                 kw = r[panes][key]["pooled_key_wl"]
@@ -1425,7 +1708,41 @@ def render_report(
                 )
                 lines.append(
                     f"| {panes} | {label} | {fmt_med_spread(mbps, 'MB/s', 1)} | {fmt_med_spread(klps, 'kL/s', 0)} | "
-                    f"{fmt_med_spread(cpus, 's', 2)} | {statistics.median(akeys):.0f} | {key_str} | {pac_str} |"
+                    f"{fmt_med_spread(cpus, 's', 2)} | {fmt_med_spread(psss, 'MiB', 1)} | {statistics.median(akeys):.0f} | {key_str} | {pac_str} |"
+                )
+        lines.append("")
+
+    if "flood_echo" in results:
+        r = results["flood_echo"]
+        lines.extend([
+            "### 4b. Focused pane echo beside 3 and 15 flooding panes",
+            "",
+            f"Workload: `gate_b_bench --mode panes --flood --focus-echo` (pane 0 focused raw echo child; 3 or 15 sibling panes flood {args.flood_total_lines:,} total colored ANSI lines). 40 keys injected via `wtype -d 40` during the flood. `key->echo` measures `wl_keyboard.key` to echo child write/flush; `key->echo commit` measures `wl_keyboard.key` to the first `wl_surface.commit()` at or after the echo write.",
+            "",
+            "| Layout (echo+flood) | Target | Throughput MB/s (spread) | Peak Host+App PSS (spread) | Echoed in flood / keys (med) | `key->echo` p50 / p99 | `key->echo commit` p50 / p99 | `echo->commit` p50 / p99 | Flood commits / run (med) |",
+            "| --- | --- | --- | --- | ---: | --- | --- | --- | ---: |",
+        ])
+        for layout in ("1+3", "1+15"):
+            if layout not in r:
+                continue
+            for label, key in (("Desktop", "desktop"), ("Ghostty + app", "ghostty")):
+                runs_data = r[layout][key]["runs"]
+                mbps = [x["mb_per_s"] for x in runs_data]
+                psss = [x.get("peak_pss_mib", math.nan) for x in runs_data]
+                echoed = statistics.median(x["echoed_in_flood"] for x in runs_data)
+                ksent = statistics.median(x["keys_in_flood"] for x in runs_data)
+                cnums = statistics.median(x["commits_in_flood"] for x in runs_data)
+                k2e = r[layout][key]["pooled_key_to_echo_ms"]
+                k2c = r[layout][key]["pooled_key_to_echo_commit_ms"]
+                e2c = r[layout][key]["pooled_echo_to_commit_ms"]
+                fmt_d = lambda d: (
+                    f"n={d.get('count', 0)}: {d.get('p50', math.nan):.1f} / {d.get('p99', math.nan):.1f} ms"
+                    if d.get("count", 0) > 0
+                    else "n=0"
+                )
+                lines.append(
+                    f"| {layout} | {label} | {fmt_med_spread(mbps, 'MB/s', 1)} | {fmt_med_spread(psss, 'MiB', 1)} | "
+                    f"{echoed:.0f} / {ksent:.0f} | {fmt_d(k2e)} | {fmt_d(k2c)} | {fmt_d(e2c)} | {cnums:.0f} |"
                 )
         lines.append("")
 
@@ -1528,7 +1845,7 @@ def main() -> int:
         print(f"missing binary: {bench_bin}", file=sys.stderr)
         return 1
 
-    all_metrics = ["input", "pacing", "idle", "flood", "resize", "memory", "cold"]
+    all_metrics = ["input", "pacing", "idle", "flood", "flood_echo", "resize", "memory", "cold"]
     selected = all_metrics if args.metrics == "all" else [m.strip() for m in args.metrics.split(",") if m.strip()]
     unknown = [m for m in selected if m not in all_metrics]
     if unknown:
@@ -1537,33 +1854,69 @@ def main() -> int:
 
     tmp = Path(tempfile.mkdtemp(prefix="tui-lipan-gate-b."))
     sway = HeadlessSway(tmp, args.scale)
-    results: dict[str, Any] = {}
+    results: dict[str, Any] = {"load_log": []}
+
+    def run_set(name: str, header: str, fn: Any) -> Any:
+        s0 = sample_load()
+        results["load_log"].append({"set": name, "phase": "start", **s0})
+        print(
+            f"== {header} == [load start: {s0['load1']:.2f} {s0['load5']:.2f} {s0['load15']:.2f}, builds={s0['build_procs'] or 'none'}]",
+            file=sys.stderr,
+            flush=True,
+        )
+        if s0["build_procs"]:
+            raise RuntimeError(f"Aborting before '{name}': active build processes detected: {s0['build_procs']}")
+        if name not in {"flood_echo"} and s0["load1"] > 3.0:
+            raise RuntimeError(f"Aborting before '{name}': host load1={s0['load1']:.2f} > 3.0 (machine not quiet)")
+        val = fn()
+        s1 = sample_load()
+        results["load_log"].append({"set": name, "phase": "end", **s1})
+        print(
+            f"   [{name} end: load {s1['load1']:.2f} {s1['load5']:.2f} {s1['load15']:.2f}, builds={s1['build_procs'] or 'none'}]",
+            file=sys.stderr,
+            flush=True,
+        )
+        if s1["build_procs"]:
+            raise RuntimeError(f"Aborting after '{name}': active build processes detected: {s1['build_procs']}")
+        return val
+
     try:
         sway.start()
         meta = collect_metadata(repo_root, args.scale, sway.sway_env)
         print(f"Headless sway ready ({meta['display']}); running {selected} x {args.runs} runs...", file=sys.stderr, flush=True)
 
         if "cold" in selected:
-            print("== 7. Cold start ==", file=sys.stderr, flush=True)
-            results["cold"] = measure_cold(sway, bench_bin, args.runs, keep_display=args.keep_display)
+            results["cold"] = run_set(
+                "cold", "7. Cold start", lambda: measure_cold(sway, bench_bin, args.runs, keep_display=args.keep_display)
+            )
         if "input" in selected:
-            print("== 1. Input to queue-present ==", file=sys.stderr, flush=True)
-            results["input"] = measure_input(sway, bench_bin, args.runs, args.keys)
+            results["input"] = run_set(
+                "input", "1. Input to queue-present", lambda: measure_input(sway, bench_bin, args.runs, args.keys)
+            )
         if "pacing" in selected:
-            print("== 2. Frame pacing (animation) ==", file=sys.stderr, flush=True)
-            results["pacing"] = measure_pacing_anim(sway, bench_bin, args.runs, args.anim_seconds)
+            results["pacing"] = run_set(
+                "pacing", "2. Frame pacing (animation)", lambda: measure_pacing_anim(sway, bench_bin, args.runs, args.anim_seconds)
+            )
         if "resize" in selected:
-            print("== 5. Rapid resize storm ==", file=sys.stderr, flush=True)
-            results["resize"] = measure_resize(sway, bench_bin, args.runs)
+            results["resize"] = run_set(
+                "resize", "5. Rapid resize storm", lambda: measure_resize(sway, bench_bin, args.runs)
+            )
         if "memory" in selected:
-            print("== 6. Memory (PSS) ==", file=sys.stderr, flush=True)
-            results["memory"] = measure_memory(sway, bench_bin, args.runs)
-        if "flood" in selected:
-            print("== 4. Output flood (1, 4, 16 panes) ==", file=sys.stderr, flush=True)
-            results["flood"] = measure_flood(sway, bench_bin, args.runs, args.flood_total_lines)
+            results["memory"] = run_set(
+                "memory", "6. Memory (PSS)", lambda: measure_memory(sway, bench_bin, args.runs)
+            )
         if "idle" in selected:
-            print(f"== 3. Idle ({args.idle_seconds:.0f}s settled) ==", file=sys.stderr, flush=True)
-            results["idle"] = measure_idle(sway, bench_bin, args.runs, args.idle_seconds)
+            results["idle"] = run_set(
+                "idle", f"3. Idle ({args.idle_seconds:.0f}s settled)", lambda: measure_idle(sway, bench_bin, args.runs, args.idle_seconds)
+            )
+        if "flood" in selected:
+            results["flood"] = run_set(
+                "flood", "4. Output flood (1, 4, 16 panes)", lambda: measure_flood(sway, bench_bin, args.runs, args.flood_total_lines)
+            )
+        if "flood_echo" in selected:
+            results["flood_echo"] = run_set(
+                "flood_echo", "4b. Focused pane echo beside 3 and 15 flooding panes", lambda: measure_flood_echo(sway, bench_bin, args.runs, args.flood_total_lines)
+            )
     finally:
         sway.stop()
         shutil.rmtree(tmp, ignore_errors=True)
