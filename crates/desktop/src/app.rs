@@ -756,6 +756,19 @@ struct DesktopApp<C: Component> {
 }
 
 impl<C: Component + 'static> DesktopApp<C> {
+    fn sync_accessibility(
+        hosted: &HostedApp<C>,
+        window: &mut WindowServices<'_>,
+        cell_pixels: [u32; 2],
+        frame_pulled: bool,
+    ) {
+        if window.accessibility_active()
+            && (frame_pulled || window.accessibility_needs_initial_tree())
+        {
+            window.update_accessibility(&hosted.semantics(), cell_pixels);
+        }
+    }
+
     fn effective_color_scheme(&self) -> Option<ColorScheme> {
         self.options.theme.or(self.system_color_scheme)
     }
@@ -1041,6 +1054,7 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
         if let Some(bridge) = &self.bridge {
             bridge.flush(&mut update.window, self.cell_pixels);
         }
+        Self::sync_accessibility(hosted, &mut update.window, self.cell_pixels, false);
 
         if let Some(deadline) = self.capture_deadline
             && !self.capture_done
@@ -1115,6 +1129,7 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
         };
         let bridge = self.bridge.as_ref();
         let cell_pixels = self.cell_pixels;
+        let mut pulled_frame = false;
         let step = self.presentation.draw(
             hosted,
             &mut self.scene,
@@ -1123,11 +1138,13 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             exposed,
             before_present,
             || {
+                pulled_frame = true;
                 if let Some(bridge) = bridge {
                     bridge.flush(window, cell_pixels);
                 }
             },
         )?;
+        Self::sync_accessibility(hosted, window, cell_pixels, pulled_frame);
 
         match step {
             PresentationStep::Presented { continue_update } => {
