@@ -395,7 +395,7 @@ fn generate_runner_crate(
         .join(", ");
 
     let example_source = fs::read_to_string(example_path).unwrap_or_default();
-    let needs_image = example_source.contains("use image::");
+    let needs_image = example_source.contains("image::");
     let needs_base64 = example_source.contains("use base64::");
 
     let mut extra_deps = String::new();
@@ -589,7 +589,7 @@ fn generate_batch_runner_crate(
             }
         }
         let src = fs::read_to_string(path).unwrap_or_default();
-        needs_image |= src.contains("use image::");
+        needs_image |= src.contains("image::");
         needs_base64 |= src.contains("use base64::");
         let _ = writeln!(
             bins,
