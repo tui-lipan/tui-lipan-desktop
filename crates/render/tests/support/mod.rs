@@ -11,7 +11,8 @@ use std::{env, fs, ops::Range, path::Path, rc::Rc};
 use tui_lipan_desktop_render::{
     AdapterChoice, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph,
     Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Pixels,
-    Renderer, Rgba, Row, Scene, Surface, SurfaceId,
+    Recolor, RecolorId, RecolorSource, RecolorTable, Renderer, Rgba, Row, Scene, Surface,
+    SurfaceId,
 };
 use tui_lipan_desktop_text::{
     FaceStyle, FontConfig, Fonts, LogicalPx, PixelOffset, PixelRect, PixelSize, ScaleFactor,
@@ -131,6 +132,7 @@ pub(crate) fn scene(fonts: &Fonts, columns: u32, rows: u32, background: Rgba) ->
         surfaces: Vec::new(),
         cursor: None,
         images: Vec::new(),
+        recolors: Vec::new(),
     }
 }
 
@@ -189,6 +191,44 @@ pub(crate) fn add_image(scene: &mut Scene, id: u64, revision: u64, picture: Pict
     });
 }
 
+/// A recolor's table, held in memory.
+pub(crate) enum Table {
+    Channels(Box<[[u8; 256]; 3]>),
+    Cube { levels: usize, colors: Vec<[u8; 3]> },
+}
+
+impl RecolorSource for Table {
+    fn table(&self) -> RecolorTable<'_> {
+        match self {
+            Self::Channels(channels) => RecolorTable::Channels(channels),
+            Self::Cube { levels, colors } => RecolorTable::Cube {
+                levels: *levels,
+                colors,
+            },
+        }
+    }
+}
+
+/// Channels that each become `channel(value)`.
+pub(crate) fn channels(channel: impl Fn(usize, u8) -> u8) -> Table {
+    let mut tables = Box::new([[0; 256]; 3]);
+    for (index, table) in tables.iter_mut().enumerate() {
+        for value in 0..=255u8 {
+            table[usize::from(value)] = channel(index, value);
+        }
+    }
+    Table::Channels(tables)
+}
+
+/// Adds `table` to the scene's recolors as `id`, replacing what it had as `id`.
+pub(crate) fn add_recolor(scene: &mut Scene, id: u64, table: Table) {
+    scene.recolors.retain(|recolor| recolor.id != RecolorId(id));
+    scene.recolors.push(Recolor {
+        id: RecolorId(id),
+        source: Rc::new(table),
+    });
+}
+
 pub(crate) fn rect(x: i32, y: i32, width: u32, height: u32) -> PixelRect {
     PixelRect {
         origin: PixelOffset { x, y },
@@ -211,6 +251,7 @@ pub(crate) fn place(
         dest,
         visible: vec![dest],
         plane,
+        recolored: Vec::new(),
     });
 }
 

@@ -23,7 +23,10 @@ graphics protocol.
 - Transparency is blended in linear light, as Ghostty does.
 - An image drawn at its own size shows pixel for pixel. Scaled up, it is interpolated between its
   pixels; scaled down, each window pixel is the average of the part of the image it covers.
-- An overlay's backdrop (dim, tint) recolors the images under it as it recolors the cells.
+- What is drawn over an image recolors it as it recolors the cells there: an overlay's backdrop
+  (dim, tint, elevate), an effect scope, a fading layer. The GPU applies it, so a modal opening over
+  a video costs nothing per frame, and the image is not uploaded again. Colors that only elevate,
+  monochrome or palette effects mix are looked up at 64 levels a channel, at most two values off.
 - An animation or a video in a pane redraws only the image. A window with still images draws nothing.
 
 ## Memory

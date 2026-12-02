@@ -13,11 +13,11 @@ pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_arra
 ];
 
 /// Bytes of one encoded [`ImageQuad`].
-pub(crate) const IMAGE_STRIDE: u64 = 48;
+pub(crate) const IMAGE_STRIDE: u64 = 56;
 
 /// Vertex attributes of an encoded [`ImageQuad`].
-pub(crate) const IMAGE_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Sint32x4, 1 => Sint32x4, 2 => Float32x4];
+pub(crate) const IMAGE_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Sint32x4, 1 => Sint32x4, 2 => Float32x4, 3 => Uint32x2];
 
 /// Part of an image: `source`, in texels, scaled to `dest`, drawn where it lies in `area`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +25,7 @@ pub(crate) struct ImageQuad {
     pub(crate) area: Area,
     pub(crate) dest: Area,
     pub(crate) source: [f32; 4],
+    pub(crate) recolor: crate::recolors::Lookup,
 }
 
 impl ImageQuad {
@@ -46,6 +47,9 @@ impl ImageQuad {
             out.extend_from_slice(&value.to_ne_bytes());
         }
         for value in self.source {
+            out.extend_from_slice(&value.to_ne_bytes());
+        }
+        for value in self.recolor {
             out.extend_from_slice(&value.to_ne_bytes());
         }
     }

@@ -58,6 +58,36 @@ impl Area {
         }
     }
 
+    /// What of this area lies outside `other`: up to four areas that do not overlap.
+    pub(crate) fn minus(self, other: Self) -> impl Iterator<Item = Self> {
+        let cut = self.intersect(other);
+        let pieces = if cut.is_empty() {
+            [self, Self::default(), Self::default(), Self::default()]
+        } else {
+            [
+                Self {
+                    bottom: cut.top,
+                    ..self
+                },
+                Self {
+                    top: cut.bottom,
+                    ..self
+                },
+                Self {
+                    left: self.left,
+                    right: cut.left,
+                    ..cut
+                },
+                Self {
+                    left: cut.right,
+                    right: self.right,
+                    ..cut
+                },
+            ]
+        };
+        pieces.into_iter().filter(|piece| !piece.is_empty())
+    }
+
     pub(crate) fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }

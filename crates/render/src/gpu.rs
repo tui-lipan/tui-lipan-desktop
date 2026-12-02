@@ -11,6 +11,7 @@ use crate::{
     error::RenderError,
     glyphs::{Budget, Glyphs},
     quads::{ATTRIBUTES, IMAGE_ATTRIBUTES, IMAGE_STRIDE, STRIDE},
+    recolors::Recolors,
     scene::ImageId,
     textures::{self, Textures},
 };
@@ -295,6 +296,7 @@ pub(crate) struct Gpu {
     pub(crate) queue: wgpu::Queue,
     pub(crate) glyphs: Glyphs,
     pub(crate) textures: Textures,
+    pub(crate) recolors: Recolors,
     pub(crate) target: Option<Target>,
     faults: SharedFaults,
     pipelines: Pipelines,
@@ -398,7 +400,8 @@ impl Gpu {
             lock(&seen).lost = Some(format!("{reason:?}: {message}"));
         });
 
-        let pipelines = Pipelines::new(&device);
+        let recolors = Recolors::new(&device);
+        let pipelines = Pipelines::new(&device, recolors.layout());
         let frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
             size: 16,
@@ -416,6 +419,7 @@ impl Gpu {
             queue,
             glyphs,
             textures,
+            recolors,
             target: None,
             faults,
             pipelines,
@@ -500,10 +504,11 @@ impl Gpu {
         self.glyphs.begin();
     }
 
-    /// Uploads the images a scene shows and lacks textures for.
+    /// Uploads the images and recolor tables a scene shows and lacks.
     pub(crate) fn prepare_images(&mut self, scene: &crate::scene::Scene) {
         let layout = &self.pipelines.texture_layout;
         (self.textures).prepare(&self.device, &self.queue, layout, scene);
+        (self.recolors).prepare(&self.device, &self.queue, scene);
     }
 
     /// Draws a batch. Later batches of the same frame draw over it.
@@ -574,6 +579,7 @@ impl Gpu {
                         };
                         commands.set_pipeline(images);
                         commands.set_bind_group(1, &texture.bindings, &[]);
+                        commands.set_bind_group(2, &self.recolors.bindings, &[]);
                         commands.set_vertex_buffer(0, self.image_quads.slice(..));
                     }
                     (Draw::Composite, None) => continue,
@@ -607,25 +613,9 @@ impl Gpu {
 }
 
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, recolors: &wgpu::BindGroupLayout) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("frame"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                texture_entry(1, wgpu::TextureViewDimension::D2Array),
-                texture_entry(2, wgpu::TextureViewDimension::D2Array),
-            ],
-        });
+        let frame_layout = frame_layout(device);
         let texture_layout = texture_layout(device);
         let cells_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cells"),
@@ -635,6 +625,11 @@ impl Pipelines {
         let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("composite"),
             bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let images_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("images"),
+            bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout), Some(recolors)],
             immediate_size: 0,
         });
         let image_module = device.create_shader_module(wgpu::include_wgsl!("images.wgsl"));
@@ -691,14 +686,14 @@ impl Pipelines {
             image_target: pipeline(
                 &image_module,
                 &images,
-                &composite_layout,
+                &images_layout,
                 "fragment",
                 TARGET_FORMAT,
             ),
             image_layer: pipeline(
                 &image_module,
                 &images,
-                &composite_layout,
+                &images_layout,
                 "fragment",
                 LAYER_FORMAT,
             ),
@@ -867,6 +862,27 @@ fn texture_entry(
         },
         count: None,
     }
+}
+
+/// The frame's size and the glyph atlases, which every pipeline reads.
+fn frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            texture_entry(1, wgpu::TextureViewDimension::D2Array),
+            texture_entry(2, wgpu::TextureViewDimension::D2Array),
+        ],
+    })
 }
 
 fn texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {

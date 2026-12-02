@@ -49,6 +49,11 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 - Texels are premultiplied in linear light before any filtering, in the shader: transparent texels
   lend no color, and nothing outside the source rectangle bleeds in. Minified images average the
   pixel's footprint on a mip level (box filter); magnified ones are bilinear.
+- Recolors (backdrops, effect scopes over images) come from tui-lipan as tables, not pixels.
+  `recolors.rs` lays every table the scene applies out in one `Rgba8Uint` texture, 256 colors a
+  row (WebGL2 limits allow no storage buffers); image quads are split by recolor area and carry
+  the table's row and kind. The shader recolors each texel before filtering; on a mip level that is
+  the texel average, not exact past halving.
 - Memory is bounded in `textures.rs`: shown images are never evicted, hidden ones go by last use
   past the budget, and one image over its limit is scaled down on the CPU. `docs/graphics.md`
   states the limits.
