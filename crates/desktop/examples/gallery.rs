@@ -55,30 +55,6 @@ const NON_RUNNABLE: &[(&str, &str)] = &[
 /// Examples that run, with caveats worth noting in `--list`.
 const RUNNABLE_NOTES: &[(&str, &str)] = &[
     (
-        "image",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "image_backdrop",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "image_modes",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "messenger",
-        "runs layout/text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "terminal_images",
-        "runs embedded PTY text; retained images are milestone 5 and left undrawn",
-    ),
-    (
-        "terminal_patch_layers",
-        "runs embedded PTY text; retained images are milestone 5 and left undrawn",
-    ),
-    (
         "inline",
         "runs fullscreen in the window (inline scrollback / exit_view only applies in a TTY)",
     ),
@@ -395,7 +371,7 @@ fn generate_runner_crate(
         .join(", ");
 
     let example_source = fs::read_to_string(example_path).unwrap_or_default();
-    let needs_image = example_source.contains("use image::");
+    let needs_image = example_source.contains("image::");
     let needs_base64 = example_source.contains("use base64::");
 
     let mut extra_deps = String::new();
@@ -589,7 +565,7 @@ fn generate_batch_runner_crate(
             }
         }
         let src = fs::read_to_string(path).unwrap_or_default();
-        needs_image |= src.contains("use image::");
+        needs_image |= src.contains("image::");
         needs_base64 |= src.contains("use base64::");
         let _ = writeln!(
             bins,

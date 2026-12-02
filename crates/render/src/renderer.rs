@@ -164,6 +164,7 @@ impl Renderer {
             self.tracker.reset();
         }
         gpu.begin_frame(scene.size, &scene.metrics);
+        gpu.prepare_images(scene);
         let glyphs = &mut gpu.glyphs;
         let region = self
             .tracker
@@ -249,10 +250,11 @@ mod support;
 mod tests {
     use tui_lipan_desktop_text::FaceStyle;
 
-    use super::support::{Line, add, draw, fonts, renderer, rgb, scene};
+    use super::support::{Line, add, add_image, draw, fonts, picture, rect, renderer, rgb, scene};
     use crate::{
         glyphs::{Budget, Glyphs},
-        scene::Damage,
+        scene::{Damage, ImageId, ImagePlacement, ImagePlane},
+        textures::{self, Textures},
     };
 
     #[test]
@@ -301,5 +303,48 @@ mod tests {
         };
         gpu.glyphs = Glyphs::new(&gpu.device, budget);
         assert!(draw(&mut tight, &mut fonts, &scene) == expected);
+    }
+
+    /// Textures no surface shows go, least recently shown first, once they take more than the
+    /// budget; those shown stay whatever they take. An image over the limit is scaled down.
+    #[test]
+    fn hidden_images_go_past_the_budget() {
+        let mut fonts = fonts(1.0);
+        let mut scene = scene(&fonts, 10, 4, rgb(0x0018_1825));
+        add(&mut scene, 1, (0.0, 0.0), 10, Vec::new());
+        for id in 1..=3 {
+            add_image(&mut scene, id, 0, picture(32, 32, |_, _| [9, 9, 9, 255]));
+        }
+        add_image(&mut scene, 4, 0, picture(128, 128, |_, _| [9, 9, 9, 255]));
+        let mut renderer = renderer();
+        let gpu = &mut renderer.live.as_mut().expect("live").gpu;
+        let small = 32 * 32 * 4;
+        let budget = textures::Budget {
+            kept: 2 * small,
+            image: 64 * 64 * 4,
+        };
+        gpu.textures = Textures::new(&gpu.device, budget);
+        let mut show = |ids: &[u64]| {
+            scene.surfaces[0].images = (ids.iter())
+                .map(|id| ImagePlacement {
+                    image: ImageId(*id),
+                    source: rect(0, 0, 32, 32),
+                    dest: rect(0, 0, 32, 32),
+                    visible: vec![rect(0, 0, 32, 32)],
+                    plane: ImagePlane::AboveText,
+                })
+                .collect();
+            draw(&mut renderer, &mut fonts, &scene);
+            let textures = &renderer.live.as_ref().expect("live").gpu.textures;
+            let kept: Vec<u64> = (1..=4)
+                .filter(|id| textures.get(ImageId(*id)).is_some())
+                .collect();
+            (kept, textures.bytes())
+        };
+        assert_eq!(show(&[1, 2, 3]), (vec![1, 2, 3], 3 * small));
+        assert_eq!(show(&[3]), (vec![2, 3], 2 * small));
+        assert_eq!(show(&[2]), (vec![2, 3], 2 * small));
+        assert_eq!(show(&[1]), (vec![1, 2], 2 * small));
+        assert_eq!(show(&[4]), (vec![4], 64 * 64 * 4));
     }
 }

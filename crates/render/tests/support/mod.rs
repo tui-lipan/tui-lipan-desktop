@@ -6,11 +6,12 @@
     reason = "test code, and each test file uses part of it"
 )]
 
-use std::{env, fs, ops::Range, path::Path};
+use std::{env, fs, ops::Range, path::Path, rc::Rc};
 
 use tui_lipan_desktop_render::{
     AdapterChoice, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph,
-    PixelPoint, Pixels, Renderer, Rgba, Row, Scene, Surface, SurfaceId,
+    Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Pixels,
+    Renderer, Rgba, Row, Scene, Surface, SurfaceId,
 };
 use tui_lipan_desktop_text::{
     FaceStyle, FontConfig, Fonts, LogicalPx, PixelOffset, PixelRect, PixelSize, ScaleFactor,
@@ -129,6 +130,7 @@ pub(crate) fn scene(fonts: &Fonts, columns: u32, rows: u32, background: Rgba) ->
         background,
         surfaces: Vec::new(),
         cursor: None,
+        images: Vec::new(),
     }
 }
 
@@ -144,7 +146,71 @@ pub(crate) fn add(scene: &mut Scene, id: u64, at: (f32, f32), columns: u16, line
         opacity: 1.0,
         columns,
         rows: lines.into_iter().map(|line| line.0).collect(),
+        images: Vec::new(),
         damage: Damage::Full,
+    });
+}
+
+/// Pixels held in memory: 8-bit sRGB, straight alpha.
+pub(crate) struct Picture {
+    pub(crate) size: PixelSize,
+    pub(crate) data: Vec<u8>,
+}
+
+impl ImageSource for Picture {
+    fn pixels(&self) -> Option<ImagePixels<'_>> {
+        Some(ImagePixels {
+            size: self.size,
+            stride: self.size.width as usize * 4,
+            data: &self.data,
+        })
+    }
+}
+
+/// A picture whose pixels are `pixel(x, y)`.
+pub(crate) fn picture(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Picture {
+    let data = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| pixel(x, y))
+        .collect();
+    Picture {
+        size: PixelSize { width, height },
+        data,
+    }
+}
+
+/// Adds `picture` to the scene's images as `id` at `revision`, replacing what it had as `id`.
+pub(crate) fn add_image(scene: &mut Scene, id: u64, revision: u64, picture: Picture) {
+    scene.images.retain(|image| image.id != ImageId(id));
+    scene.images.push(Image {
+        id: ImageId(id),
+        revision,
+        source: Rc::new(picture),
+    });
+}
+
+pub(crate) fn rect(x: i32, y: i32, width: u32, height: u32) -> PixelRect {
+    PixelRect {
+        origin: PixelOffset { x, y },
+        size: PixelSize { width, height },
+    }
+}
+
+/// Places all of image `id` into `dest` of the last surface, showing everywhere.
+pub(crate) fn place(
+    scene: &mut Scene,
+    id: u64,
+    source: PixelRect,
+    dest: PixelRect,
+    plane: ImagePlane,
+) {
+    let surface = scene.surfaces.last_mut().expect("a surface");
+    surface.images.push(ImagePlacement {
+        image: ImageId(id),
+        source,
+        dest,
+        visible: vec![dest],
+        plane,
     });
 }
 

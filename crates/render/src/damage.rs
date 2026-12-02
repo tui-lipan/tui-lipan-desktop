@@ -2,13 +2,17 @@
 //!
 //! Damage arrives as rows, but a row's ink reaches outside its cells, so what is tracked is the area
 //! each row actually drew. The damaged pixels are where it drew before and where it draws now.
+//! Images carry no damage: a placement that differs, or whose image has a new revision, damages
+//! where it shows, before and now.
+
+use std::collections::HashMap;
 
 use tui_lipan_desktop_text::{CellMetrics, PixelOffset, PixelSize};
 
 use crate::{
     area::Area,
     layout::{self, Extent},
-    scene::{Cursor, Damage, Glyph, Rgba, Row, Scene, Surface, SurfaceId},
+    scene::{Cursor, Damage, Glyph, ImageId, ImagePlacement, Rgba, Row, Scene, Surface, SurfaceId},
 };
 
 /// Past this many separate areas, one that covers them all is cheaper.
@@ -70,6 +74,41 @@ pub(crate) struct ShownSurface {
     geometry: Geometry,
     /// What each row drew, in window pixels.
     pub(crate) rows: Vec<Area>,
+    images: Vec<ShownImage>,
+}
+
+/// A placement as drawn: with its image's revision, and where it shows in window pixels.
+#[derive(Debug, PartialEq)]
+struct ShownImage {
+    placement: ImagePlacement,
+    revision: Option<u64>,
+    areas: Vec<Area>,
+}
+
+impl ShownImage {
+    fn all(surface: &Surface, bounds: Area, revisions: &HashMap<ImageId, u64>) -> Vec<ShownImage> {
+        let origin = layout::origin(surface);
+        (surface.images.iter())
+            .map(|placement| {
+                let dest = layout::shifted(placement.dest, origin);
+                let areas = (placement.visible.iter())
+                    .map(|visible| layout::shifted(*visible, origin).intersect(dest))
+                    .map(|area| area.intersect(bounds))
+                    .filter(|area| !area.is_empty())
+                    .collect();
+                ShownImage {
+                    placement: placement.clone(),
+                    revision: revisions.get(&placement.image).copied(),
+                    areas,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether it is drawn as `other` is.
+    fn same(&self, other: &Self) -> bool {
+        self.placement == other.placement && self.revision == other.revision
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,62 +165,24 @@ impl Tracker {
             .map(|shown| (shown.surfaces, shown.cursor))
             .unwrap_or_default();
 
+        let revisions: HashMap<ImageId, u64> = (scene.images.iter())
+            .map(|image| (image.id, image.revision))
+            .collect();
         let mut region = Region::default();
         let mut surfaces = Vec::with_capacity(scene.surfaces.len());
         for surface in &scene.surfaces {
-            let geometry = Geometry::of(surface);
-            let bounds = window.intersect(geometry.clip);
-            let mut measure = |index: usize, row: &Row| {
-                layout::row_area(surface, index, row, &scene.metrics, extent).intersect(bounds)
-            };
             let old = old_surfaces
                 .iter()
                 .position(|old| old.id == surface.id)
                 .map(|index| old_surfaces.swap_remove(index));
-            let rows = match old {
-                Some(old) if old.geometry == geometry => {
-                    let mut rows = old.rows;
-                    let mut redraw = |index: usize| {
-                        if let (Some(area), Some(row)) =
-                            (rows.get_mut(index), surface.rows.get(index))
-                        {
-                            region.add(*area);
-                            *area = measure(index, row);
-                            region.add(*area);
-                        }
-                    };
-                    match &surface.damage {
-                        Damage::None => {}
-                        Damage::Rows(changed) => {
-                            for row in changed {
-                                redraw(usize::from(*row));
-                            }
-                        }
-                        Damage::Full => {
-                            for row in 0..surface.rows.len() {
-                                redraw(row);
-                            }
-                        }
-                    }
-                    rows
-                }
-                old => {
-                    let rows: Vec<Area> = (surface.rows.iter().enumerate())
-                        .map(|(index, row)| measure(index, row))
-                        .collect();
-                    let gone = old.into_iter().flat_map(|old| old.rows);
-                    gone.chain(rows.iter().copied())
-                        .for_each(|area| region.add(area));
-                    rows
-                }
+            let seen = Seen {
+                window,
+                metrics: &scene.metrics,
+                revisions: &revisions,
             };
-            surfaces.push(ShownSurface {
-                id: surface.id,
-                geometry,
-                rows,
-            });
+            surfaces.push(seen.surface(&mut region, surface, old, extent));
         }
-        for area in old_surfaces.into_iter().flat_map(|old| old.rows) {
+        for area in old_surfaces.into_iter().flat_map(ShownSurface::areas) {
             region.add(area);
         }
 
@@ -238,6 +239,93 @@ fn add_text_over_changes(region: &mut Region, scene: &Scene, surfaces: &[ShownSu
     }
 }
 
+/// What every surface of a scene is seen with.
+struct Seen<'a> {
+    window: Area,
+    metrics: &'a CellMetrics,
+    revisions: &'a HashMap<ImageId, u64>,
+}
+
+impl Seen<'_> {
+    /// Takes `surface` as shown, where it was `old`, and adds what that redraws to `region`.
+    fn surface(
+        &self,
+        region: &mut Region,
+        surface: &Surface,
+        old: Option<ShownSurface>,
+        extent: &mut dyn FnMut(&Glyph) -> Option<Extent>,
+    ) -> ShownSurface {
+        let geometry = Geometry::of(surface);
+        let bounds = self.window.intersect(geometry.clip);
+        let images = ShownImage::all(surface, bounds, self.revisions);
+        let mut measure = |index: usize, row: &Row| {
+            layout::row_area(surface, index, row, self.metrics, extent).intersect(bounds)
+        };
+        let rows = match old {
+            Some(old) if old.geometry == geometry => {
+                for area in changed(&old.images, &images).chain(changed(&images, &old.images)) {
+                    region.add(area);
+                }
+                let mut rows = old.rows;
+                let mut redraw = |index: usize| {
+                    if let (Some(area), Some(row)) = (rows.get_mut(index), surface.rows.get(index))
+                    {
+                        region.add(*area);
+                        *area = measure(index, row);
+                        region.add(*area);
+                    }
+                };
+                match &surface.damage {
+                    Damage::None => {}
+                    Damage::Rows(changed) => {
+                        for row in changed {
+                            redraw(usize::from(*row));
+                        }
+                    }
+                    Damage::Full => {
+                        for row in 0..surface.rows.len() {
+                            redraw(row);
+                        }
+                    }
+                }
+                rows
+            }
+            old => {
+                let rows: Vec<Area> = (surface.rows.iter().enumerate())
+                    .map(|(index, row)| measure(index, row))
+                    .collect();
+                let gone = old.into_iter().flat_map(ShownSurface::areas);
+                let shown = images.iter().flat_map(|image| image.areas.iter().copied());
+                gone.chain(rows.iter().copied())
+                    .chain(shown)
+                    .for_each(|area| region.add(area));
+                rows
+            }
+        };
+        ShownSurface {
+            id: surface.id,
+            geometry,
+            rows,
+            images,
+        }
+    }
+}
+
+/// Where the images of `from` that `to` does not draw alike show.
+fn changed<'a>(from: &'a [ShownImage], to: &'a [ShownImage]) -> impl Iterator<Item = Area> + 'a {
+    (from.iter())
+        .filter(|image| !to.iter().any(|kept| kept.same(image)))
+        .flat_map(|image| image.areas.iter().copied())
+}
+
+impl ShownSurface {
+    /// Everything the surface drew.
+    fn areas(self) -> impl Iterator<Item = Area> {
+        let images = self.images.into_iter().flat_map(|image| image.areas);
+        self.rows.into_iter().chain(images)
+    }
+}
+
 fn same_stacking(old: &[ShownSurface], new: &[Surface]) -> bool {
     let kept = |id: &SurfaceId| new.iter().any(|surface| surface.id == *id);
     let known = |id: &SurfaceId| old.iter().any(|surface| surface.id == *id);
@@ -252,9 +340,20 @@ mod tests {
     use std::ops::Range;
 
     use super::*;
-    use crate::scene::{BackgroundRun, CursorShape, PixelPoint};
+    use crate::scene::{
+        BackgroundRun, CursorShape, Image, ImagePixels, ImagePlane, ImageSource, PixelPoint,
+    };
 
     const COLOR: Rgba = Rgba([1, 2, 3, 255]);
+
+    /// Pixels a damage test never reads.
+    struct Unread;
+
+    impl ImageSource for Unread {
+        fn pixels(&self) -> Option<ImagePixels<'_>> {
+            None
+        }
+    }
 
     fn row(columns: Range<u16>) -> Row {
         Row {
@@ -316,9 +415,11 @@ mod tests {
                 opacity: 1.0,
                 columns: 10,
                 rows: vec![row(0..10); 5],
+                images: Vec::new(),
                 damage: Damage::None,
             }],
             cursor: cursor(2),
+            images: Vec::new(),
         };
         let mut tracker = Tracker::new();
         let full = tracker.advance(&scene, &mut |_| None);
@@ -336,5 +437,29 @@ mod tests {
             area(70, 80, 80, 100),
         ];
         assert_eq!(region.areas(), expected);
+
+        // An image damages where it shows, and only when it or its pixels change.
+        let rect = |x, y, width, height| tui_lipan_desktop_text::PixelRect {
+            origin: PixelOffset { x, y },
+            size: PixelSize { width, height },
+        };
+        scene.surfaces[0].damage = Damage::None;
+        scene.images = vec![Image {
+            id: ImageId(7),
+            revision: 0,
+            source: std::rc::Rc::new(Unread),
+        }];
+        scene.surfaces[0].images = vec![ImagePlacement {
+            image: ImageId(7),
+            source: rect(0, 0, 4, 4),
+            dest: rect(10, 10, 40, 40),
+            visible: vec![rect(10, 10, 40, 20)],
+            plane: ImagePlane::BelowText,
+        }];
+        let shown = [area(10, 10, 50, 30)];
+        assert_eq!(tracker.advance(&scene, &mut |_| None).areas(), shown);
+        assert!(tracker.advance(&scene, &mut |_| None).is_empty());
+        scene.images[0].revision = 1;
+        assert_eq!(tracker.advance(&scene, &mut |_| None).areas(), shown);
     }
 }

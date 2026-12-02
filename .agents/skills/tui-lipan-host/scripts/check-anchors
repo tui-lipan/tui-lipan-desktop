@@ -13,10 +13,10 @@ anchor() { # <repo> <file> <extended regex>
     fi
 }
 
-anchor "$lipan" src/app/runner/mod.rs '^    pub fn run\(mut self\)'
-anchor "$lipan" src/app/runner/mod.rs '^    Terminal\(CEvent\),'
-anchor "$lipan" src/app/runner/mod.rs '^struct CommandWakeHook'
-anchor "$lipan" src/app/runner/mod.rs '^struct PlatformInputCoordinator'
+anchor "$lipan" src/app/runner/terminal_loop.rs '^    pub fn run\(mut self\)'
+anchor "$lipan" src/app/runner/mod.rs '^    Host\(HostEvent\),'
+anchor "$lipan" src/app/runner/terminal_loop.rs 'struct CommandWakeHook'
+anchor "$lipan" src/app/runner/terminal_loop.rs 'struct PlatformInputCoordinator'
 anchor "$lipan" src/app/runner/input_coordinator.rs 'struct TerminaInputCoordinator'
 anchor "$lipan" src/app/runner/render_service/row_damage.rs 'enum DamageRejection'
 anchor "$lipan" src/callback.rs 'fn set_hook'
@@ -28,9 +28,12 @@ anchor "$lipan" src/backend/ratatui_backend/native_terminal.rs 'struct HostBacke
 anchor "$lipan" src/backend/ratatui_backend/native_terminal.rs 'struct HostFrame'
 anchor "$lipan" src/backend/ratatui_backend/render/mod.rs 'fn render\(f: &mut ratatui::Frame'
 anchor "$lipan" src/backend/ratatui_backend/render/mod.rs 'fn render_regions'
-anchor "$lipan" src/backend/ratatui_backend/capture_render.rs 'then_some\(UnderlineStyle::Single\)'
+anchor "$lipan" src/backend/ratatui_backend/cell_extras.rs 'struct CellExtras'
 anchor "$lipan" src/backend/ratatui_backend/renderers/image/native_scene.rs 'struct DesiredScene'
 anchor "$lipan" src/backend/ratatui_backend/renderers/image/native_scene.rs 'struct HostGraphicsScene'
+anchor "$lipan" src/app/host_images.rs 'const RETIRED_KEYS'
+anchor "$lipan" src/app/runner/render_service/host_screen.rs 'fn refresh_host_graphics'
+anchor "$lipan" src/host/image.rs 'pub struct ImageSource'
 anchor "$lipan" src/widgets/terminal/presentation.rs 'struct PresentedTerminal'
 anchor "$lipan" src/widgets/terminal/screen/engine/mod.rs 'trait TerminalEngine'
 anchor "$lipan" src/automation/semantic.rs 'enum SemanticRole'

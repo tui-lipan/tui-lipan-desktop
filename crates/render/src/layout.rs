@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use tui_lipan_desktop_text::{CellMetrics, PixelOffset, PixelSize};
+use tui_lipan_desktop_text::{CellMetrics, PixelOffset, PixelRect, PixelSize};
 
 use crate::{
     area::Area,
@@ -27,6 +27,16 @@ pub(crate) fn origin(surface: &Surface) -> PixelOffset {
         x: whole(surface.origin.x),
         y: whole(surface.origin.y),
     }
+}
+
+/// `rect`, in surface pixels, in the window of a surface drawn at `origin`.
+pub(crate) fn shifted(rect: PixelRect, origin: PixelOffset) -> Area {
+    Area::at(
+        origin.x.saturating_add(rect.origin.x),
+        origin.y.saturating_add(rect.origin.y),
+        rect.size.width,
+        rect.size.height,
+    )
 }
 
 /// The opacity to draw a surface with, in 0 to 1.

@@ -1,8 +1,8 @@
 //! Turns the damaged part of a scene into quads, in paint order.
 //!
-//! Within a surface: backgrounds, underlines, glyphs, strikethroughs, each for all rows, since ink
-//! reaches into neighboring rows; then the cursor. Every quad is clipped to the damage, so a partial
-//! redraw paints exactly the pixels a full one would.
+//! Within a surface: backgrounds, images below text, underlines, glyphs, strikethroughs, images
+//! above text, each for all rows, since ink reaches into neighboring rows; then the cursor. Every
+//! quad is clipped to the damage, so a partial redraw paints exactly the pixels a full one would.
 
 use std::ops::Range;
 
@@ -12,10 +12,13 @@ use crate::{
     area::Area,
     blend,
     damage::{Region, ShownSurface},
-    gpu::{Draw, Gpu, Into, Pass},
+    gpu::{Batch, Draw, Gpu, Into, Pass},
     layout,
-    quads::{Paint, Quad, STRIDE},
-    scene::{Cursor, CursorShape, Decoration, DecorationKind, Glyph, Rgba, Row, Scene, Surface},
+    quads::{IMAGE_STRIDE, ImageQuad, Paint, Quad, STRIDE},
+    scene::{
+        Cursor, CursorShape, Decoration, DecorationKind, Glyph, ImagePlane, Rgba, Row, Scene,
+        Surface,
+    },
 };
 
 pub(crate) fn paint(
@@ -30,9 +33,8 @@ pub(crate) fn paint(
         fonts,
         scene,
         areas: region.areas(),
-        quads: Vec::new(),
+        batch: Batch::default(),
         pass: new_pass(Into::Target, false),
-        passes: Vec::new(),
     };
     for area in painter.areas {
         let Rgba([red, green, blue, _]) = scene.background;
@@ -51,6 +53,7 @@ pub(crate) fn paint(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
     Backgrounds,
+    Images(ImagePlane),
     Underlines,
     Glyphs,
     Strikethroughs,
@@ -111,9 +114,8 @@ struct Painter<'a> {
     scene: &'a Scene,
     areas: &'a [Area],
     /// Encoded, for the passes of this batch.
-    quads: Vec<u8>,
+    batch: Batch,
     pass: Pass,
-    passes: Vec<Pass>,
 }
 
 impl<'a> Painter<'a> {
@@ -131,9 +133,11 @@ impl<'a> Painter<'a> {
         let areas = self.areas;
         for part in [
             Part::Backgrounds,
+            Part::Images(ImagePlane::BelowText),
             Part::Underlines,
             Part::Glyphs,
             Part::Strikethroughs,
+            Part::Images(ImagePlane::AboveText),
         ] {
             for area in areas {
                 let ink = Ink {
@@ -170,6 +174,10 @@ impl<'a> Painter<'a> {
     }
 
     fn part(&mut self, ink: &Ink<'a>, part: Part) {
+        if let Part::Images(plane) = part {
+            self.images(ink, plane);
+            return;
+        }
         for (index, row) in ink.rows() {
             match part {
                 Part::Backgrounds => {
@@ -192,6 +200,34 @@ impl<'a> Painter<'a> {
                         self.glyph(ink, index, glyph);
                     }
                 }
+                Part::Images(_) => {}
+            }
+        }
+    }
+
+    fn images(&mut self, ink: &Ink<'_>, plane: ImagePlane) {
+        let origin = layout::origin(ink.surface);
+        let placed = ink.surface.images.iter();
+        for placement in placed.filter(|placement| placement.plane == plane) {
+            let Some(texture) = self.gpu.textures.get(placement.image) else {
+                continue;
+            };
+            let dest = layout::shifted(placement.dest, origin);
+            let quad = |area| ImageQuad {
+                area,
+                dest,
+                source: texture.texels(placement.source),
+            };
+            let quads: Vec<ImageQuad> = (placement.visible.iter())
+                .map(|visible| layout::shifted(*visible, origin).intersect(dest))
+                .map(|area| area.intersect(ink.clip))
+                .filter(|area| !area.is_empty())
+                .map(quad)
+                .collect();
+            for quad in quads {
+                let index = self.batch.images.len() as u64 / IMAGE_STRIDE;
+                quad.encode(&mut self.batch.images);
+                self.extend(Draw::Image(placement.image), index);
             }
         }
     }
@@ -360,8 +396,14 @@ impl<'a> Painter<'a> {
     }
 
     fn push(&mut self, draw: Draw, quad: &Quad) {
-        let index = u32::try_from(self.quads.len() as u64 / STRIDE).unwrap_or(u32::MAX);
-        quad.encode(&mut self.quads);
+        let index = self.batch.quads.len() as u64 / STRIDE;
+        quad.encode(&mut self.batch.quads);
+        self.extend(draw, index);
+    }
+
+    /// Draws the quad at `index` of the buffer `draw` reads, after what the pass draws so far.
+    fn extend(&mut self, draw: Draw, index: u64) {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
         let next: Range<u32> = index..index.saturating_add(1);
         match self.pass.draws.last_mut() {
             Some((last, range)) if *last == draw => range.end = next.end,
@@ -370,15 +412,18 @@ impl<'a> Painter<'a> {
     }
 
     fn switch(&mut self, pass: Pass) {
-        self.passes.push(std::mem::replace(&mut self.pass, pass));
+        self.batch
+            .passes
+            .push(std::mem::replace(&mut self.pass, pass));
     }
 
     /// Draws what is batched and goes on in the same place.
     fn flush(&mut self) {
         let same = new_pass(self.pass.into, false);
         self.switch(same);
-        self.gpu.submit(&self.quads, &self.passes);
-        self.quads.clear();
-        self.passes.clear();
+        self.gpu.submit(&self.batch);
+        self.batch.quads.clear();
+        self.batch.images.clear();
+        self.batch.passes.clear();
     }
 }

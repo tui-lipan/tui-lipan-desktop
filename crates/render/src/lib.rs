@@ -15,6 +15,7 @@ mod pixels;
 mod quads;
 mod renderer;
 mod scene;
+mod textures;
 mod window;
 
 #[cfg(test)]
@@ -25,6 +26,7 @@ pub use gpu::{AdapterChoice, AdapterInfo, Warmup, WarmupStatus};
 pub use pixels::Pixels;
 pub use renderer::{Outcome, Renderer, Skip};
 pub use scene::{
-    BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph, PixelPoint,
-    Rgba, Row, Scene, Surface, SurfaceId,
+    BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph, Image, ImageId,
+    ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Rgba, Row, Scene, Surface,
+    SurfaceId,
 };

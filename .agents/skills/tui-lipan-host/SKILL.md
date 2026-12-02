@@ -20,13 +20,13 @@ fails, re-read that area and correct this skill:
 
 | Concern | Where in tui-lipan |
 | --- | --- |
-| Run loop | `src/app/runner/mod.rs`, `AppRunner::run` (over 1,200 lines) |
-| Loop events | `RunnerEvent` there; `Terminal(CEvent)` holds a crossterm event |
-| Reading host input | `PlatformInputCoordinator` in the runner: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
-| crossterm to tui-lipan events | `src/app/input/convert.rs`; key types in `src/core/key.rs` |
+| Run loop | `AppRunner::run` in `src/app/runner/terminal_loop.rs`; hosts drive `HostedApp` (`runner/hosted.rs`) |
+| Loop events | `RunnerEvent` in `runner/mod.rs`; input arrives as `Host(HostEvent)` from every reader |
+| Reading host input | `PlatformInputCoordinator` in `runner/terminal_loop.rs`: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
+| crossterm to tui-lipan events | `src/app/input/convert.rs`; types in `src/core/event.rs` |
 | Pane key encoder (Kitty, modifyOtherKeys, legacy) | `src/widgets/terminal/keys.rs`; Ghostty comparison in `keys/ghostty_tests.rs` |
 | Preedit drawing | `src/backend/ratatui_backend/render/preedit.rs`; state on the runner (`set_preedit`) |
-| Wake hook | `CommandWake::set_hook` in `src/callback.rs`; `CommandWakeHook` in the runner |
+| Wake hook | `CommandWake::set_hook` in `src/callback.rs`; `CommandWakeHook` in `runner/terminal_loop.rs` |
 | Terminal type and frame transaction | `HostBackend`, `HostFrame` in `src/backend/ratatui_backend/native_terminal.rs` |
 | Painting the tree | `render` and `render_regions` in `src/backend/ratatui_backend/render/mod.rs`; widgets in `renderers/` |
 | Row damage, partial repaint | `src/app/runner/render_service/` |
@@ -45,8 +45,8 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
 
 - `Rect` is `i16`/`u16` cells, and `MouseEvent` is a cell. Sub-cell pointer positions exist only as a
   separate value next to the event.
-- On Unix, Termina's events are mapped to crossterm's before the loop sees them, so both readers meet
-  at `RunnerEvent`.
+- Terminal readers (Termina on Unix, crossterm on Windows) convert to `HostEvent` in
+  `src/app/input/convert.rs`, so terminals and hosts meet at `RunnerEvent::Host`.
 - `KeyEvent` carries kind, physical key (W3C), unshifted char, typed text (`KeyText`, 15 bytes,
   longer goes as `HostEvent::Text`), modifier sides and lock states. Focus and shortcuts see only
   `is_dispatched()` keys; releases, lone modifiers and lock keys go only to a focused `Terminal`
@@ -54,8 +54,8 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
   presses it got. `HostEvent::Preedit` is drawn at the focused caret and moves the caret area.
 - `render` paints into one `ratatui::Frame` in painter's order, overlays last. Nothing keeps the cells
   an overlay covers.
-- A UI frame has one underline flag per cell. Capture reports `Single` for those cells and drops
-  ratatui's hidden-text modifier. Terminal engine captures retain all five underline styles.
+- A ratatui cell has one underline flag; the other four styles and underline colors ride in the
+  `CellExtras` side table (`cell_extras.rs`), which `CellGrid` reads for a host.
 - `DesiredScene` is staged in thread-locals, and more than 512 regions switches Kitty rendering to
   composition. A scene is committed only after a successful flush.
 - Image occlusions, backdrops and several style scopes are thread-local guards around `render`.
@@ -76,7 +76,20 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - The cells under a visible `CapturedImage` hold half blocks; use its `underlying_cells`.
 - `FrameScene` (in `crates/desktop/src/scene.rs`) converts `tui_lipan::host::PresentationFrame`
   into a retained `render::Scene` using per-surface `Damage::Rows` and retains OSC 8 hyperlink runs
-  per row. The old `TestBackend`/`CaptureScene` path has been removed.
+  per row. It converts a surface's images only when `images_changed` (or the surface is new) and
+  keeps each shown image's `ImageSource`. The old `TestBackend`/`CaptureScene` path is gone.
+
+## Images for a host
+
+- `ImageScene::source(key)` hands out an `ImageSource` (an `Rc` of the recorded pixels) a host may
+  keep; its `pixels()` lends `ImagePixels<'_>` without copying. Recolored pixels are made once.
+- Keys of sources that stop showing are kept for 256 more (`RETIRED_KEYS` in
+  `src/app/host_images.rs`), so a GIF loop or an image scrolled back reuses its texture.
+- A pane's new picture at the same place reaches a host without a paint
+  (`refresh_host_graphics` in `render_service/host_screen.rs`, counted as `graphics_direct`).
+  Anything recolored, moved or added still paints the pane's top row.
+- Host image tests need tui-lipan's `image` feature, which pulls `ratatui-image` and so `ratatui`:
+  `deny.toml` bans that here, so desktop tests cannot place images. Test in tui-lipan.
 
 ## Dependency facts
 

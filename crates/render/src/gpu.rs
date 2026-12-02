@@ -10,7 +10,9 @@ use tui_lipan_desktop_text::{CellMetrics, PixelSize};
 use crate::{
     error::RenderError,
     glyphs::{Budget, Glyphs},
-    quads::{ATTRIBUTES, STRIDE},
+    quads::{ATTRIBUTES, IMAGE_ATTRIBUTES, IMAGE_STRIDE, STRIDE},
+    scene::ImageId,
+    textures::{self, Textures},
 };
 
 /// What scenes are drawn into: encoded sRGB, blended in linear light. See `blend.rs`.
@@ -292,6 +294,7 @@ pub(crate) struct Gpu {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) glyphs: Glyphs,
+    pub(crate) textures: Textures,
     pub(crate) target: Option<Target>,
     faults: SharedFaults,
     pipelines: Pipelines,
@@ -299,6 +302,7 @@ pub(crate) struct Gpu {
     frame_bindings: wgpu::BindGroup,
     layer: Option<Layer>,
     quads: wgpu::Buffer,
+    image_quads: wgpu::Buffer,
 }
 
 /// The finished scene, kept between frames.
@@ -315,10 +319,13 @@ struct Layer {
 
 struct Pipelines {
     frame_layout: wgpu::BindGroupLayout,
-    layer_layout: wgpu::BindGroupLayout,
+    /// One texture: a layer, or an image.
+    texture_layout: wgpu::BindGroupLayout,
     target: wgpu::RenderPipeline,
     layer: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    image_target: wgpu::RenderPipeline,
+    image_layer: wgpu::RenderPipeline,
 }
 
 /// Where a pass draws.
@@ -333,6 +340,8 @@ pub(crate) enum Into {
 pub(crate) enum Draw {
     Cells,
     Composite,
+    /// Image quads, which are counted apart from the others.
+    Image(ImageId),
 }
 
 /// Quads drawn one after another into one target.
@@ -342,6 +351,14 @@ pub(crate) struct Pass {
     /// Starts transparent instead of with what is there.
     pub(crate) clear: bool,
     pub(crate) draws: Vec<(Draw, std::ops::Range<u32>)>,
+}
+
+/// Encoded quads of one batch.
+#[derive(Debug, Default)]
+pub(crate) struct Batch {
+    pub(crate) quads: Vec<u8>,
+    pub(crate) images: Vec<u8>,
+    pub(crate) passes: Vec<Pass>,
 }
 
 impl Gpu {
@@ -389,13 +406,16 @@ impl Gpu {
             mapped_at_creation: false,
         });
         let glyphs = Glyphs::new(&device, Budget::DEFAULT);
+        let textures = Textures::new(&device, textures::Budget::DEFAULT);
         let frame_bindings = pipelines.bind_frame(&device, &frame, &glyphs);
         let quads = quad_buffer(&device, 1024 * STRIDE);
+        let image_quads = quad_buffer(&device, 64 * IMAGE_STRIDE);
         let gpu = Self {
             adapter,
             device,
             queue,
             glyphs,
+            textures,
             target: None,
             faults,
             pipelines,
@@ -403,6 +423,7 @@ impl Gpu {
             frame_bindings,
             layer: None,
             quads,
+            image_quads,
         };
         gpu.check()?;
         Ok(gpu)
@@ -479,16 +500,28 @@ impl Gpu {
         self.glyphs.begin();
     }
 
+    /// Uploads the images a scene shows and lacks textures for.
+    pub(crate) fn prepare_images(&mut self, scene: &crate::scene::Scene) {
+        let layout = &self.pipelines.texture_layout;
+        (self.textures).prepare(&self.device, &self.queue, layout, scene);
+    }
+
     /// Draws a batch. Later batches of the same frame draw over it.
-    pub(crate) fn submit(&mut self, quads: &[u8], passes: &[Pass]) {
+    pub(crate) fn submit(&mut self, batch: &Batch) {
         if self.glyphs.upload(&self.device, &self.queue) {
             self.bind();
         }
-        let needed = quads.len() as u64;
-        if needed > self.quads.size() {
-            self.quads = quad_buffer(&self.device, needed.next_power_of_two());
+        for (buffer, bytes) in [
+            (&mut self.quads, &batch.quads),
+            (&mut self.image_quads, &batch.images),
+        ] {
+            let needed = bytes.len() as u64;
+            if needed > buffer.size() {
+                *buffer = quad_buffer(&self.device, needed.next_power_of_two());
+            }
+            self.queue.write_buffer(buffer, 0, bytes);
         }
-        self.queue.write_buffer(&self.quads, 0, quads);
+        let passes = &batch.passes;
         if passes.iter().any(|pass| pass.into == Into::Layer) && self.layer.is_none() {
             self.layer = self
                 .target
@@ -504,9 +537,17 @@ impl Gpu {
                 label: Some("scene"),
             });
         for pass in passes {
-            let (view, cells) = match (pass.into, &self.layer) {
-                (Into::Target, _) => (&target.view, &self.pipelines.target),
-                (Into::Layer, Some(layer)) => (&layer.view, &self.pipelines.layer),
+            let (view, cells, images) = match (pass.into, &self.layer) {
+                (Into::Target, _) => (
+                    &target.view,
+                    &self.pipelines.target,
+                    &self.pipelines.image_target,
+                ),
+                (Into::Layer, Some(layer)) => (
+                    &layer.view,
+                    &self.pipelines.layer,
+                    &self.pipelines.image_layer,
+                ),
                 (Into::Layer, None) => continue,
             };
             let load = if pass.clear {
@@ -516,13 +557,24 @@ impl Gpu {
             };
             let mut commands = begin_pass(&mut encoder, view, load);
             commands.set_bind_group(0, &self.frame_bindings, &[]);
-            commands.set_vertex_buffer(0, self.quads.slice(..));
             for (draw, range) in &pass.draws {
                 match (draw, &self.layer) {
-                    (Draw::Cells, _) => commands.set_pipeline(cells),
+                    (Draw::Cells, _) => {
+                        commands.set_pipeline(cells);
+                        commands.set_vertex_buffer(0, self.quads.slice(..));
+                    }
                     (Draw::Composite, Some(layer)) => {
                         commands.set_pipeline(&self.pipelines.composite);
                         commands.set_bind_group(1, &layer.bindings, &[]);
+                        commands.set_vertex_buffer(0, self.quads.slice(..));
+                    }
+                    (Draw::Image(image), _) => {
+                        let Some(texture) = self.textures.get(*image) else {
+                            continue;
+                        };
+                        commands.set_pipeline(images);
+                        commands.set_bind_group(1, &texture.bindings, &[]);
+                        commands.set_vertex_buffer(0, self.image_quads.slice(..));
                     }
                     (Draw::Composite, None) => continue,
                 }
@@ -549,7 +601,7 @@ impl Gpu {
             wgpu::TextureUsages::empty(),
         ));
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bindings = bind_texture(&self.device, &self.pipelines.layer_layout, &view);
+        let bindings = bind_texture(&self.device, &self.pipelines.texture_layout, &view);
         Layer { view, bindings }
     }
 }
@@ -574,7 +626,7 @@ impl Pipelines {
                 texture_entry(2, wgpu::TextureViewDimension::D2Array),
             ],
         });
-        let layer_layout = texture_layout(device);
+        let texture_layout = texture_layout(device);
         let cells_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("cells"),
             bind_group_layouts: &[Some(&frame_layout)],
@@ -582,22 +634,29 @@ impl Pipelines {
         });
         let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("composite"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&layer_layout)],
+            bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let pipeline = |layout, entry, format| {
+        let image_module = device.create_shader_module(wgpu::include_wgsl!("images.wgsl"));
+        let cells = wgpu::VertexBufferLayout {
+            array_stride: STRIDE,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &ATTRIBUTES,
+        };
+        let images = wgpu::VertexBufferLayout {
+            array_stride: IMAGE_STRIDE,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &IMAGE_ATTRIBUTES,
+        };
+        let pipeline = |module, quads: &wgpu::VertexBufferLayout<'_>, layout, entry, format| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
-                    module: &module,
+                    module,
                     entry_point: Some("vertex"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &ATTRIBUTES,
-                    })],
+                    buffers: &[Some(quads.clone())],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -606,7 +665,7 @@ impl Pipelines {
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &module,
+                    module,
                     entry_point: Some(entry),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -620,11 +679,31 @@ impl Pipelines {
             })
         };
         Self {
-            target: pipeline(&cells_layout, "fragment", TARGET_FORMAT),
-            layer: pipeline(&cells_layout, "fragment", LAYER_FORMAT),
-            composite: pipeline(&composite_layout, "composite", TARGET_FORMAT),
+            target: pipeline(&module, &cells, &cells_layout, "fragment", TARGET_FORMAT),
+            layer: pipeline(&module, &cells, &cells_layout, "fragment", LAYER_FORMAT),
+            composite: pipeline(
+                &module,
+                &cells,
+                &composite_layout,
+                "composite",
+                TARGET_FORMAT,
+            ),
+            image_target: pipeline(
+                &image_module,
+                &images,
+                &composite_layout,
+                "fragment",
+                TARGET_FORMAT,
+            ),
+            image_layer: pipeline(
+                &image_module,
+                &images,
+                &composite_layout,
+                "fragment",
+                LAYER_FORMAT,
+            ),
             frame_layout,
-            layer_layout,
+            texture_layout,
         }
     }
 

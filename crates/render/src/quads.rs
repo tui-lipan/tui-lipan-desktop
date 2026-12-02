@@ -12,6 +12,45 @@ pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_arra
     0 => Sint32x4, 1 => Sint32x2, 2 => Uint32x4, 3 => Unorm8x4, 4 => Unorm8x4
 ];
 
+/// Bytes of one encoded [`ImageQuad`].
+pub(crate) const IMAGE_STRIDE: u64 = 48;
+
+/// Vertex attributes of an encoded [`ImageQuad`].
+pub(crate) const IMAGE_ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+    wgpu::vertex_attr_array![0 => Sint32x4, 1 => Sint32x4, 2 => Float32x4];
+
+/// Part of an image: `source`, in texels, scaled to `dest`, drawn where it lies in `area`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ImageQuad {
+    pub(crate) area: Area,
+    pub(crate) dest: Area,
+    pub(crate) source: [f32; 4],
+}
+
+impl ImageQuad {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let Area {
+            left,
+            top,
+            right,
+            bottom,
+        } = self.area;
+        let dest = self.dest;
+        let dest = [
+            dest.left,
+            dest.top,
+            dest.right.saturating_sub(dest.left),
+            dest.bottom.saturating_sub(dest.top),
+        ];
+        for value in [left, top, right, bottom].into_iter().chain(dest) {
+            out.extend_from_slice(&value.to_ne_bytes());
+        }
+        for value in self.source {
+            out.extend_from_slice(&value.to_ne_bytes());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Paint {
     Fill,
