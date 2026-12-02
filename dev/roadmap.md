@@ -75,10 +75,10 @@ Open:
 
 Gate B (2026-12-02, [measurements](measurements/gate-b-2026-12-02.md)): passed against Ghostty on
 every metric, judged by the orchestrator. One exception accepted: with 4 or 16 flooding panes the
-median key-to-frame is 24-25 ms against 16-17 ms (p99 equal); tune before 7. The answer to input
-waited for tui-lipan's frame clock and then for the display: it now goes to the host at once (not
-measured yet). The user waived the
-confirmation by rozi users. Latency is to queue-present, not to light.
+median key-to-frame was 24-25 ms against 16-17 ms (p99 equal). Each key waited for the panes'
+output tui-lipan took up before and after it and while it drew. Input now comes first and its frame
+is drawn before more output is taken: 5.1 ms (4 panes) and 5.8 ms (16), throughput unchanged
+(interleaved A/B on a shared machine, 2026-12-02). The user waived the confirmation by rozi users. Latency is to queue-present, not to light.
 
 ## 5. Images
 
