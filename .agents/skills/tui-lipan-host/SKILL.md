@@ -93,6 +93,10 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - A pane's new picture at the same place reaches a host without a paint
   (`refresh_host_graphics` in `render_service/host_screen.rs`, counted as `graphics_direct`).
   Recolored ones too; anything moved or added still paints the pane's top row.
+- An animated `Image` widget's next frame does the same on a host: the ticker marks
+  `DirtyLevel::ImageFramesOnly` (any other change in the frame makes it `PaintOnly`), and
+  `refresh_host_image_frames` swaps the frame into the recorded image when it is the same source
+  at the same size. Terminals still mark a paint.
 - Host image tests need tui-lipan's `image` feature, which pulls `ratatui-image` and so `ratatui`.
   `deny.toml` lets `ratatui-image` (tui-lipan's own backend) wrap `ratatui`; nothing here may name
   `ratatui` itself.
