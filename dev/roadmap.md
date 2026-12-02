@@ -17,14 +17,14 @@ milestone.
 | --- | --- | --- | --- |
 | 1. Text and renderer | here | Done | `docs/fonts.md` |
 | **Gate A: text quality** | | Passed | |
-| 2. Presentation contract | tui-lipan | In progress | tui-lipan docs |
-| 3. Host-neutral runner | tui-lipan | In progress | tui-lipan docs |
-| 4. Desktop frontend | here | In progress | `docs/getting-started.md`, `docs/input.md` |
-| **Gate B: real-path performance** | | | |
-| 5. Images | both | Not started | `docs/graphics.md` |
-| 6. Keyboard and IME | both | Not started | `docs/input.md` |
+| 2. Presentation contract | tui-lipan | Done, unreleased | tui-lipan docs |
+| 3. Host-neutral runner | tui-lipan | Done, unreleased | tui-lipan docs |
+| 4. Desktop frontend | here | Done, waits for a tui-lipan release | `docs/getting-started.md`, `docs/input.md` |
+| **Gate B: real-path performance** | | Passed | |
+| 5. Images | both | In progress | `docs/graphics.md` |
+| 6. Keyboard and IME | both | In progress | `docs/input.md` |
 | 7. rozi desktop | rozi | Not started | rozi docs |
-| 8. Accessibility | both | Not started | `docs/accessibility.md` |
+| 8. Accessibility | both | In progress | `docs/accessibility.md` |
 | 9. Platforms and packaging | here, rozi | Not started | `docs/platforms.md` |
 | 10. Native motion | both | Not started | `docs/graphics.md` |
 
@@ -70,14 +70,13 @@ The final `text` and `render` crates, fed by captured frames until the contract 
 
 Open:
 
-- Gate B measurements and release of `tui-lipan` with `tui_lipan::host` so `tui-lipan-desktop` can
-  drop the local path override and land on `main`.
-- Async clipboard reads once `tui-lipan` exposes an async read seam (currently reads use bounded
-  blocking timeouts on the detached reader).
-- Drops on Wayland, dropped text and drop positions: winit 0.30 delivers none of them. Needs our own
-  data-device code or winit 0.31.
-- Clipboard on Wayland compositors without data-control (GNOME): only through XWayland.
-- Window services and frontend never run on X11, macOS or Windows.
+- A release of `tui-lipan` with `tui_lipan::host`, so this lands on `main` without the local path
+  override.
+
+Gate B (2026-12-02, [measurements](measurements/gate-b-2026-12-02.md)): passed against Ghostty on
+every metric, judged by the orchestrator. One exception accepted: with 4 or 16 flooding panes the
+median key-to-frame is 24-25 ms against 16-17 ms (p99 equal); tune before 7. The user waived the
+confirmation by rozi users. Latency is to queue-present, not to light.
 
 ## 5. Images
 
@@ -111,6 +110,10 @@ zbus crates that carry unmaintained advisories; re-check them before adding it.
 
 Linux (Wayland, X11), macOS, Windows: IME, scaling, GPU fallback, menus where the platform expects
 them, signing and notarization, installers, updates through rozi's existing release path.
+
+Open from 4: drops on Wayland, dropped text and drop positions (winit 0.30 delivers none); clipboard
+on Wayland compositors without data-control (GNOME), only through XWayland; window services never
+run on X11, macOS or Windows.
 
 ## 10. Native motion
 
