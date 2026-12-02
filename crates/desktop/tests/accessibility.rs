@@ -404,3 +404,140 @@ fn terminal_pane_exposes_text_cursor_and_selection_incrementally() {
         "selection reflected: {after}"
     );
 }
+
+struct WorkspaceShellGallery;
+
+impl Component for WorkspaceShellGallery {
+    type Message = ();
+    type Properties = ();
+    type State = ();
+
+    fn create_state(&self, (): &()) {}
+
+    fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+        Update::none()
+    }
+
+    fn view(&self, _ctx: &Context<Self>) -> Element {
+        let tabs = DraggableTabBar::new()
+            .tabs([DraggableTab::new("dev"), DraggableTab::new("ops")])
+            .selected(0)
+            .position_label(|slot, base| format!("{}:{base}", slot + 1).into());
+
+        let tree = Tree::forest([
+            TreeNode::new("src")
+                .expanded(true)
+                .child(TreeNode::new("main.rs")),
+            TreeNode::new("docs")
+                .expanded(false)
+                .child(TreeNode::new("readme.md")),
+        ])
+        .height(Length::Px(5));
+
+        let doc = DocumentView::new("Release notes\nLine two")
+            .wrap(true)
+            .line_numbers(false)
+            .border(false)
+            .width(Length::Px(30))
+            .height(Length::Px(4));
+
+        let menu = ContextMenu::new(Text::new("Anchor"))
+            .open(true)
+            .anchor(Some((40, 2)))
+            .entries([
+                ContextMenuEntry::action("copy", "Copy").detail("Ctrl+C"),
+                ContextMenuEntry::submenu(
+                    "move",
+                    "Move to",
+                    [ContextMenuEntry::action("w2", "Workspace 2")],
+                ),
+            ]);
+
+        Canvas::new()
+            .child_at(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 80,
+                    h: 1,
+                },
+                tabs,
+            )
+            .child_at(
+                Rect {
+                    x: 0,
+                    y: 2,
+                    w: 30,
+                    h: 6,
+                },
+                tree,
+            )
+            .child_at(
+                Rect {
+                    x: 0,
+                    y: 9,
+                    w: 35,
+                    h: 5,
+                },
+                doc,
+            )
+            .child_at(
+                Rect {
+                    x: 40,
+                    y: 2,
+                    w: 20,
+                    h: 1,
+                },
+                menu,
+            )
+            .into()
+    }
+}
+
+#[test]
+fn workspace_shell_exposes_canvas_group_position_tabs_document_menu_and_tree_items() {
+    let app = new_hosted(WorkspaceShellGallery);
+    let mut a11y = AccessibilityTree::new();
+    assert!(a11y.sync(&app.semantics(), "Workspace", [10, 20], [800, 480]));
+    let snap = a11y.format_snapshot();
+
+    // Canvas is Group, not Image.
+    assert!(snap.contains("Group"), "canvas group: {snap}");
+    assert!(!snap.contains("Image"), "canvas must not be Image: {snap}");
+    // DraggableTabBar position_label names.
+    assert!(snap.contains("Tab label=\"1:dev\""), "tab 1: {snap}");
+    assert!(snap.contains("Tab label=\"2:ops\""), "tab 2: {snap}");
+    // DocumentView projects as Document with read-only TextRun children.
+    assert!(
+        snap.contains("Document [readonly]"),
+        "document role: {snap}"
+    );
+    assert!(
+        snap.contains("TextRun value=\"Release notes\\n\""),
+        "document text run: {snap}"
+    );
+    // ContextMenu projects as Menu with MenuItem children and shortcut description / submenu state.
+    assert!(snap.contains("Menu [focused]"), "menu container: {snap}");
+    assert!(
+        snap.contains("MenuItem label=\"Copy\" desc=\"Ctrl+C\""),
+        "menu item: {snap}"
+    );
+    assert!(
+        snap.contains("MenuItem label=\"Move to\"") && snap.contains("expanded=false"),
+        "submenu item: {snap}"
+    );
+    // Tree rows project as TreeItem with expanded state and 1-based level.
+    assert!(
+        snap.contains("TreeItem label=\"src\"")
+            && snap.contains("expanded=true level=1")
+            && snap.contains("TreeItem label=\"main.rs\"")
+            && snap.contains("level=2")
+            && snap.contains("TreeItem label=\"docs\"")
+            && snap.contains("expanded=false level=1"),
+        "tree items with expanded and level: {snap}"
+    );
+
+    // Unchanged frame emits nothing.
+    assert!(!a11y.sync(&app.semantics(), "Workspace", [10, 20], [800, 480]));
+    assert_eq!(a11y.last_changed_node_count(), 0);
+}
