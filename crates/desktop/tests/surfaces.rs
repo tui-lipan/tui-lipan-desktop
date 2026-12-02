@@ -446,37 +446,53 @@ impl CellEffect for PortalReveal {
     }
 }
 
-struct PopoverAndModalApp {
+struct PopoverAndModalApp;
+
+#[derive(Default)]
+struct PopoverAndModalState {
     popover_open: bool,
     modal_open: bool,
 }
 
+enum PopoverAndModalMsg {
+    TogglePopover,
+    ToggleModal,
+    CloseModal,
+}
+
 impl Component for PopoverAndModalApp {
-    type Message = ();
+    type Message = PopoverAndModalMsg;
     type Properties = ();
-    type State = ();
+    type State = PopoverAndModalState;
 
-    fn create_state(&self, (): &()) {}
-
-    fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
-        Update::none()
+    fn create_state(&self, (): &()) -> PopoverAndModalState {
+        PopoverAndModalState::default()
     }
 
-    fn on_key(&mut self, key: KeyEvent, _ctx: &mut Context<Self>) -> KeyUpdate {
+    fn update(&mut self, msg: PopoverAndModalMsg, ctx: &mut Context<Self>) -> Update {
+        match msg {
+            PopoverAndModalMsg::TogglePopover => ctx.state.popover_open = !ctx.state.popover_open,
+            PopoverAndModalMsg::ToggleModal => ctx.state.modal_open = !ctx.state.modal_open,
+            PopoverAndModalMsg::CloseModal => ctx.state.modal_open = false,
+        }
+        Update::render()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
         match key.code {
             KeyCode::Char('p') => {
-                self.popover_open = !self.popover_open;
+                ctx.link().send(PopoverAndModalMsg::TogglePopover);
                 KeyUpdate::handled(Update::render())
             }
             KeyCode::Char('m') => {
-                self.modal_open = !self.modal_open;
+                ctx.link().send(PopoverAndModalMsg::ToggleModal);
                 KeyUpdate::handled(Update::render())
             }
             _ => KeyUpdate::unhandled(Update::none()),
         }
     }
 
-    fn view(&self, _ctx: &Context<Self>) -> Element {
+    fn view(&self, ctx: &Context<Self>) -> Element {
         let popup = Frame::new()
             .title("Inspector")
             .border(true)
@@ -492,29 +508,34 @@ impl Component for PopoverAndModalApp {
                     .trigger(Button::new("Toggle popover"))
                     .content(popup)
                     .capture_focus(false)
-                    .open(self.popover_open),
+                    .open(ctx.state.popover_open),
             )
             .child(Text::new("Live application content beneath.\n".repeat(16)));
         let mut root = ZStack::new().child(base);
-        if self.modal_open {
+        if ctx.state.modal_open {
             let animation = VisibilityAnimation::new()
                 .enter(TransitionConfig {
                     duration: Duration::from_millis(400),
                     easing: Easing::EaseOutQuad,
+                })
+                .exit(TransitionConfig {
+                    duration: Duration::from_millis(300),
+                    easing: Easing::EaseInQuad,
                 })
                 .effect(|ctx| {
                     VisualEffect::Custom(Arc::new(PortalReveal {
                         progress: ctx.progress,
                     }))
                 });
-            root = root.child(
-                Modal::new()
-                    .title("Picker")
-                    .width(Length::Px(44))
-                    .animation(animation)
-                    .backdrop_style(Style::new().transform_bg(ColorTransform::dim(0.35)))
-                    .child(Text::new("Modal with dim backdrop + PortalReveal")),
-            );
+            let modal: Element = Modal::new()
+                .title("Picker")
+                .width(Length::Px(44))
+                .animation(animation)
+                .backdrop_style(Style::new().transform_bg(ColorTransform::dim(0.35)))
+                .on_close(ctx.link().callback(|()| PopoverAndModalMsg::CloseModal))
+                .child(Text::new("Modal with dim backdrop + PortalReveal"))
+                .into();
+            root = root.child(modal.key("picker"));
         }
         root.into()
     }
@@ -522,26 +543,8 @@ impl Component for PopoverAndModalApp {
 
 #[test]
 fn solid_popover_splits_while_modal_animation_merges_with_pixel_parity() {
-    let mut single = DrivenHost::new(
-        PopoverAndModalApp {
-            popover_open: false,
-            modal_open: false,
-        },
-        100,
-        32,
-        1,
-        true,
-    );
-    let mut multi = DrivenHost::new(
-        PopoverAndModalApp {
-            popover_open: false,
-            modal_open: false,
-        },
-        100,
-        32,
-        16,
-        true,
-    );
+    let mut single = DrivenHost::new(PopoverAndModalApp, 100, 32, 1, true);
+    let mut multi = DrivenHost::new(PopoverAndModalApp, 100, 32, 16, true);
     single.step_frame();
     multi.step_frame();
 
@@ -585,6 +588,31 @@ fn solid_popover_splits_while_modal_animation_merges_with_pixel_parity() {
     let (m_cnt_mid, _) = multi.step_frame().expect("modal anim mid");
     assert_eq!(m_cnt_mid, 1, "PortalReveal mid-flight must merge");
     assert_eq!(single.pixels(), multi.pixels(), "modal anim mid parity");
+
+    // Settle open: PortalReveal must stay merged (1 surface, no 1->2 flip conversion).
+    for _ in 0..8 {
+        single.hosted.advance_clock(Duration::from_millis(40));
+        multi.hosted.advance_clock(Duration::from_millis(40));
+        let s = single.step_frame();
+        let m = multi.step_frame();
+        if let (Some((_, sc)), Some((mcnt, mc))) = (s, m) {
+            assert_eq!(mcnt, 1, "PortalReveal must stay merged when settled");
+            assert_eq!(
+                mc, sc,
+                "PortalReveal settle must convert no extra cells from a 1->2 flip"
+            );
+        }
+    }
+    assert_eq!(single.pixels(), multi.pixels(), "modal anim settled parity");
+
+    // Close: PortalReveal stays merged (no 2->1 flip conversion).
+    single.hosted.dispatch(key(KeyCode::Esc));
+    multi.hosted.dispatch(key(KeyCode::Esc));
+    let (_, s_exit) = single.step_frame().expect("single exit start");
+    let (m_cnt_exit, m_exit) = multi.step_frame().expect("multi exit start");
+    assert_eq!(m_cnt_exit, 1, "PortalReveal exit must stay merged");
+    assert_eq!(m_exit, s_exit, "PortalReveal exit must match single cells");
+    assert_eq!(single.pixels(), multi.pixels(), "modal anim exit parity");
 }
 
 // --- Host-composited opacity fade + sub-cell slide ---
@@ -1096,6 +1124,192 @@ fn backdrop_tint_composites_with_full_frame_pixel_parity() {
         multi.pixels(),
         "tint backdrop close full-frame pixel parity"
     );
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[usize::from(b0 >> 2)] as char);
+        out.push(TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[usize::from(b2 & 0x3f)] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+struct KittyBackdropScenario {
+    backdrop: ColorTransform,
+    with_scope_effect: bool,
+}
+
+struct KittyBackdropState {
+    open: bool,
+    snapshot: TerminalRenderSnapshot,
+}
+
+enum KittyBackdropMsg {
+    Toggle,
+    Close,
+}
+
+impl Component for KittyBackdropScenario {
+    type Message = KittyBackdropMsg;
+    type Properties = ();
+    type State = KittyBackdropState;
+
+    fn create_state(&self, (): &()) -> KittyBackdropState {
+        let mut screen = TerminalScreen::new(20, 60, 100);
+        screen.set_cell_size(tui_lipan::TerminalCellSize::new(9, 18));
+        // Emit a 32x16 RGBA Kitty graphic with varied RGB colors across cells (0,0)..(24,8).
+        let (w, h) = (32u8, 16u8);
+        let mut rgba = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                rgba.push(x * 7 + 20);
+                rgba.push(y * 14 + 24);
+                rgba.push(220 - x * 5);
+                rgba.push(255);
+            }
+        }
+        let payload = encode_base64(&rgba);
+        let esc =
+            format!("\x1b[H\x1b_Ga=T,f=32,s={w},v={h},t=d,i=1,p=1,c=24,r=8,q=2;{payload}\x1b\\");
+        screen.process_bytes(esc.as_bytes());
+        let snapshot = screen.render_snapshot();
+        KittyBackdropState {
+            open: false,
+            snapshot,
+        }
+    }
+
+    fn update(&mut self, msg: KittyBackdropMsg, ctx: &mut Context<Self>) -> Update {
+        match msg {
+            KittyBackdropMsg::Toggle => ctx.state.open = !ctx.state.open,
+            KittyBackdropMsg::Close => ctx.state.open = false,
+        }
+        Update::render()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+        if key.code == KeyCode::Char('m') && key.mods == KeyMods::NONE {
+            ctx.link().send(KittyBackdropMsg::Toggle);
+            return KeyUpdate::handled(Update::render());
+        }
+        KeyUpdate::unhandled(Update::none())
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        let term: Element = Terminal::new()
+            .snapshot(ctx.state.snapshot.clone())
+            .focusable(false)
+            .cursor_blinking(false)
+            .width(Length::Flex(1))
+            .height(Length::Flex(1))
+            .into();
+        let body: Element = if self.with_scope_effect {
+            EffectScope::new()
+                .child(term)
+                .effect(VisualEffect::Monochrome { strength: 1.0 })
+                .into()
+        } else {
+            term
+        };
+        let mut root = ZStack::new().child(
+            Frame::new()
+                .title("Kitty Pane")
+                .border(true)
+                .style(
+                    Style::new()
+                        .bg(Color::Rgb(16, 22, 32))
+                        .fg(Color::Rgb(215, 222, 232)),
+                )
+                .child(body),
+        );
+        if ctx.state.open {
+            let modal: Element = Modal::new()
+                .title("Split Backdrop")
+                .width(Length::Px(28))
+                .padding(1)
+                .frame_style(Style::new().bg(Color::Rgb(34, 48, 70)).fg(Color::White))
+                .backdrop_style(Style::new().transform_bg(self.backdrop))
+                .on_close(ctx.link().callback(|()| KittyBackdropMsg::Close))
+                .child(Text::new("Dims Kitty image below."))
+                .into();
+            root = root.child(modal.key("kitty-backdrop-modal"));
+        }
+        root.into()
+    }
+}
+
+#[test]
+fn split_backdrop_dims_and_tints_kitty_image_with_recolor_composition_parity() {
+    let cases = [
+        ("dim_plain", ColorTransform::dim(0.35), false),
+        (
+            "tint_plain",
+            ColorTransform::tint(Color::Rgb(20, 40, 96), 0.45),
+            false,
+        ),
+        ("dim_over_monochrome", ColorTransform::dim(0.35), true),
+        (
+            "tint_over_monochrome",
+            ColorTransform::tint(Color::Rgb(20, 40, 96), 0.45),
+            true,
+        ),
+    ];
+    for (label, backdrop, with_scope_effect) in cases {
+        let mut single = DrivenHost::new(
+            KittyBackdropScenario {
+                backdrop,
+                with_scope_effect,
+            },
+            64,
+            22,
+            1,
+            true,
+        );
+        let mut multi = DrivenHost::new(
+            KittyBackdropScenario {
+                backdrop,
+                with_scope_effect,
+            },
+            64,
+            22,
+            16,
+            true,
+        );
+        single.step_frame();
+        multi.step_frame();
+        let before_pixels = multi.pixels();
+
+        single.hosted.dispatch(key(KeyCode::Char('m')));
+        multi.hosted.dispatch(key(KeyCode::Char('m')));
+        single.step_frame().expect("single open");
+        let (m_surfaces, _) = multi.step_frame().expect("multi open");
+        assert_eq!(m_surfaces, 2, "{label}: modal must split onto surface 1");
+        let after_pixels = multi.pixels();
+        assert_ne!(
+            before_pixels, after_pixels,
+            "{label}: split backdrop must visibly transform pixels"
+        );
+        assert_eq!(
+            single.pixels(),
+            after_pixels,
+            "{label}: split backdrop over Kitty image must match single-surface pixels exactly"
+        );
+    }
 }
 
 // --- Pixel scrolling scenario ---

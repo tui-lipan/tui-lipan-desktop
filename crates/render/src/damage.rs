@@ -13,8 +13,8 @@ use crate::{
     area::Area,
     layout::{self, Extent},
     scene::{
-        BackdropTransform, Cursor, Damage, Glyph, ImageId, ImagePlacement, Rgba, Row, Scene,
-        Surface, SurfaceId,
+        BackdropKey, BackdropTransform, Cursor, Damage, Glyph, ImageId, ImagePlacement, Rgba, Row,
+        Scene, Surface, SurfaceId,
     },
 };
 
@@ -75,8 +75,14 @@ struct Shown {
 pub(crate) struct ShownSurface {
     id: SurfaceId,
     geometry: Geometry,
-    /// What each row drew, in window pixels.
+    /// What each row drew, in window pixels (clipped to window and surface clip).
     pub(crate) rows: Vec<Area>,
+    /// Unclipped ink bounds of each row in surface-local pixels relative to `(0, 0)`, cached so
+    /// pure `origin`/`clip`/`opacity`/`backdrop` changes translate in O(rows) without re-measuring
+    /// every glyph.
+    local_rows: Vec<Area>,
+    /// Cached [`layout::covers_glyphs`] per row, updated only when that row's cells change.
+    covers_glyphs: Vec<bool>,
     images: Vec<ShownImage>,
 }
 
@@ -114,22 +120,8 @@ impl ShownImage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackdropKey {
-    Dim(u32),
-    Tint { color: [u8; 3], amount: u32 },
-}
-
-impl BackdropKey {
-    fn of(backdrop: Option<BackdropTransform>) -> Option<Self> {
-        match backdrop? {
-            BackdropTransform::Dim(amount) => Some(Self::Dim(amount.clamp(0.0, 1.0).to_bits())),
-            BackdropTransform::Tint { color, amount } => Some(Self::Tint {
-                color,
-                amount: amount.clamp(0.0, 1.0).to_bits(),
-            }),
-        }
-    }
+fn backdrop_key(backdrop: Option<BackdropTransform>) -> Option<BackdropKey> {
+    backdrop.map(BackdropTransform::key)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,7 +140,7 @@ impl Geometry {
             origin: layout::origin(surface),
             clip: surface.clip.into(),
             opacity: layout::opacity(surface),
-            backdrop: BackdropKey::of(surface.backdrop),
+            backdrop: backdrop_key(surface.backdrop),
             columns: surface.columns,
             rows: surface.rows.len(),
         }
@@ -249,12 +241,13 @@ impl Tracker {
 fn add_text_over_changes(region: &mut Region, scene: &Scene, surfaces: &[ShownSurface]) {
     let mut affected = Vec::new();
     for (surface, shown) in scene.surfaces.iter().zip(surfaces).skip(1) {
-        for (index, (row, ink)) in surface.rows.iter().zip(&shown.rows).enumerate() {
+        for (index, (&ink, &covered)) in shown.rows.iter().zip(&shown.covers_glyphs).enumerate() {
+            if covered {
+                continue;
+            }
             let cells = layout::cells(surface, index, &(0..surface.columns), &scene.metrics);
-            if region.intersects(cells.intersect(shown.geometry.clip))
-                && !layout::covers_glyphs(row)
-            {
-                affected.push(*ink);
+            if region.intersects(cells.intersect(shown.geometry.clip)) {
+                affected.push(ink);
             }
         }
     }
@@ -282,20 +275,28 @@ impl Seen<'_> {
         let geometry = Geometry::of(surface);
         let bounds = self.window.intersect(geometry.clip);
         let images = ShownImage::all(surface, bounds, self.revisions);
-        let mut measure = |index: usize, row: &Row| {
-            layout::row_area(surface, index, row, self.metrics, extent).intersect(bounds)
-        };
-        let rows = match old {
+        let mut measure_local =
+            |index: usize, row: &Row| layout::row_area_local(index, row, self.metrics, extent);
+        let clip_local = |local: Area| local.translate(geometry.origin).intersect(bounds);
+        let (rows, local_rows, covers_glyphs) = match old {
             Some(old) if old.geometry == geometry => {
                 for area in changed(&old.images, &images).chain(changed(&images, &old.images)) {
                     region.add(area);
                 }
                 let mut rows = old.rows;
+                let mut local_rows = old.local_rows;
+                let mut covers_glyphs = old.covers_glyphs;
                 let mut redraw = |index: usize| {
-                    if let (Some(area), Some(row)) = (rows.get_mut(index), surface.rows.get(index))
-                    {
+                    if let (Some(area), Some(local), Some(covered), Some(row)) = (
+                        rows.get_mut(index),
+                        local_rows.get_mut(index),
+                        covers_glyphs.get_mut(index),
+                        surface.rows.get(index),
+                    ) {
                         region.add(*area);
-                        *area = measure(index, row);
+                        *local = measure_local(index, row);
+                        *covered = layout::covers_glyphs(row);
+                        *area = clip_local(*local);
                         region.add(*area);
                     }
                 };
@@ -312,24 +313,63 @@ impl Seen<'_> {
                         }
                     }
                 }
-                rows
+                (rows, local_rows, covers_glyphs)
+            }
+            Some(old)
+                if old.geometry.columns == geometry.columns
+                    && old.geometry.rows == geometry.rows
+                    && !matches!(surface.damage, Damage::Full) =>
+            {
+                let mut local_rows = old.local_rows;
+                let mut covers_glyphs = old.covers_glyphs;
+                if let Damage::Rows(changed) = &surface.damage {
+                    for &row_idx in changed {
+                        let index = usize::from(row_idx);
+                        if let (Some(local), Some(covered), Some(row)) = (
+                            local_rows.get_mut(index),
+                            covers_glyphs.get_mut(index),
+                            surface.rows.get(index),
+                        ) {
+                            *local = measure_local(index, row);
+                            *covered = layout::covers_glyphs(row);
+                        }
+                    }
+                }
+                let rows: Vec<Area> = local_rows.iter().copied().map(clip_local).collect();
+                let gone_rows = old.rows.into_iter();
+                let gone_images = old.images.into_iter().flat_map(|image| image.areas);
+                let shown_images = images.iter().flat_map(|image| image.areas.iter().copied());
+                gone_rows
+                    .chain(gone_images)
+                    .chain(rows.iter().copied())
+                    .chain(shown_images)
+                    .for_each(|area| region.add(area));
+                (rows, local_rows, covers_glyphs)
             }
             old => {
-                let rows: Vec<Area> = (surface.rows.iter().enumerate())
-                    .map(|(index, row)| measure(index, row))
-                    .collect();
+                let mut local_rows = Vec::with_capacity(surface.rows.len());
+                let mut rows = Vec::with_capacity(surface.rows.len());
+                let mut covers_glyphs = Vec::with_capacity(surface.rows.len());
+                for (index, row) in surface.rows.iter().enumerate() {
+                    let local = measure_local(index, row);
+                    rows.push(clip_local(local));
+                    local_rows.push(local);
+                    covers_glyphs.push(layout::covers_glyphs(row));
+                }
                 let gone = old.into_iter().flat_map(ShownSurface::areas);
                 let shown = images.iter().flat_map(|image| image.areas.iter().copied());
                 gone.chain(rows.iter().copied())
                     .chain(shown)
                     .for_each(|area| region.add(area));
-                rows
+                (rows, local_rows, covers_glyphs)
             }
         };
         ShownSurface {
             id: surface.id,
             geometry,
             rows,
+            local_rows,
+            covers_glyphs,
             images,
         }
     }
@@ -365,7 +405,7 @@ fn same_backdrops(old: &[ShownSurface], new: &[Surface]) -> bool {
         .filter_map(|surface| Some((surface.id, surface.geometry.backdrop?)));
     let new_backdrops = new
         .iter()
-        .filter_map(|surface| Some((surface.id, BackdropKey::of(surface.backdrop)?)));
+        .filter_map(|surface| Some((surface.id, backdrop_key(surface.backdrop)?)));
     old_backdrops.eq(new_backdrops)
 }
 
@@ -498,5 +538,62 @@ mod tests {
         assert!(tracker.advance(&scene, &mut |_| None).is_empty());
         scene.images[0].revision = 1;
         assert_eq!(tracker.advance(&scene, &mut |_| None).areas(), shown);
+    }
+
+    #[test]
+    fn origin_shift_reuses_local_row_areas_without_remeasuring_glyphs() {
+        let size = PixelSize {
+            width: 100,
+            height: 100,
+        };
+        let mut scene = Scene {
+            size,
+            metrics: CellMetrics {
+                cell: PixelSize {
+                    width: 10,
+                    height: 20,
+                },
+                baseline: 15,
+                underline_position: 17,
+                underline_thickness: 1,
+                strikethrough_position: 10,
+                strikethrough_thickness: 1,
+                box_thickness: 1,
+            },
+            background: COLOR,
+            surfaces: vec![Surface {
+                id: SurfaceId(1),
+                origin: PixelPoint { x: 0.0, y: 0.0 },
+                clip: tui_lipan_desktop_text::PixelRect {
+                    origin: PixelOffset { x: 0, y: 20 },
+                    size: PixelSize {
+                        width: 100,
+                        height: 60,
+                    },
+                },
+                opacity: 1.0,
+                backdrop: None,
+                columns: 10,
+                rows: vec![row(0..10); 5],
+                images: Vec::new(),
+                damage: Damage::None,
+            }],
+            cursor: None,
+            images: Vec::new(),
+            recolors: Vec::new(),
+        };
+        let mut tracker = Tracker::new();
+        let _ = tracker.advance(&scene, &mut |_| None);
+
+        // Shifting origin with Damage::None must translate cached local row areas without calling
+        // extent, while still damaging the clipped old+new bounds.
+        scene.surfaces[0].origin = PixelPoint { x: 0.0, y: -7.0 };
+        let mut extent_calls = 0usize;
+        let region = tracker.advance(&scene, &mut |_| {
+            extent_calls += 1;
+            None
+        });
+        assert_eq!(extent_calls, 0);
+        assert_eq!(region.areas(), [area(0, 20, 100, 80)]);
     }
 }

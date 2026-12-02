@@ -373,6 +373,92 @@ fn images_recolored() {
     }
 }
 
+/// A split surface's `BackdropTransform` dims/tints images on surfaces below it and composes
+/// with any existing `Channels` or `Cube` recolor table already applied to those images.
+#[test]
+fn images_recolored_under_split_backdrop_compose() {
+    use tui_lipan_desktop_render::BackdropTransform;
+
+    let mut fonts = fonts(1.0);
+    let mut scene = scene(&fonts, 6, 2, rgb(0x0018_1825));
+    add(
+        &mut scene,
+        1,
+        (0.0, 0.0),
+        6,
+        vec![Line::default(), Line::default()],
+    );
+    let color = |x: u32, y: u32| {
+        let value = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
+        [value(x * 6), value(y * 12), value(255 - x * 3), 255]
+    };
+    add_image(&mut scene, 1, 0, picture(40, 20, color));
+    place(
+        &mut scene,
+        1,
+        rect(0, 0, 40, 20),
+        rect(0, 0, 40, 20),
+        ImagePlane::AboveText,
+    );
+    add_recolor(&mut scene, 1, channels(|_, value| 255 - value));
+    let levels = 4;
+    let cube = |index: usize| {
+        let value = |value: usize| u8::try_from(value).unwrap_or(u8::MAX);
+        [value(index * 4), value(255 - index * 2), value(index)]
+    };
+    let colors = (0..levels * levels * levels).map(cube).collect();
+    add_recolor(&mut scene, 2, Table::Cube { levels, colors });
+    scene.surfaces[0].images[0].recolored = vec![
+        RecolorArea {
+            area: rect(0, 0, 20, 20),
+            recolor: RecolorId(1),
+        },
+        RecolorArea {
+            area: rect(20, 0, 10, 20),
+            recolor: RecolorId(2),
+        },
+    ];
+    // Split surface above with Dim(0.35), plus another with Tint([20, 40, 90], 0.4).
+    add(&mut scene, 2, (48.0, 0.0), 1, vec![Line::default()]);
+    scene.surfaces[1].backdrop = Some(BackdropTransform::Dim(0.35));
+    add(&mut scene, 3, (48.0, 0.0), 1, vec![Line::default()]);
+    scene.surfaces[2].backdrop = Some(BackdropTransform::Tint {
+        color: [20, 40, 90],
+        amount: 0.4,
+    });
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0.0..=255.0 before casting to u8"
+    )]
+    let to_u8 = |value: f32| value.round().clamp(0.0, 255.0) as u8;
+    let apply = |[r, g, b]: [u8; 3]| -> [u8; 3] {
+        let dim = |c: u8| to_u8(f32::from(c) * 0.65_f32);
+        let tint = |c: u8, t: u8| to_u8(f32::from(c) * 0.6_f32 + f32::from(t) * 0.4_f32);
+        [tint(dim(r), 20), tint(dim(g), 40), tint(dim(b), 90)]
+    };
+
+    let mut renderer = renderer();
+    let pixels = draw(&mut renderer, &mut fonts, &scene);
+    let width = scene.size.width as usize;
+    for y in 0..20 {
+        for x in 0..40 {
+            let at = (y as usize * width + x as usize) * 4;
+            let [r, g, b, _] = color(x, y);
+            let base = match x {
+                0..20 => [255 - r, 255 - g, 255 - b],
+                20..30 => {
+                    let level = |value: u8| usize::from(value) * levels / 256;
+                    cube((level(r) * levels + level(g)) * levels + level(b))
+                }
+                _ => [r, g, b],
+            };
+            assert_eq!(pixels.rgba[at..at + 3], apply(base), "at {x}, {y}");
+        }
+    }
+}
+
 /// Images scaled up are interpolated between texels; scaled down, they average what they cover.
 /// Neither bleeds the color of transparent texels or of texels outside the source.
 #[test]
@@ -477,4 +563,109 @@ fn images_scaled() {
     let mut renderer = renderer();
     let pixels = draw(&mut renderer, &mut fonts, &scene);
     assert_reference("images-scaled", &renderer, &pixels);
+}
+
+/// An opaque upper surface (`opacity == 1.0`, full opaque row backgrounds) skips painting occluded
+/// lower-surface quads without altering a single pixel, while a surface with a transparent hole
+/// leaves the lower surface visible through the hole.
+#[test]
+fn opaque_upper_surface_occludes_lower_with_exact_pixel_parity() {
+    let mut fonts = fonts(1.0);
+    let mut base = scene(&fonts, 20, 6, rgb(0x0010_1418));
+    let lower_rows: Vec<Line> = (0..6)
+        .map(|row| {
+            let text = format!("LOWER-ROW-{row:02}-CONTENT");
+            Line::default().background(0..20, rgb(0x0024_3040)).regular(
+                &mut fonts,
+                0,
+                &text,
+                rgb(0x00ff_d080),
+            )
+        })
+        .collect();
+    add(&mut base, 1, (0.0, 0.0), 20, lower_rows);
+    let cell = base.metrics.cell;
+    let upper_rows: Vec<Line> = (0..4)
+        .map(|row| {
+            let text = format!("UPPER-{row:02}-OPAQUE");
+            Line::default().background(0..14, rgb(0x0030_1828)).regular(
+                &mut fonts,
+                0,
+                &text,
+                rgb(0x00e0_f0ff),
+            )
+        })
+        .collect();
+    add(
+        &mut base,
+        2,
+        (
+            f32::from(u16::try_from(2 * cell.width).unwrap_or(0)),
+            f32::from(u16::try_from(cell.height).unwrap_or(0)) - 5.0,
+        ),
+        14,
+        upper_rows,
+    );
+    base.surfaces[1].clip = tui_lipan_desktop_text::PixelRect {
+        origin: PixelOffset {
+            x: i32::try_from(2 * cell.width).unwrap_or(0),
+            y: i32::try_from(cell.height).unwrap_or(0),
+        },
+        size: PixelSize {
+            width: 14 * cell.width,
+            height: 3 * cell.height,
+        },
+    };
+
+    let mut r_occluded = renderer();
+    let occluded = draw(&mut r_occluded, &mut fonts, &base);
+
+    let mut lower_only = scene(&fonts, 20, 6, rgb(0x0010_1418));
+    lower_only.surfaces.push(base.surfaces[0].clone());
+    let mut r_lower = renderer();
+    let lower_px = draw(&mut r_lower, &mut fonts, &lower_only);
+
+    let mut upper_only = scene(&fonts, 20, 6, rgb(0x0010_1418));
+    upper_only.surfaces.push(base.surfaces[1].clone());
+    let mut r_upper = renderer();
+    let upper_px = draw(&mut r_upper, &mut fonts, &upper_only);
+
+    let clip = base.surfaces[1].clip;
+    let clip_x = usize::try_from(clip.origin.x).unwrap_or(0);
+    let clip_y = usize::try_from(clip.origin.y).unwrap_or(0);
+    let clip_r = clip_x + usize::try_from(clip.size.width).unwrap_or(0);
+    let clip_b = clip_y + usize::try_from(clip.size.height).unwrap_or(0);
+    let w = usize::try_from(base.size.width).unwrap_or(0);
+    let h = usize::try_from(base.size.height).unwrap_or(0);
+    for y in 0..h {
+        for x in 0..w {
+            let inside = x >= clip_x && x < clip_r && y >= clip_y && y < clip_b;
+            let at = (y * w + x) * 4;
+            let expected = if inside {
+                &upper_px.rgba[at..at + 4]
+            } else {
+                &lower_px.rgba[at..at + 4]
+            };
+            assert_eq!(
+                &occluded.rgba[at..at + 4],
+                expected,
+                "pixel mismatch at ({x}, {y}) inside={inside}"
+            );
+        }
+    }
+
+    // Knock a transparent hole into row 1 of the upper surface: occlusion must not hide lower.
+    let mut with_hole = base;
+    with_hole.surfaces[1].rows[1].backgrounds.clear();
+    with_hole.surfaces[1].rows[1].glyphs.clear();
+    let mut r_hole = renderer();
+    let hole_px = draw(&mut r_hole, &mut fonts, &with_hole);
+    let sample_x = usize::try_from(4 * cell.width).unwrap_or(0);
+    let sample_y = usize::try_from(2 * cell.height - 2).unwrap_or(0);
+    let at = (sample_y * w + sample_x) * 4;
+    assert_eq!(
+        &hole_px.rgba[at..at + 4],
+        &lower_px.rgba[at..at + 4],
+        "transparent row on upper surface must reveal lower surface"
+    );
 }

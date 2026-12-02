@@ -49,17 +49,21 @@ Under these rules:
   backdrop), solid-bg `Popover`s, and solid-bg `Toast`s (including sliding and restacking toasts)
   split into their own surfaces.
 - `modal_animation` uses `PortalReveal` (`uses_backdrop() == true`), so it stays merged into
-  surface `0`. With `PortalReveal` removed, its `transform_bg(dim(0.35))` backdrop composites on
-  the host via `Surface.backdrop`.
+  surface `0` across enter, settled open, and exit (checked via
+  `VisibilityAnimation::uses_backdrop_effect()` so settling never flips `1 <-> 2` surfaces). With
+  `PortalReveal` removed, its `transform_bg(dim(0.35))` backdrop composites on the host via
+  `Surface.backdrop`.
 
 ### Compositable backdrop transforms
 
 When an overlay's `backdrop` style sets only `bg_transform` to `ColorTransform::Dim` or
 `ColorTransform::Tint`, `tui-lipan` emits `Surface.backdrop = Some(BackdropTransform::Dim(amount))`
-or `Tint { color, amount }` (scaled by the overlay's animation visibility progress). The host
-applies active backdrop transforms in back-to-front order to the frame background, lower surfaces'
-`BackgroundRun` colors, and the linear-corrected glyph background reference (`blend::background`),
-matching one-surface cell transforms bit for bit with zero cell conversions during enter and exit.
+or `Tint { color, amount }` (scaled by the overlay's animation visibility progress) and excludes
+split overlays from `ImageScene` backdrop baking. The host applies active backdrop transforms in
+back-to-front order to the frame background, lower surfaces' `BackgroundRun` colors, the
+linear-corrected glyph background reference (`blend::background`), and lower surfaces'
+`ImagePlacement`s (composing stacked split backdrops with any existing `Channels` or `Cube` GPU
+recolor LUT), matching one-surface transforms with zero cell conversions during enter and exit.
 `VisualEffect::Custom` with `uses_backdrop()` always merges because an arbitrary callback can
 inspect any cell beneath it.
 
@@ -192,3 +196,20 @@ overlays) while motion is in flight:
   no ancestor `EffectScope` or custom/color animation blocks splitting, and no later non-promoted
   sibling overlaps the pane's visual bounds.
 - Demonstrated end to end by tui-lipan's `animated_panes` gallery example.
+
+## Zero-repaint surface motion and occluded-surface culling
+
+- **Skip cell repaint on pure motion frames (`tui-lipan`)**: `DirtyLevel::SurfaceMotionOnly` and
+  `Screen::draw_surface_motion` update existing split surfaces' `origin`, `clip`, `opacity`, and
+  `backdrop` directly on `Presentation` without repainting ratatui cell buffers or diffing cells.
+  It runs only on `HostScreen` (`max_surfaces > 1`) when every animating/scrolling node is already
+  backed by an active split surface, no live terminal or text output changed, scroll overscan
+  directions are unchanged, and no surface cursor crosses its clip boundary; any other condition
+  falls back to a normal paint. `TerminalScreen` always returns `Ok(false)`.
+- **Cached local row bounds and opaque occlusion (`crates/render`)**: `damage::Tracker` caches
+  surface-local unclipped row bounds and `covers_glyphs` flags per surface so pure
+  `origin`/`clip`/`opacity`/`backdrop` changes translate in O(rows) without re-measuring glyphs.
+  `paint` computes a conservative opaque cover rectangle for each `opacity >= 1.0` surface whose
+  visible rows have gap-free alpha-255 backgrounds and subtracts higher covers from lower surfaces'
+  draw areas, avoiding redundant lower-surface quad emission underneath opaque scrolling or
+  animating surfaces.
