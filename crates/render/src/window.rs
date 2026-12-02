@@ -50,7 +50,7 @@ enum Fit {
 pub(crate) struct WindowSurface {
     surface: wgpu::Surface<'static>,
     presenter: Option<Presenter>,
-    configured: Option<PixelSize>,
+    configured: Option<(PixelSize, bool)>,
     fit: Fit,
 }
 
@@ -71,7 +71,12 @@ impl WindowSurface {
         &self.surface
     }
 
-    fn configure(&mut self, gpu: &Gpu, size: PixelSize) -> Result<(), RenderError> {
+    fn configure(
+        &mut self,
+        gpu: &Gpu,
+        size: PixelSize,
+        transparent: bool,
+    ) -> Result<(), RenderError> {
         let caps = self.surface.get_capabilities(&gpu.adapter);
         // A format that takes our bytes as they are; otherwise one that encodes them back.
         let format = (caps.formats.iter())
@@ -85,7 +90,17 @@ impl WindowSurface {
             .copied()
             .ok_or_else(|| RenderError::Surface("no 8-bit format".to_owned()))?;
         let pick = |wanted: wgpu::CompositeAlphaMode| caps.alpha_modes.contains(&wanted);
-        let alpha_mode = if pick(wgpu::CompositeAlphaMode::Opaque) {
+        let alpha_mode = if transparent {
+            if pick(wgpu::CompositeAlphaMode::PreMultiplied) {
+                wgpu::CompositeAlphaMode::PreMultiplied
+            } else if pick(wgpu::CompositeAlphaMode::PostMultiplied) {
+                wgpu::CompositeAlphaMode::PostMultiplied
+            } else if pick(wgpu::CompositeAlphaMode::Inherit) {
+                wgpu::CompositeAlphaMode::Inherit
+            } else {
+                wgpu::CompositeAlphaMode::Auto
+            }
+        } else if pick(wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque
         } else {
             wgpu::CompositeAlphaMode::Auto
@@ -111,10 +126,14 @@ impl WindowSurface {
             },
         );
         gpu.check()?;
-        if self.presenter.as_ref().map(Presenter::format) != Some(format) {
-            self.presenter = Some(Presenter::new(&gpu.device, format));
+        let presenter_matches = self
+            .presenter
+            .as_ref()
+            .is_some_and(|p| p.format() == format && p.alpha_mode() == alpha_mode);
+        if !presenter_matches {
+            self.presenter = Some(Presenter::new(&gpu.device, format, alpha_mode));
         }
-        self.configured = Some(size);
+        self.configured = Some((size, transparent));
         Ok(())
     }
 
@@ -124,11 +143,12 @@ impl WindowSurface {
         handle: &dyn Handle,
         gpu: &Gpu,
         target: &Target,
+        transparent: bool,
         before_present: impl FnOnce(),
     ) -> Result<Outcome, RenderError> {
         for _ in 0..ATTEMPTS {
-            if self.configured != Some(target.size) {
-                self.configure(gpu, target.size)?;
+            if self.configured != Some((target.size, transparent)) {
+                self.configure(gpu, target.size, transparent)?;
             }
             let (texture, suboptimal) = match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(texture) => (texture, false),

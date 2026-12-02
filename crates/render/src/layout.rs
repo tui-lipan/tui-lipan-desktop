@@ -6,7 +6,7 @@ use tui_lipan_desktop_text::{CellMetrics, PixelOffset, PixelRect, PixelSize};
 
 use crate::{
     area::Area,
-    scene::{Decoration, DecorationKind, Glyph, Row, Surface},
+    scene::{Decoration, DecorationKind, Glyph, Rgba, Row, Surface},
 };
 
 /// The image of a glyph: its offset from the glyph's cell, and its size.
@@ -46,6 +46,129 @@ pub(crate) fn opacity(surface: &Surface) -> f32 {
     } else {
         surface.opacity.clamp(0.0, 1.0)
     }
+}
+
+/// The rounded-rectangle corner radius in physical pixels (`0.0` when square).
+pub(crate) fn corner_radius(surface: &Surface) -> f32 {
+    if surface.corner_radius.is_finite() {
+        surface.corner_radius.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The surface's unclipped cell rectangle in window pixels.
+pub(crate) fn surface_box(surface: &Surface, metrics: &CellMetrics) -> Area {
+    let origin = origin(surface);
+    Area::at(
+        origin.x,
+        origin.y,
+        u32::from(surface.columns).saturating_mul(metrics.cell.width),
+        u32::try_from(surface.rows.len())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(metrics.cell.height),
+    )
+}
+
+/// Resolved window-space geometry of a surface's drop shadow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ShadowLayout {
+    /// Casting box in window pixels (surface box shifted by offset and expanded by spread).
+    pub(crate) caster: Area,
+    /// Clipped window pixels covered by the blurred shadow.
+    pub(crate) area: Area,
+    /// Rounded corner radius of the casting box in physical pixels.
+    pub(crate) corner_radius: f32,
+    /// Gaussian standard deviation in physical pixels (`blur * 0.5`).
+    pub(crate) sigma: f32,
+    /// Straight-alpha sRGB color with opacity already scaled by `surface.opacity`.
+    pub(crate) color: Rgba,
+}
+
+/// Computes the window-space shadow geometry and clipped bounding box for `surface`.
+pub(crate) fn shadow(
+    surface: &Surface,
+    metrics: &CellMetrics,
+    window: Area,
+) -> Option<ShadowLayout> {
+    let shadow = surface.shadow?;
+    let surface_opacity = opacity(surface);
+    let shadow_opacity = if shadow.opacity.is_finite() {
+        shadow.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0.0..=255.0 before cast"
+    )]
+    let alpha = (shadow_opacity * surface_opacity * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return None;
+    }
+    let base = surface_box(surface, metrics);
+    if base.is_empty() {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "offset/spread saturate cleanly and clip to window"
+    )]
+    let round_i32 = |v: f32| if v.is_finite() { v.round() as i32 } else { 0 };
+    let dx = round_i32(shadow.offset.x);
+    let dy = round_i32(shadow.offset.y);
+    let spread = round_i32(shadow.spread);
+    let caster = Area {
+        left: base.left.saturating_add(dx).saturating_sub(spread),
+        top: base.top.saturating_add(dy).saturating_sub(spread),
+        right: base.right.saturating_add(dx).saturating_add(spread),
+        bottom: base.bottom.saturating_add(dy).saturating_add(spread),
+    };
+    if caster.is_empty() {
+        return None;
+    }
+    let blur = if shadow.blur.is_finite() {
+        shadow.blur.max(0.0)
+    } else {
+        0.0
+    };
+    let sigma = blur * 0.5;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "sigma is finite and non-negative"
+    )]
+    let reach = (3.0 * sigma).ceil() as i32 + 1;
+    let area = Area {
+        left: caster.left.saturating_sub(reach),
+        top: caster.top.saturating_sub(reach),
+        right: caster.right.saturating_add(reach),
+        bottom: caster.bottom.saturating_add(reach),
+    }
+    .intersect(window);
+    if area.is_empty() {
+        return None;
+    }
+    let radius = corner_radius(surface);
+    let caster_radius = if radius > 0.0 {
+        let spread_f = if shadow.spread.is_finite() {
+            shadow.spread.max(0.0)
+        } else {
+            0.0
+        };
+        (radius + spread_f).max(0.0)
+    } else {
+        0.0
+    };
+    Some(ShadowLayout {
+        caster,
+        area,
+        corner_radius: caster_radius,
+        sigma,
+        color: Rgba([shadow.color[0], shadow.color[1], shadow.color[2], alpha]),
+    })
 }
 
 fn pixels(value: u32) -> i32 {

@@ -75,9 +75,17 @@ pub(crate) enum Paint {
         height: u32,
         under: Rgba,
     },
-    /// The finished surface in the layer target.
+    /// Soft analytical drop shadow behind a surface.
+    Shadow {
+        bounds: Area,
+        corner_radius: f32,
+        sigma: f32,
+    },
+    /// The finished surface in the layer target, optionally clipped to a rounded rectangle.
     Layer {
         opacity: f32,
+        bounds: Area,
+        corner_radius: f32,
     },
 }
 
@@ -110,7 +118,48 @@ impl Quad {
                 height,
                 under,
             } => (5, start, thickness, height, 0, under),
-            Paint::Layer { opacity } => (0, none, 0, 0, opacity.to_bits(), opaque),
+            Paint::Shadow {
+                bounds,
+                corner_radius,
+                sigma,
+            } => {
+                let w = u32::try_from(bounds.right.saturating_sub(bounds.left))
+                    .unwrap_or(0)
+                    .min(u32::from(u16::MAX));
+                let h = u32::try_from(bounds.bottom.saturating_sub(bounds.top))
+                    .unwrap_or(0)
+                    .min(u32::from(u16::MAX));
+                (
+                    6,
+                    PixelOffset {
+                        x: bounds.left,
+                        y: bounds.top,
+                    },
+                    w | (h << 16),
+                    corner_radius.to_bits(),
+                    sigma.to_bits(),
+                    opaque,
+                )
+            }
+            Paint::Layer {
+                opacity,
+                bounds,
+                corner_radius,
+            } => {
+                let w = u32::try_from(bounds.right.saturating_sub(bounds.left)).unwrap_or(0);
+                let h = u32::try_from(bounds.bottom.saturating_sub(bounds.top)).unwrap_or(0);
+                (
+                    w,
+                    PixelOffset {
+                        x: bounds.left,
+                        y: bounds.top,
+                    },
+                    h,
+                    corner_radius.to_bits(),
+                    opacity.to_bits(),
+                    opaque,
+                )
+            }
         };
         let Area {
             left,

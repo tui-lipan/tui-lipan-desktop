@@ -30,5 +30,5 @@ pub use scene::{
     BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind,
     Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint,
     Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface,
-    SurfaceId,
+    SurfaceId, SurfaceShadow,
 };

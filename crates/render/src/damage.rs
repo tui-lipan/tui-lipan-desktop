@@ -14,7 +14,7 @@ use crate::{
     layout::{self, Extent},
     scene::{
         BackdropKey, BackdropTransform, Cursor, Damage, Glyph, ImageId, ImagePlacement, Rgba, Row,
-        Scene, Surface, SurfaceId,
+        Scene, ShadowKey, Surface, SurfaceId, SurfaceShadow,
     },
 };
 
@@ -84,6 +84,8 @@ pub(crate) struct ShownSurface {
     /// Cached [`layout::covers_glyphs`] per row, updated only when that row's cells change.
     covers_glyphs: Vec<bool>,
     images: Vec<ShownImage>,
+    /// Window-clipped drop-shadow bounds drawn behind this surface (empty when unshadowed).
+    shadow_area: Area,
 }
 
 /// A placement as drawn: with its image's revision, and where it shows in window pixels.
@@ -124,12 +126,18 @@ fn backdrop_key(backdrop: Option<BackdropTransform>) -> Option<BackdropKey> {
     backdrop.map(BackdropTransform::key)
 }
 
+fn shadow_key(shadow: Option<SurfaceShadow>) -> Option<ShadowKey> {
+    shadow.map(SurfaceShadow::key)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Geometry {
     origin: PixelOffset,
     clip: Area,
     opacity: f32,
     backdrop: Option<BackdropKey>,
+    corner_radius: u32,
+    shadow: Option<ShadowKey>,
     columns: u16,
     rows: usize,
 }
@@ -141,6 +149,8 @@ impl Geometry {
             clip: surface.clip.into(),
             opacity: layout::opacity(surface),
             backdrop: backdrop_key(surface.backdrop),
+            corner_radius: layout::corner_radius(surface).to_bits(),
+            shadow: shadow_key(surface.shadow),
             columns: surface.columns,
             rows: surface.rows.len(),
         }
@@ -275,46 +285,21 @@ impl Seen<'_> {
         let geometry = Geometry::of(surface);
         let bounds = self.window.intersect(geometry.clip);
         let images = ShownImage::all(surface, bounds, self.revisions);
+        let shadow_area = layout::shadow(surface, self.metrics, self.window)
+            .map_or(Area::default(), |shadow| shadow.area);
         let mut measure_local =
             |index: usize, row: &Row| layout::row_area_local(index, row, self.metrics, extent);
         let clip_local = |local: Area| local.translate(geometry.origin).intersect(bounds);
         let (rows, local_rows, covers_glyphs) = match old {
-            Some(old) if old.geometry == geometry => {
-                for area in changed(&old.images, &images).chain(changed(&images, &old.images)) {
-                    region.add(area);
-                }
-                let mut rows = old.rows;
-                let mut local_rows = old.local_rows;
-                let mut covers_glyphs = old.covers_glyphs;
-                let mut redraw = |index: usize| {
-                    if let (Some(area), Some(local), Some(covered), Some(row)) = (
-                        rows.get_mut(index),
-                        local_rows.get_mut(index),
-                        covers_glyphs.get_mut(index),
-                        surface.rows.get(index),
-                    ) {
-                        region.add(*area);
-                        *local = measure_local(index, row);
-                        *covered = layout::covers_glyphs(row);
-                        *area = clip_local(*local);
-                        region.add(*area);
-                    }
-                };
-                match &surface.damage {
-                    Damage::None => {}
-                    Damage::Rows(changed) => {
-                        for row in changed {
-                            redraw(usize::from(*row));
-                        }
-                    }
-                    Damage::Full => {
-                        for row in 0..surface.rows.len() {
-                            redraw(row);
-                        }
-                    }
-                }
-                (rows, local_rows, covers_glyphs)
-            }
+            Some(old) if old.geometry == geometry => self.update_same_geometry(
+                region,
+                surface,
+                old,
+                &images,
+                geometry.origin,
+                bounds,
+                extent,
+            ),
             Some(old)
                 if old.geometry.columns == geometry.columns
                     && old.geometry.rows == geometry.rows
@@ -336,13 +321,15 @@ impl Seen<'_> {
                     }
                 }
                 let rows: Vec<Area> = local_rows.iter().copied().map(clip_local).collect();
-                let gone_rows = old.rows.into_iter();
                 let gone_images = old.images.into_iter().flat_map(|image| image.areas);
                 let shown_images = images.iter().flat_map(|image| image.areas.iter().copied());
-                gone_rows
+                old.rows
+                    .into_iter()
                     .chain(gone_images)
+                    .chain(std::iter::once(old.shadow_area))
                     .chain(rows.iter().copied())
                     .chain(shown_images)
+                    .chain(std::iter::once(shadow_area))
                     .for_each(|area| region.add(area));
                 (rows, local_rows, covers_glyphs)
             }
@@ -360,6 +347,7 @@ impl Seen<'_> {
                 let shown = images.iter().flat_map(|image| image.areas.iter().copied());
                 gone.chain(rows.iter().copied())
                     .chain(shown)
+                    .chain(std::iter::once(shadow_area))
                     .for_each(|area| region.add(area));
                 (rows, local_rows, covers_glyphs)
             }
@@ -371,7 +359,55 @@ impl Seen<'_> {
             local_rows,
             covers_glyphs,
             images,
+            shadow_area,
         }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal damage-update helper")]
+    fn update_same_geometry(
+        &self,
+        region: &mut Region,
+        surface: &Surface,
+        old: ShownSurface,
+        images: &[ShownImage],
+        origin: PixelOffset,
+        bounds: Area,
+        extent: &mut dyn FnMut(&Glyph) -> Option<Extent>,
+    ) -> (Vec<Area>, Vec<Area>, Vec<bool>) {
+        for area in changed(&old.images, images).chain(changed(images, &old.images)) {
+            region.add(area);
+        }
+        let mut rows = old.rows;
+        let mut local_rows = old.local_rows;
+        let mut covers_glyphs = old.covers_glyphs;
+        let mut redraw = |index: usize| {
+            if let (Some(area), Some(local), Some(covered), Some(row)) = (
+                rows.get_mut(index),
+                local_rows.get_mut(index),
+                covers_glyphs.get_mut(index),
+                surface.rows.get(index),
+            ) {
+                region.add(*area);
+                *local = layout::row_area_local(index, row, self.metrics, extent);
+                *covered = layout::covers_glyphs(row);
+                *area = local.translate(origin).intersect(bounds);
+                region.add(*area);
+            }
+        };
+        match &surface.damage {
+            Damage::None => {}
+            Damage::Rows(changed) => {
+                for row in changed {
+                    redraw(usize::from(*row));
+                }
+            }
+            Damage::Full => {
+                for row in 0..surface.rows.len() {
+                    redraw(row);
+                }
+            }
+        }
+        (rows, local_rows, covers_glyphs)
     }
 }
 
@@ -386,7 +422,10 @@ impl ShownSurface {
     /// Everything the surface drew.
     fn areas(self) -> impl Iterator<Item = Area> {
         let images = self.images.into_iter().flat_map(|image| image.areas);
-        self.rows.into_iter().chain(images)
+        self.rows
+            .into_iter()
+            .chain(images)
+            .chain(std::iter::once(self.shadow_area))
     }
 }
 
@@ -488,6 +527,8 @@ mod tests {
                 },
                 opacity: 1.0,
                 backdrop: None,
+                corner_radius: 0.0,
+                shadow: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
                 images: Vec::new(),
@@ -573,6 +614,8 @@ mod tests {
                 },
                 opacity: 1.0,
                 backdrop: None,
+                corner_radius: 0.0,
+                shadow: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
                 images: Vec::new(),

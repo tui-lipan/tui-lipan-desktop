@@ -177,10 +177,11 @@ impl Renderer {
         if !self.stale {
             return Ok(Outcome::Unchanged);
         }
+        let transparent = scene.background.0[3] < u8::MAX;
         let outcome = match (&mut live.window, &self.output, &gpu.target) {
             (Some(window), Output::Window(handle), Some(target)) => {
                 let handle = handle.as_ref();
-                window.present(&live.instance, handle, gpu, target, || {
+                window.present(&live.instance, handle, gpu, target, transparent, || {
                     if let Some(run) = before_present.take() {
                         run();
                     }

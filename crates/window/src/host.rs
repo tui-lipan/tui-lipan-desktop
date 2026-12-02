@@ -71,6 +71,8 @@ pub struct WindowOptions {
     pub logical_size: [f64; 2],
     /// Optional window-chrome theme override (`None` follows the system theme).
     pub theme: Option<ColorScheme>,
+    /// Request a compositor-alpha transparent window surface (Wayland / composited X11).
+    pub transparent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -485,6 +487,7 @@ impl<A: WindowApp> Host<A> {
         let [width, height] = self.options.logical_size;
         let attributes = Window::default_attributes()
             .with_visible(false)
+            .with_transparent(self.options.transparent)
             .with_title(&self.options.title)
             .with_inner_size(LogicalSize::new(width, height))
             .with_theme(self.options.theme.map(Into::into));

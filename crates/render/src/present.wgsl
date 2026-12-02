@@ -4,6 +4,13 @@
 
 // Whether the window's format leaves the sRGB encoding to the shader.
 override ENCODE: bool;
+// 0 = Opaque, 1 = PreMultiplied, 2 = PostMultiplied.
+override ALPHA_MODE: u32;
+
+fn encode(color: vec3<f32>) -> vec3<f32> {
+    let high = pow(color, vec3(1.0 / 2.4)) * 1.055 - 0.055;
+    return select(high, color * 12.92, color <= vec3(0.0031308));
+}
 
 @vertex
 fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -14,10 +21,26 @@ fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let color = textureLoad(target_pixels, vec2<i32>(floor(position.xy)), 0).rgb;
-    if !ENCODE {
-        return vec4(color, 1.0);
+    let tex = textureLoad(target_pixels, vec2<i32>(floor(position.xy)), 0);
+    if ALPHA_MODE == 0u {
+        if !ENCODE {
+            return vec4(tex.rgb, 1.0);
+        }
+        return vec4(encode(tex.rgb), 1.0);
     }
-    let high = pow(color, vec3(1.0 / 2.4)) * 1.055 - 0.055;
-    return vec4(select(high, color * 12.92, color <= vec3(0.0031308)), 1.0);
+    if tex.a <= 0.0 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = clamp(tex.rgb / tex.a, vec3(0.0), vec3(1.0));
+    if !ENCODE {
+        if ALPHA_MODE == 1u {
+            return vec4(tex.rgb, tex.a);
+        }
+        return vec4(straight, tex.a);
+    }
+    let srgb = encode(straight);
+    if ALPHA_MODE == 1u {
+        return vec4(srgb * tex.a, tex.a);
+    }
+    return vec4(srgb, tex.a);
 }

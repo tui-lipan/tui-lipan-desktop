@@ -324,6 +324,7 @@ struct Pipelines {
     /// One texture: a layer, or an image.
     texture_layout: wgpu::BindGroupLayout,
     target: wgpu::RenderPipeline,
+    replace_target: wgpu::RenderPipeline,
     layer: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     image_target: wgpu::RenderPipeline,
@@ -341,6 +342,8 @@ pub(crate) enum Into {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Draw {
     Cells,
+    /// Overwrites target pixels without alpha blending (used for translucent window backgrounds).
+    Replace,
     Composite,
     /// Image quads, which are counted apart from the others.
     Image(ImageId),
@@ -568,6 +571,10 @@ impl Gpu {
                         commands.set_pipeline(cells);
                         commands.set_vertex_buffer(0, self.quads.slice(..));
                     }
+                    (Draw::Replace, _) => {
+                        commands.set_pipeline(&self.pipelines.replace_target);
+                        commands.set_vertex_buffer(0, self.quads.slice(..));
+                    }
                     (Draw::Composite, Some(layer)) => {
                         commands.set_pipeline(&self.pipelines.composite);
                         commands.set_bind_group(1, &layer.bindings, &[]);
@@ -612,6 +619,45 @@ impl Gpu {
     }
 }
 
+fn build_quad_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    quads: &wgpu::VertexBufferLayout<'_>,
+    layout: &wgpu::PipelineLayout,
+    entry: &str,
+    format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vertex"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(quads.clone())],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl Pipelines {
     fn new(device: &wgpu::Device, recolors: &wgpu::BindGroupLayout) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
@@ -643,59 +689,56 @@ impl Pipelines {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &IMAGE_ATTRIBUTES,
         };
-        let pipeline = |module, quads: &wgpu::VertexBufferLayout<'_>, layout, entry, format| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vertex"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(quads.clone())],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let build = |m, q, l, e, f, b| build_quad_pipeline(device, m, q, l, e, f, b);
         Self {
-            target: pipeline(&module, &cells, &cells_layout, "fragment", TARGET_FORMAT),
-            layer: pipeline(&module, &cells, &cells_layout, "fragment", LAYER_FORMAT),
-            composite: pipeline(
+            target: build(
+                &module,
+                &cells,
+                &cells_layout,
+                "fragment",
+                TARGET_FORMAT,
+                premul,
+            ),
+            replace_target: build(
+                &module,
+                &cells,
+                &cells_layout,
+                "fragment",
+                TARGET_FORMAT,
+                wgpu::BlendState::REPLACE,
+            ),
+            layer: build(
+                &module,
+                &cells,
+                &cells_layout,
+                "fragment",
+                LAYER_FORMAT,
+                premul,
+            ),
+            composite: build(
                 &module,
                 &cells,
                 &composite_layout,
                 "composite",
                 TARGET_FORMAT,
+                premul,
             ),
-            image_target: pipeline(
+            image_target: build(
                 &image_module,
                 &images,
                 &images_layout,
                 "fragment",
                 TARGET_FORMAT,
+                premul,
             ),
-            image_layer: pipeline(
+            image_layer: build(
                 &image_module,
                 &images,
                 &images_layout,
                 "fragment",
                 LAYER_FORMAT,
+                premul,
             ),
             frame_layout,
             texture_layout,
@@ -733,12 +776,17 @@ impl Pipelines {
 /// Copies the target into a window's textures.
 pub(crate) struct Presenter {
     format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
 }
 
 impl Presenter {
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("present.wgsl"));
         let layout = texture_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -747,6 +795,11 @@ impl Presenter {
             immediate_size: 0,
         });
         let encode = if format.is_srgb() { 0.0 } else { 1.0 };
+        let present_alpha = match alpha_mode {
+            wgpu::CompositeAlphaMode::PreMultiplied => 1.0,
+            wgpu::CompositeAlphaMode::PostMultiplied => 2.0,
+            _ => 0.0,
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("present"),
             layout: Some(&pipeline_layout),
@@ -763,7 +816,7 @@ impl Presenter {
                 module: &module,
                 entry_point: Some("fragment"),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("ENCODE", encode)],
+                    constants: &[("ENCODE", encode), ("ALPHA_MODE", present_alpha)],
                     ..Default::default()
                 },
                 targets: &[Some(format.into())],
@@ -773,6 +826,7 @@ impl Presenter {
         });
         Self {
             format,
+            alpha_mode,
             layout,
             pipeline,
         }
@@ -780,6 +834,10 @@ impl Presenter {
 
     pub(crate) fn format(&self) -> wgpu::TextureFormat {
         self.format
+    }
+
+    pub(crate) fn alpha_mode(&self) -> wgpu::CompositeAlphaMode {
+        self.alpha_mode
     }
 
     pub(crate) fn copy(&self, gpu: &Gpu, target: &Target, to: &wgpu::Texture) {
@@ -791,7 +849,7 @@ impl Presenter {
                 label: Some("present"),
             });
         {
-            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
             let mut commands = begin_pass(&mut encoder, &view, clear);
             commands.set_pipeline(&self.pipeline);
             commands.set_bind_group(0, &bindings, &[]);

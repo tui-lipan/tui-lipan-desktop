@@ -29,7 +29,7 @@ pub(crate) fn paint(
     region: &Region,
 ) {
     let covers: Vec<Area> = (scene.surfaces.iter())
-        .map(|surface| opaque_cover(surface, &scene.metrics))
+        .map(|surface| opaque_cover(surface, &scene.metrics, scene.background))
         .collect();
     let mut painter = Painter {
         gpu,
@@ -38,12 +38,25 @@ pub(crate) fn paint(
         batch: Batch::default(),
         pass: new_pass(Into::Target, false),
     };
-    let background_areas = visible_areas(region.areas(), &covers);
+    let translucent = scene.background.0[3] < u8::MAX;
+    let background_areas = if translucent {
+        // Every damaged pixel not replaced by an upper surface must be overwritten so translucent
+        // alpha never accumulates across partial redraws.
+        visible_areas(region.areas(), &covers[1.min(covers.len())..])
+    } else {
+        visible_areas(region.areas(), &covers)
+    };
     if !background_areas.is_empty() {
-        let Rgba([red, green, blue, _]) = blend::apply_backdrops(scene, None, scene.background);
-        let fill = Rgba([red, green, blue, u8::MAX]);
-        for area in background_areas {
-            painter.fill(area, area, fill);
+        let fill = blend::apply_backdrops(scene, None, scene.background);
+        if translucent {
+            for area in background_areas {
+                painter.replace(area, area, fill);
+            }
+        } else {
+            let opaque = Rgba([fill.0[0], fill.0[1], fill.0[2], u8::MAX]);
+            for area in background_areas {
+                painter.fill(area, area, opaque);
+            }
         }
     }
     for (index, shown) in shown.iter().enumerate() {
@@ -58,9 +71,14 @@ pub(crate) fn paint(
     }
 }
 
-/// Conservative area completely overwritten with opaque (alpha 255) pixels by `surface`.
-fn opaque_cover(surface: &Surface, metrics: &CellMetrics) -> Area {
-    if layout::opacity(surface) < 1.0 || surface.columns == 0 || surface.rows.is_empty() {
+/// Conservative area completely replaced by `surface` (opaque alpha-255 runs, or translucent window
+/// background runs drawn with `Draw::Replace` on non-layered surfaces).
+fn opaque_cover(surface: &Surface, metrics: &CellMetrics, window_bg: Rgba) -> Area {
+    if layout::opacity(surface) < 1.0
+        || layout::corner_radius(surface) > 0.0
+        || surface.columns == 0
+        || surface.rows.is_empty()
+    {
         return Area::default();
     }
     let cw = i64::from(metrics.cell.width);
@@ -102,7 +120,7 @@ fn opaque_cover(surface: &Surface, metrics: &CellMetrics) -> Area {
     }
     if surface.rows[first_row..last_row]
         .iter()
-        .all(|row| row_opaque_covers(row, first_col, last_col))
+        .all(|row| row_replaces_below(row, first_col, last_col, window_bg))
     {
         visible
     } else {
@@ -110,10 +128,12 @@ fn opaque_cover(surface: &Surface, metrics: &CellMetrics) -> Area {
     }
 }
 
-fn row_opaque_covers(row: &Row, start: u16, end: u16) -> bool {
+fn row_replaces_below(row: &Row, start: u16, end: u16, window_bg: Rgba) -> bool {
+    let translucent_window = window_bg.0[3] < u8::MAX;
     let mut covered = start;
     for run in &row.backgrounds {
-        if run.color.0[3] != u8::MAX || run.columns.end <= covered {
+        let replaces = run.color.0[3] == u8::MAX || (translucent_window && run.color == window_bg);
+        if !replaces || run.columns.end <= covered {
             continue;
         }
         if run.columns.start > covered {
@@ -163,6 +183,7 @@ struct Ink<'a> {
     surface: &'a Surface,
     row_areas: &'a [Area],
     clip: Area,
+    layered: bool,
     /// Replaces every color, for text inside a block cursor.
     recolor: Option<Recolor>,
 }
@@ -195,7 +216,7 @@ impl<'a> Ink<'a> {
 
 fn needs_layer(surface: &Surface) -> bool {
     let opacity = layout::opacity(surface);
-    opacity > 0.0 && opacity < 1.0
+    opacity > 0.0 && (opacity < 1.0 || layout::corner_radius(surface) > 0.0)
 }
 
 fn new_pass(into: Into, clear: bool) -> Pass {
@@ -219,8 +240,38 @@ impl<'a> Painter<'a> {
     fn surface(&mut self, index: usize, shown: &'a ShownSurface, areas: &[Area]) {
         let surface = &self.scene.surfaces[index];
         let opacity = layout::opacity(surface);
+        if opacity == 0.0 {
+            return;
+        }
+        let window = Area::of_size(self.scene.size);
+        let shadow = layout::shadow(surface, &self.scene.metrics, window);
         let bounds = Area::from(surface.clip);
-        if opacity == 0.0 || !areas.iter().any(|area| area.intersects(bounds)) {
+        let draws_content = areas.iter().any(|area| area.intersects(bounds));
+        let draws_shadow = shadow.is_some_and(|s| areas.iter().any(|area| area.intersects(s.area)));
+        if !draws_content && !draws_shadow {
+            return;
+        }
+        if let Some(shadow) = shadow
+            && draws_shadow
+        {
+            let color = blend::apply_backdrops(self.scene, Some(index), shadow.color);
+            for area in areas {
+                let clip = area.intersect(shadow.area);
+                if !clip.is_empty() {
+                    let quad = Quad {
+                        area: clip,
+                        color,
+                        paint: Paint::Shadow {
+                            bounds: shadow.caster,
+                            corner_radius: shadow.corner_radius,
+                            sigma: shadow.sigma,
+                        },
+                    };
+                    self.push(Draw::Cells, &quad);
+                }
+            }
+        }
+        if !draws_content {
             return;
         }
         let layered = needs_layer(surface);
@@ -241,6 +292,7 @@ impl<'a> Painter<'a> {
                     surface,
                     row_areas: &shown.rows,
                     clip: area.intersect(bounds),
+                    layered,
                     recolor: None,
                 };
                 self.part(&ink, part);
@@ -255,13 +307,19 @@ impl<'a> Painter<'a> {
         }
         if layered {
             self.switch(new_pass(Into::Target, false));
+            let surface_box = layout::surface_box(surface, &self.scene.metrics);
+            let corner_radius = layout::corner_radius(surface);
             for area in areas {
                 let area = area.intersect(bounds);
                 if !area.is_empty() {
                     let quad = Quad {
                         area,
                         color: Rgba([0; 4]),
-                        paint: Paint::Layer { opacity },
+                        paint: Paint::Layer {
+                            opacity,
+                            bounds: surface_box,
+                            corner_radius,
+                        },
                     };
                     self.push(Draw::Composite, &quad);
                 }
@@ -277,7 +335,21 @@ impl<'a> Painter<'a> {
         for (index, row) in ink.rows() {
             match part {
                 Part::Backgrounds => {
+                    let translucent_window = self.scene.background.0[3] < u8::MAX;
                     for run in &row.backgrounds {
+                        if translucent_window && !ink.layered && run.color == self.scene.background
+                        {
+                            if ink.index == 0 {
+                                // Already replaced by the frame background fill.
+                                continue;
+                            }
+                            let metrics = &self.scene.metrics;
+                            let area = layout::cells(ink.surface, index, &run.columns, metrics);
+                            let color =
+                                blend::apply_backdrops(self.scene, Some(ink.index), run.color);
+                            self.replace(area, ink.clip, color);
+                            continue;
+                        }
                         let metrics = &self.scene.metrics;
                         let area = layout::cells(ink.surface, index, &run.columns, metrics);
                         let color = blend::apply_backdrops(self.scene, Some(ink.index), run.color);
@@ -444,6 +516,7 @@ impl<'a> Painter<'a> {
                     surface,
                     row_areas: &shown.rows,
                     clip: cells.intersect(clip),
+                    layered: false,
                     recolor: Some(Recolor {
                         text: blend::apply_backdrops(self.scene, Some(index), text),
                         under: blend::over(below, cursor.color),
@@ -509,6 +582,14 @@ impl<'a> Painter<'a> {
         if !area.is_empty() && color.0[3] > 0 {
             let paint = Paint::Fill;
             self.push(Draw::Cells, &Quad { area, color, paint });
+        }
+    }
+
+    fn replace(&mut self, area: Area, clip: Area, color: Rgba) {
+        let area = area.intersect(clip);
+        if !area.is_empty() {
+            let paint = Paint::Fill;
+            self.push(Draw::Replace, &Quad { area, color, paint });
         }
     }
 

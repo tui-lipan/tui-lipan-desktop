@@ -669,3 +669,190 @@ fn opaque_upper_surface_occludes_lower_with_exact_pixel_parity() {
         "transparent row on upper surface must reveal lower surface"
     );
 }
+
+/// A translucent window background preserves its alpha across partial redraws without accumulating
+/// alpha, keeps explicit opaque cell backgrounds at alpha 255, and keeps glyph strokes opaque.
+#[test]
+fn translucent_window_background_keeps_text_opaque_and_avoids_partial_redraw_alpha_accumulation() {
+    let mut fonts = fonts(1.0);
+    let bg = Rgba([30, 34, 48, 180]);
+    let mut scene = scene(&fonts, 16, 4, bg);
+    let rows = vec![
+        Line::default().background(0..16, bg).text(
+            &mut fonts,
+            0,
+            1,
+            FaceStyle::Bold,
+            "MMMMM",
+            rgb(0x00ff_ffff),
+        ),
+        Line::default().background(0..16, bg),
+        Line::default().background(0..16, rgb(0x0040_60a0)).regular(
+            &mut fonts,
+            0,
+            "OPAQUE BAR",
+            rgb(0x00ff_ffff),
+        ),
+        Line::default().background(0..16, bg),
+    ];
+    add(&mut scene, 1, (0.0, 0.0), 16, rows);
+
+    let mut r = renderer();
+    let first = draw(&mut r, &mut fonts, &scene);
+    let w = usize::try_from(scene.size.width).unwrap_or(0);
+    let ch = usize::try_from(scene.metrics.cell.height).unwrap_or(0);
+    let cw = usize::try_from(scene.metrics.cell.width).unwrap_or(0);
+
+    // Empty translucent cell (row 1, col 4): alpha == 180, RGB within 1 LSB of [30, 34, 48].
+    let empty_at = ((ch + ch / 2) * w + 4 * cw + cw / 2) * 4;
+    assert_eq!(first.rgba[empty_at + 3], 180);
+    for c in 0..3 {
+        assert!(
+            first.rgba[empty_at + c].abs_diff(bg.0[c]) <= 1,
+            "channel {c}: got {}, expected {}",
+            first.rgba[empty_at + c],
+            bg.0[c]
+        );
+    }
+
+    // Glyph row 0: interior stroke pixels must reach full opacity (alpha == 255).
+    let mut opaque_glyph_pixels = 0usize;
+    let mut max_glyph_alpha = 0u8;
+    for y in 0..ch {
+        for x in 0..(5 * cw) {
+            let at = (y * w + x) * 4;
+            max_glyph_alpha = max_glyph_alpha.max(first.rgba[at + 3]);
+            if first.rgba[at + 3] == 255 {
+                opaque_glyph_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        opaque_glyph_pixels > 0,
+        "text strokes over translucent background must stay opaque (max_alpha={max_glyph_alpha})"
+    );
+
+    // Explicit opaque cell background (row 2): alpha == 255.
+    let bar_at = ((2 * ch + ch / 2) * w + 12 * cw) * 4;
+    assert_eq!(first.rgba[bar_at + 3], 255);
+
+    // Partial redraw of row 0 (erasing "MMMMM" to empty translucent bg) must NOT accumulate alpha
+    // or leave glyph ghosts.
+    scene.surfaces[0].rows[0] = Line::default().background(0..16, bg).0;
+    scene.surfaces[0].damage = tui_lipan_desktop_render::Damage::Rows(vec![0]);
+    let after = draw(&mut r, &mut fonts, &scene);
+    for y in 0..ch {
+        for x in 0..(5 * cw) {
+            let at = (y * w + x) * 4;
+            assert_eq!(
+                after.rgba[at + 3],
+                180,
+                "partial redraw must replace translucent background cleanly at ({x}, {y})"
+            );
+        }
+    }
+}
+
+/// Rounded clip trims a surface's four corners cleanly, soft shadow blurs smoothly outside the
+/// casting box, and partial redraws across motion or underlying-cell edits match a fresh full
+/// redraw pixel for pixel.
+#[test]
+fn rounded_clip_and_soft_shadow_match_full_redraw_across_partial_motion() {
+    use tui_lipan_desktop_render::{Damage, PixelPoint, SurfaceShadow};
+
+    let mut fonts = fonts(1.0);
+    let base_bg = Rgba([220, 224, 232, 255]);
+    let card_bg = Rgba([28, 36, 52, 255]);
+    let mut scene = scene(&fonts, 30, 12, base_bg);
+    add(
+        &mut scene,
+        1,
+        (0.0, 0.0),
+        30,
+        (0..12)
+            .map(|_| Line::default().background(0..30, base_bg))
+            .collect(),
+    );
+    let cw = scene.metrics.cell.width;
+    let ch = scene.metrics.cell.height;
+    let card_x = 8 * cw;
+    let card_y = 3 * ch;
+    let card_cols = 12u16;
+    let card_rows = 5usize;
+    let as_f32 = |v: u32| f32::from(u16::try_from(v).expect("small test pixel"));
+    add(
+        &mut scene,
+        2,
+        (as_f32(card_x), as_f32(card_y)),
+        card_cols,
+        (0..card_rows)
+            .map(|_| Line::default().background(0..card_cols, card_bg))
+            .collect(),
+    );
+    scene.surfaces[1].corner_radius = 10.0;
+    scene.surfaces[1].shadow = Some(SurfaceShadow {
+        offset: PixelPoint { x: 0.0, y: 6.0 },
+        blur: 16.0,
+        spread: 0.0,
+        color: [0, 0, 0],
+        opacity: 0.5,
+    });
+
+    let mut r = renderer();
+    let first = draw(&mut r, &mut fonts, &scene);
+    let w = usize::try_from(scene.size.width).unwrap_or(0);
+    let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let at = (usize::try_from(y).unwrap_or(0) * w + usize::try_from(x).unwrap_or(0)) * 4;
+        [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+    };
+
+    // Outer top-left corner pixel of the card box is clipped away (must NOT be solid card_bg).
+    let corner = px(&first.rgba, card_x, card_y);
+    assert!(
+        corner[0] > 140,
+        "rounded corner pixel must show light background/shadow, got {corner:?}"
+    );
+    // Card interior pixel is exact opaque card_bg.
+    let inside = px(&first.rgba, card_x + 20, card_y + 20);
+    assert_eq!(inside, card_bg.0);
+    // Below the card bottom edge, shadow visibly darkens base_bg and fades smoothly outward.
+    let card_bottom = card_y + u32::try_from(card_rows).unwrap_or(0) * ch;
+    let near_shadow = px(&first.rgba, card_x + 30, card_bottom + 3);
+    let mid_shadow = px(&first.rgba, card_x + 30, card_bottom + 14);
+    let far_clear = px(&first.rgba, card_x + 30, card_bottom + 35);
+    assert!(
+        near_shadow[0] < mid_shadow[0] && mid_shadow[0] < far_clear[0],
+        "shadow must fade monotonically outward: near={near_shadow:?} mid={mid_shadow:?} far={far_clear:?}"
+    );
+    assert_eq!(far_clear, base_bg.0);
+
+    // Move the shadowed rounded card with Damage::None and verify 0-diff vs fresh full redraw.
+    scene.surfaces[0].damage = Damage::None;
+    scene.surfaces[1].damage = Damage::None;
+    scene.surfaces[1].origin = PixelPoint {
+        x: as_f32(card_x + 25),
+        y: as_f32(card_y + 12),
+    };
+    let moved_partial = draw(&mut r, &mut fonts, &scene);
+    let mut fresh = renderer();
+    let moved_full = draw(&mut fresh, &mut fonts, &scene);
+    assert_eq!(
+        moved_partial.rgba, moved_full.rgba,
+        "moving a rounded shadowed surface must leave zero shadow trails"
+    );
+
+    // Edit a lower-surface row inside the shadow halo (outside the card bounds) and verify parity.
+    let halo_row = usize::try_from((card_bottom + 14) / ch)
+        .unwrap_or(0)
+        .min(11);
+    let accent = Rgba([200, 120, 110, 255]);
+    scene.surfaces[0].rows[halo_row] = Line::default().background(0..30, accent).0;
+    scene.surfaces[0].damage = Damage::Rows(vec![u16::try_from(halo_row).unwrap_or(0)]);
+    let halo_partial = draw(&mut r, &mut fonts, &scene);
+    let mut fresh2 = renderer();
+    let halo_full = draw(&mut fresh2, &mut fonts, &scene);
+    assert_eq!(
+        halo_partial.rgba, halo_full.rgba,
+        "editing a lower cell inside the shadow halo must re-blend the shadow identically"
+    );
+}

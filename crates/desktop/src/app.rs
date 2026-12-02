@@ -159,6 +159,8 @@ pub struct DesktopOptions {
     pub metrics: Option<PathBuf>,
     /// Reject missing explicitly-configured font families instead of falling back.
     pub strict_fonts: bool,
+    /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
+    pub background_opacity: f32,
 }
 
 impl Default for DesktopOptions {
@@ -172,6 +174,7 @@ impl Default for DesktopOptions {
             capture: None,
             metrics: None,
             strict_fonts: false,
+            background_opacity: 1.0,
         }
     }
 }
@@ -224,6 +227,16 @@ impl DesktopOptions {
         self.metrics = Some(path.into());
         self
     }
+
+    #[must_use]
+    pub fn with_background_opacity(mut self, opacity: f32) -> Self {
+        self.background_opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self
+    }
 }
 
 /// Configuration for headless offscreen rendering without opening a window.
@@ -236,6 +249,8 @@ pub struct OffscreenOptions {
     pub palette: Palette,
     pub color_scheme: Option<ColorScheme>,
     pub strict_fonts: bool,
+    /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
+    pub background_opacity: f32,
 }
 
 impl Default for OffscreenOptions {
@@ -248,6 +263,7 @@ impl Default for OffscreenOptions {
             palette: Palette::default(),
             color_scheme: Some(ColorScheme::Dark),
             strict_fonts: false,
+            background_opacity: 1.0,
         }
     }
 }
@@ -296,11 +312,19 @@ where
 
     let initial_palette = options.palette.resolve(options.theme);
     let metrics = MetricsLog::new(options.metrics.clone(), started_at);
+    let background_opacity = if options.background_opacity.is_finite() {
+        options.background_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let window_options = WindowOptions {
         title: options.title.clone(),
         logical_size,
         theme: options.theme,
+        transparent: background_opacity < 1.0,
     };
+    let mut scene = FrameScene::new(fonts, initial_palette);
+    scene.set_background_opacity(background_opacity);
     let desktop_app = DesktopApp {
         pending_init: Some(PendingInit {
             app,
@@ -309,7 +333,7 @@ where
         }),
         hosted: None,
         bridge: None,
-        scene: FrameScene::new(fonts, initial_palette),
+        scene,
         scale: initial_scale,
         grid: [0, 0],
         cell_pixels: [0, 0],
@@ -384,6 +408,7 @@ where
         height: u32::from(rows).saturating_mul(cell.height),
     };
     let mut frame_scene = FrameScene::new(fonts, options.palette);
+    frame_scene.set_background_opacity(options.background_opacity);
 
     for _ in 0..8 {
         match hosted.advance()? {

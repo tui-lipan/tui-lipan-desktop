@@ -24,6 +24,7 @@ options:
   --font-size <px>           font size in logical pixels
   --grid <cols>x<rows>       initial grid size in cells (default: 100x32)
   --theme <dark|light>       force dark or light window theme and palette
+  --background-opacity <0..1> window background opacity (default: 1.0)
   --capture <path.png>       save a presented frame to a PNG file
   --capture-delay <ms>       settle delay in ms before saving --capture (default: 0)
   --capture-exit             exit cleanly after writing --capture
@@ -96,6 +97,7 @@ struct Cli {
     font_size: Option<String>,
     grid: Option<String>,
     theme: Option<String>,
+    background_opacity: Option<String>,
     capture: Option<PathBuf>,
     capture_delay_ms: Option<String>,
     capture_exit: bool,
@@ -133,6 +135,18 @@ fn parse_args() -> Result<Cli, String> {
                     ));
                 }
                 cli.theme = Some(value);
+            }
+            "--background-opacity" => {
+                let value = next_value(&mut args, "--background-opacity")?;
+                let parsed: f32 = value
+                    .parse()
+                    .map_err(|_| format!("invalid --background-opacity `{value}`"))?;
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    return Err(format!(
+                        "invalid --background-opacity `{value}` (expected 0.0..=1.0)"
+                    ));
+                }
+                cli.background_opacity = Some(value);
             }
             "--capture" => {
                 cli.capture = Some(PathBuf::from(next_value(&mut args, "--capture")?));
@@ -502,6 +516,9 @@ fn run_in_desktop(
     }
     if let Some(theme) = &cli.theme {
         cmd.env("TUI_LIPAN_GALLERY_THEME", theme);
+    }
+    if let Some(opacity) = &cli.background_opacity {
+        cmd.env("TUI_LIPAN_GALLERY_BG_OPACITY", opacity);
     }
     if let Some(capture) = &cli.capture {
         let abs = if capture.is_absolute() {
@@ -933,6 +950,11 @@ where
                 "dark" => options = options.with_theme(tui_lipan_desktop::ColorScheme::Dark),
                 _ => {}
             }
+        }
+        if let Ok(opacity) = std::env::var("TUI_LIPAN_GALLERY_BG_OPACITY")
+            && let Ok(value) = opacity.parse::<f32>()
+        {
+            options = options.with_background_opacity(value);
         }
         if let Some(capture) = tui_lipan_desktop::CaptureOptions::from_env() {
             options = options.with_capture(capture);

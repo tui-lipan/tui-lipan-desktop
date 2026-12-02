@@ -156,8 +156,14 @@ run on X11, macOS or Windows.
 - Animated terminal panes (`Animated::position_transition` / `size_transition`): surface motion
   with physical-pixel `origin`/`clip`, zero cell conversions during motion, and deferred PTY
   `on_resize` until motion settles (`animated_panes` gallery example): done, unreleased.
-- Next: pixel scrolling in terminal panes, multiple windows, translucency, rounded clips and
-  shadows where they carry meaning.
+- Terminal pane scrollback pixel scrolling on clipped surfaces with live output while scrolled,
+  zero cell conversions during sub-row motion, and cell-boundary settle: done, unreleased.
+- Window translucency (`DesktopOptions::background_opacity`, Wayland/composited X11) with opaque
+  linear-corrected text and unchanged idle cost: done, unreleased.
+- Opt-in host-drawn rounded clips and soft drop shadows for overlay surfaces (`OverlayChrome` /
+  `Theme::overlay_chrome`, off by default, terminal output unchanged): done, unreleased.
+- Next: multiple windows (design note in `dev/design/surfaces.md`; pending confirmation before
+  building).
 
 ## Not planned
 

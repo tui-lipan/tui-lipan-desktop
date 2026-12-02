@@ -18,8 +18,11 @@ const COLOR: u32 = 2u;
 const DOTTED: u32 = 3u;
 const DASHED: u32 = 4u;
 const CURLY: u32 = 5u;
+const SHADOW: u32 = 6u;
 
 const TAU: f32 = 6.283185307;
+const SQRT_2: f32 = 1.414213562;
+const SQRT_2PI: f32 = 2.506628275;
 
 struct Quad {
     @builtin(vertex_index) corner: u32,
@@ -101,6 +104,59 @@ fn modulo(value: i32, period: i32) -> i32 {
     return ((value % period) + period) % period;
 }
 
+fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    let r = min(radius, min(half_size.x, half_size.y));
+    let q = abs(p) - (half_size - vec2(r));
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn erf_approx(x: vec2<f32>) -> vec2<f32> {
+    let s = sign(x);
+    let a = abs(x);
+    var t = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    t *= t;
+    return s - s / (t * t);
+}
+
+fn rounded_box_shadow_x(x: f32, y: f32, sigma: f32, corner: f32, half_size: vec2<f32>) -> f32 {
+    let delta = min(half_size.y - corner - abs(y), 0.0);
+    let curved = half_size.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
+    let integral = 0.5 + 0.5 * erf_approx(vec2(x + curved, x - curved) / (sigma * SQRT_2));
+    return integral.x - integral.y;
+}
+
+fn rounded_box_shadow(
+    lower: vec2<f32>,
+    upper: vec2<f32>,
+    point: vec2<f32>,
+    sigma: f32,
+    radius: f32,
+) -> f32 {
+    let center = (lower + upper) * 0.5;
+    let half_size = (upper - lower) * 0.5;
+    let p = point - center;
+    let corner = min(radius, min(half_size.x, half_size.y));
+    if sigma < 0.5 {
+        return clamp(0.5 - rounded_box_sdf(p, half_size, corner), 0.0, 1.0);
+    }
+    let low = p.y - half_size.y;
+    let high = p.y + half_size.y;
+    let start = clamp(-3.0 * sigma, low, high);
+    let end = clamp(3.0 * sigma, low, high);
+    let step = (end - start) / 8.0;
+    if step <= 0.0 {
+        return 0.0;
+    }
+    var y = start + step * 0.5;
+    var value = 0.0;
+    for (var i = 0; i < 8; i++) {
+        value += rounded_box_shadow_x(p.x, p.y - y, sigma, corner, half_size)
+            * exp(-0.5 * (y * y) / (sigma * sigma)) * step;
+        y += step;
+    }
+    return clamp(value / (sigma * SQRT_2PI), 0.0, 1.0);
+}
+
 @fragment
 fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(in.position.xy));
@@ -129,16 +185,34 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
             let line = curl(at, f32(in.info.y), f32(in.info.z));
             coverage = corrected(line, in.color.rgb, in.under.rgb);
         }
+        case SHADOW: {
+            let origin = vec2<f32>(in.anchor);
+            let size = vec2<f32>(f32(in.info.y & 0xffffu), f32(in.info.y >> 16u));
+            let radius = bitcast<f32>(in.info.z);
+            let sigma = bitcast<f32>(in.info.w);
+            coverage = rounded_box_shadow(origin, origin + size, in.position.xy, sigma, radius);
+        }
         default: {}
     }
     let alpha = in.color.a * coverage;
     return vec4(in.color.rgb * alpha, alpha);
 }
 
-// A finished surface, drawn with its opacity.
+// A finished surface, drawn with its opacity and optional rounded-rectangle clip.
 @group(1) @binding(0) var layer: texture_2d<f32>;
 
 @fragment
 fn composite(in: Fragment) -> @location(0) vec4<f32> {
-    return textureLoad(layer, vec2<i32>(floor(in.position.xy)), 0) * bitcast<f32>(in.info.w);
+    let texel = textureLoad(layer, vec2<i32>(floor(in.position.xy)), 0);
+    let opacity = bitcast<f32>(in.info.w);
+    let radius = bitcast<f32>(in.info.z);
+    var mask = 1.0;
+    if radius > 0.0 {
+        let origin = vec2<f32>(in.anchor);
+        let size = vec2<f32>(f32(in.info.x), f32(in.info.y));
+        let half_size = size * 0.5;
+        let dist = rounded_box_sdf(in.position.xy - (origin + half_size), half_size, radius);
+        mask = clamp(0.5 - dist, 0.0, 1.0);
+    }
+    return texel * (opacity * mask);
 }

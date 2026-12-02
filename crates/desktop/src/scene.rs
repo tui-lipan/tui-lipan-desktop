@@ -15,7 +15,7 @@ use tui_lipan_desktop_render::{
     BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage as RenderDamage, Decoration,
     DecorationKind, Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource,
     PixelPoint, Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene,
-    Surface as RenderSurface, SurfaceId as RenderSurfaceId,
+    Surface as RenderSurface, SurfaceId as RenderSurfaceId, SurfaceShadow,
 };
 use tui_lipan_desktop_text::{
     CellMetrics, FaceStyle, FontError, Fonts, PixelOffset, PixelRect, PixelSize, ScaleFactor,
@@ -51,6 +51,7 @@ pub struct FrameScene {
     images: Images,
     retained: Option<RetainedFrame>,
     focused: bool,
+    background_opacity: f32,
     last_converted_rows: usize,
     last_converted_cells: usize,
 }
@@ -65,9 +66,25 @@ impl FrameScene {
             images: Images::default(),
             retained: None,
             focused: true,
+            background_opacity: 1.0,
             last_converted_rows: 0,
             last_converted_cells: 0,
         }
+    }
+
+    /// Sets the opacity (`0.0..=1.0`) applied to the default window background.
+    pub fn set_background_opacity(&mut self, opacity: f32) -> bool {
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if self.background_opacity.to_bits() == clamped.to_bits() {
+            return false;
+        }
+        self.background_opacity = clamped;
+        self.invalidate();
+        true
     }
 
     /// Number of surface rows converted during the most recent [`Self::update`].
@@ -135,7 +152,13 @@ impl FrameScene {
         let frame_bg = frame.background.map_or(self.palette.background, |color| {
             self.palette.resolve(color, self.palette.background, false)
         });
-        let background = Rgba(with_alpha(frame_bg, 255));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "background_opacity is clamped to 0.0..=1.0"
+        )]
+        let background_alpha = (self.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let background = Rgba(with_alpha(frame_bg, background_alpha));
         let metrics = self.fonts.metrics();
 
         let mut previous = self
@@ -169,8 +192,14 @@ impl FrameScene {
             let render_id = self.render_surface_id(host_surface.id);
             let allow_transparency = index > 0;
             let prev = previous.remove(&render_id);
-            let (mut surface, links) =
-                self.convert_surface(host_surface, render_id, frame_bg, allow_transparency, prev);
+            let (mut surface, links) = self.convert_surface(
+                host_surface,
+                render_id,
+                frame_bg,
+                background_alpha,
+                allow_transparency,
+                prev,
+            );
             if host_surface.images_changed || surface.damage == RenderDamage::Full {
                 surface.images = self.images.convert(host_surface.images);
             } else {
@@ -254,12 +283,44 @@ impl FrameScene {
         id
     }
 
+    fn convert_surface_chrome(
+        &self,
+        host: &HostSurface<'_>,
+    ) -> (Option<BackdropTransform>, f32, Option<SurfaceShadow>) {
+        let backdrop = host.backdrop.map(|transform| match transform {
+            HostBackdropTransform::Dim(amount) => BackdropTransform::Dim(amount),
+            HostBackdropTransform::Tint { color, amount } => BackdropTransform::Tint {
+                color: self.palette.resolve(color, self.palette.foreground, false),
+                amount,
+            },
+        });
+        let corner_radius = if host.corner_radius.is_finite() {
+            host.corner_radius.max(0.0)
+        } else {
+            0.0
+        };
+        let shadow = host.shadow.map(|shadow| SurfaceShadow {
+            offset: PixelPoint {
+                x: shadow.offset_x,
+                y: shadow.offset_y,
+            },
+            blur: shadow.blur.max(0.0),
+            spread: shadow.spread,
+            color: self
+                .palette
+                .resolve(shadow.color, self.palette.background, false),
+            opacity: shadow.opacity.clamp(0.0, 1.0),
+        });
+        (backdrop, corner_radius, shadow)
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn convert_surface(
         &mut self,
         host: &HostSurface<'_>,
         id: RenderSurfaceId,
         frame_bg: [u8; 3],
+        background_alpha: u8,
         allow_transparency: bool,
         previous: Option<(RenderSurface, Vec<Vec<HyperlinkRun>>)>,
     ) -> (RenderSurface, Vec<Vec<HyperlinkRun>>) {
@@ -280,13 +341,7 @@ impl FrameScene {
             },
         };
         let opacity = host.opacity.clamp(0.0, 1.0);
-        let backdrop = host.backdrop.map(|transform| match transform {
-            HostBackdropTransform::Dim(amount) => BackdropTransform::Dim(amount),
-            HostBackdropTransform::Tint { color, amount } => BackdropTransform::Tint {
-                color: self.palette.resolve(color, self.palette.foreground, false),
-                amount,
-            },
-        });
+        let (backdrop, corner_radius, shadow) = self.convert_surface_chrome(host);
 
         if let (Some((mut prev_surface, mut prev_links)), HostDamage::Rows(damaged)) =
             (previous, host.damage)
@@ -311,6 +366,7 @@ impl FrameScene {
                     host.cells.row(y),
                     &self.palette,
                     frame_bg,
+                    background_alpha,
                     allow_transparency,
                     &mut self.fonts,
                 );
@@ -323,6 +379,8 @@ impl FrameScene {
             prev_surface.clip = clip;
             prev_surface.opacity = opacity;
             prev_surface.backdrop = backdrop;
+            prev_surface.corner_radius = corner_radius;
+            prev_surface.shadow = shadow;
             // Kept unless the frame says they changed.
             prev_surface.damage = if dirty_rows.is_empty() {
                 RenderDamage::None
@@ -339,6 +397,7 @@ impl FrameScene {
                 host.cells.row(y),
                 &self.palette,
                 frame_bg,
+                background_alpha,
                 allow_transparency,
                 &mut self.fonts,
             );
@@ -354,6 +413,8 @@ impl FrameScene {
             clip,
             opacity,
             backdrop,
+            corner_radius,
+            shadow,
             columns,
             rows,
             images: Vec::new(),
@@ -638,6 +699,7 @@ fn convert_row(
     cells: CellRow<'_>,
     palette: &Palette,
     frame_bg: [u8; 3],
+    background_alpha: u8,
     allow_transparency: bool,
     fonts: &mut Fonts,
 ) -> (Row, Vec<HyperlinkRun>) {
@@ -664,8 +726,13 @@ fn convert_row(
         let columns = current_col..current_col.saturating_add(width_u16);
         let mods = cell.modifiers();
         let colors = palette.cell_ref(cell, frame_bg);
+        let bg = if background_alpha < u8::MAX && !mods.reverse && colors.bg[..3] == frame_bg {
+            Rgba(with_alpha(frame_bg, background_alpha))
+        } else {
+            Rgba(colors.bg)
+        };
 
-        add_background(&mut row, columns.clone(), Rgba(colors.bg));
+        add_background(&mut row, columns.clone(), bg);
         if let Some(link) = cell.hyperlink() {
             add_hyperlink(&mut hyperlinks, columns.clone(), link);
         }

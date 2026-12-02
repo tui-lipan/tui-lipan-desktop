@@ -147,6 +147,8 @@ pub(crate) fn add(scene: &mut Scene, id: u64, at: (f32, f32), columns: u16, line
         },
         opacity: 1.0,
         backdrop: None,
+        corner_radius: 0.0,
+        shadow: None,
         columns,
         rows: lines.into_iter().map(|line| line.0).collect(),
         images: Vec::new(),

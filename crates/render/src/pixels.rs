@@ -4,7 +4,7 @@ use tui_lipan_desktop_text::PixelSize;
 
 use crate::{error::RenderError, gpu::Gpu};
 
-/// A drawn scene: opaque sRGB RGBA, rows tightly packed, top to bottom.
+/// A drawn scene: straight sRGB RGBA, rows tightly packed, top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pixels {
     pub size: PixelSize,
@@ -71,9 +71,45 @@ pub(crate) fn read(gpu: &Gpu) -> Result<Pixels, RenderError> {
         .map_err(|error| failed(&error))?
         .map_err(|error| failed(&error))?;
     let data = slice.get_mapped_range().map_err(|error| failed(&error))?;
-    let rgba = data
+    let mut rgba: Vec<u8> = data
         .chunks_exact(pitch as usize)
         .flat_map(|line| line[..row as usize].iter().copied())
         .collect();
+    // TARGET_FORMAT stores premultiplied linear values encoded as sRGB; un-premultiply any
+    // translucent pixels in linear light so Pixels/PNG always hold straight sRGB RGBA.
+    for pixel in rgba.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha > 0 && alpha < u8::MAX {
+            let a = f32::from(alpha) / 255.0;
+            for channel in &mut pixel[..3] {
+                let linear = decode_srgb(*channel) / a;
+                *channel = encode_srgb(linear.clamp(0.0, 1.0));
+            }
+        }
+    }
     Ok(Pixels { size, rgba })
+}
+
+fn decode_srgb(byte: u8) -> f32 {
+    let v = f32::from(byte) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encode_srgb(linear: f32) -> u8 {
+    let s = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        linear.powf(1.0 / 2.4) * 1.055 - 0.055
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0.0..=1.0 before scaling to u8"
+    )]
+    let byte = (s.clamp(0.0, 1.0) * 255.0).round() as u8;
+    byte
 }

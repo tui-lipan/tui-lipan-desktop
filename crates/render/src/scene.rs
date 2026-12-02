@@ -97,6 +97,45 @@ impl BackdropTransform {
     }
 }
 
+/// Soft drop shadow drawn beneath a [`Surface`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceShadow {
+    /// Offset from the surface box in physical pixels (positive right and down).
+    pub offset: PixelPoint,
+    /// Gaussian blur radius in physical pixels (`>= 0.0`).
+    pub blur: f32,
+    /// Casting-box expansion (or contraction when negative) in physical pixels.
+    pub spread: f32,
+    /// Straight-alpha sRGB shadow tint color.
+    pub color: [u8; 3],
+    /// Peak opacity in `0.0..=1.0`, further scaled by the surface's opacity.
+    pub opacity: f32,
+}
+
+/// Exact cache/comparison key for a [`SurfaceShadow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ShadowKey {
+    offset_x: u32,
+    offset_y: u32,
+    blur: u32,
+    spread: u32,
+    color: [u8; 3],
+    opacity: u32,
+}
+
+impl SurfaceShadow {
+    pub(crate) fn key(self) -> ShadowKey {
+        ShadowKey {
+            offset_x: self.offset.x.to_bits(),
+            offset_y: self.offset.y.to_bits(),
+            blur: self.blur.max(0.0).to_bits(),
+            spread: self.spread.to_bits(),
+            color: self.color,
+            opacity: self.opacity.clamp(0.0, 1.0).to_bits(),
+        }
+    }
+}
+
 /// A grid of cells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Surface {
@@ -110,12 +149,17 @@ pub struct Surface {
     pub opacity: f32,
     /// Per-cell background color transform applied to surfaces below this one, if any.
     pub backdrop: Option<BackdropTransform>,
+    /// Rounded-rectangle corner clip radius in physical pixels (`0.0` for square corners).
+    pub corner_radius: f32,
+    /// Soft drop shadow drawn beneath the surface, if any.
+    pub shadow: Option<SurfaceShadow>,
     pub columns: u16,
     pub rows: Vec<Row>,
     /// Drawn over the cell backgrounds: those below text first, then each plane back to front.
     pub images: Vec<ImagePlacement>,
-    /// What changed inside the rows. A changed origin, clip, opacity, backdrop or stacking order,
-    /// a new or removed surface, and any change of images, are noticed without it.
+    /// What changed inside the rows. A changed origin, clip, opacity, backdrop, corner radius,
+    /// shadow or stacking order, a new or removed surface, and any change of images, are noticed
+    /// without it.
     pub damage: Damage,
 }
 

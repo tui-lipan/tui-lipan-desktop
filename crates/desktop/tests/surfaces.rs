@@ -1773,3 +1773,275 @@ fn animated_panes_move_and_resize_on_surfaces_with_zero_motion_cells_and_deferre
         &[tui_lipan::TerminalViewport { cols: 26, rows: 19 }]
     );
 }
+
+struct TerminalPixelScrollApp {
+    screen: std::rc::Rc<std::cell::RefCell<TerminalScreen>>,
+}
+
+#[derive(Clone, Debug)]
+enum TerminalPixelScrollMsg {
+    ScrollTo(usize),
+}
+
+impl Component for TerminalPixelScrollApp {
+    type Message = TerminalPixelScrollMsg;
+    type State = ();
+    type Properties = ();
+
+    fn create_state(&self, _props: &()) {}
+
+    fn update(&mut self, msg: Self::Message, _ctx: &mut Context<Self>) -> Update {
+        match msg {
+            TerminalPixelScrollMsg::ScrollTo(offset) => {
+                self.screen.borrow_mut().set_scrollback(offset);
+                Update::paint()
+            }
+        }
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        let handle = tui_lipan::TerminalScreenHandle::new(std::rc::Rc::clone(&self.screen));
+        VStack::new()
+            .child(Text::new("Terminal pixel-scroll header"))
+            .child(
+                Terminal::new()
+                    .screen(handle)
+                    .border(true)
+                    .scrollbar(true)
+                    .cursor_blinking(false)
+                    .on_scroll_to(ctx.link().callback(TerminalPixelScrollMsg::ScrollTo))
+                    .width(Length::Flex(1))
+                    .height(Length::Flex(1)),
+            )
+            .into()
+    }
+}
+
+#[test]
+fn terminal_pane_pixel_scrolls_with_zero_motion_cells_live_output_and_pixel_parity() {
+    let make_screen = || {
+        let mut screen = TerminalScreen::new(10, 46, 200);
+        for i in 0..40 {
+            let line = format!("term-scroll-{i:03}: quick brown fox jumps over lazy dog\r\n");
+            screen.process_bytes(line.as_bytes());
+        }
+        std::rc::Rc::new(std::cell::RefCell::new(screen))
+    };
+
+    let screen_single = make_screen();
+    let screen_multi = make_screen();
+    let mut single = DrivenHost::new(
+        TerminalPixelScrollApp {
+            screen: std::rc::Rc::clone(&screen_single),
+        },
+        50,
+        14,
+        1,
+        true,
+    );
+    let mut multi = DrivenHost::new(
+        TerminalPixelScrollApp {
+            screen: std::rc::Rc::clone(&screen_multi),
+        },
+        50,
+        14,
+        16,
+        true,
+    );
+    single.step_frame();
+    multi.step_frame();
+    let cell_h_u32 = multi.scene.metrics().cell.height;
+    let cell_h = i32::try_from(cell_h_u32).expect("cell height");
+
+    // Step 1: +5 px scrolls up into terminal scrollback and splits a clipped scroll surface.
+    multi.hosted.dispatch(pixel_scroll(10, 5, 0.0, 5.0));
+    let (surfaces, _) = multi.step_frame().expect("first terminal pixel scroll");
+    assert_eq!(surfaces, 2);
+    let clip = multi.surface_clip(1).expect("scroll surface clip");
+    assert_eq!(
+        multi.surface_motion(1).expect("origin").1,
+        clip.origin.y - cell_h + 5
+    );
+
+    // Step 2: +6 px more -> 0 cells converted while shifting by pixels.
+    multi.hosted.dispatch(pixel_scroll(10, 5, 0.0, 6.0));
+    let (surfaces, converted) = multi.step_frame().expect("sub-row terminal pixel scroll");
+    assert_eq!(surfaces, 2);
+    assert_eq!(
+        converted, 0,
+        "sub-row terminal pixel scroll must convert 0 cells"
+    );
+    assert_eq!(
+        multi.surface_motion(1).expect("origin").1,
+        clip.origin.y - cell_h + 11
+    );
+
+    // Live output arrives on both terminals while multi is mid-pixel-scroll.
+    screen_single
+        .borrow_mut()
+        .process_bytes(b"live-line-while-scrolled\r\n");
+    screen_multi
+        .borrow_mut()
+        .process_bytes(b"live-line-while-scrolled\r\n");
+    single.step_frame();
+    if let Some((surfaces, _)) = multi.step_frame() {
+        assert_eq!(surfaces, 2, "live output keeps active scroll surface alive");
+    }
+
+    // Settle multi onto the 1-row boundary (11 px > half of cell_h -> advances 1 row).
+    multi.hosted.advance_clock(Duration::from_millis(95));
+    multi.step_frame();
+    let (mut settle_frames, mut settle_cells) = (0usize, 0usize);
+    for _ in 0..12 {
+        multi.hosted.advance_clock(Duration::from_millis(20));
+        if let Some((surfaces, converted)) = multi.step_frame()
+            && surfaces == 2
+        {
+            settle_frames += 1;
+            settle_cells += converted;
+        }
+    }
+    assert!(settle_frames >= 3 && settle_cells == 0);
+    assert_eq!(screen_multi.borrow().scrollback_offset(), 1);
+
+    // Scroll single by 1 whole row and assert exact GPU pixel parity with settled multi.
+    single
+        .hosted
+        .dispatch(pixel_scroll(10, 5, 0.0, f64::from(cell_h_u32)));
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(screen_single.borrow().scrollback_offset(), 1);
+    assert_eq!(
+        multi.pixels(),
+        single.pixels(),
+        "settled terminal pixel scroll must match single-surface GPU pixels identically"
+    );
+}
+
+struct OverlayChromeScenario {
+    opt_in: bool,
+}
+
+impl Component for OverlayChromeScenario {
+    type Message = bool;
+    type Properties = ();
+    type State = bool;
+
+    fn create_state(&self, (): &()) -> bool {
+        false
+    }
+
+    fn update(&mut self, open: bool, ctx: &mut Context<Self>) -> Update {
+        use tui_lipan::Toast;
+        use tui_lipan::animation::{Easing, TransitionConfig, VisibilityAnimation};
+        use tui_lipan::style::OverlayChrome;
+
+        ctx.state = open;
+        if open {
+            let mut toast = Toast::new("Saved with chrome")
+                .border(false)
+                .frame_style(Style::new().fg(Color::White).bg(Color::Rgb(34, 42, 60)))
+                .animation(VisibilityAnimation::new().enter(TransitionConfig {
+                    duration: Duration::from_millis(240),
+                    easing: Easing::EaseOutQuad,
+                }));
+            if self.opt_in {
+                toast = toast.chrome(OverlayChrome::subtle());
+            }
+            ctx.toast().push(toast);
+        }
+        Update::full()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+        if key.code == KeyCode::Char('o') {
+            ctx.link().send(!ctx.state);
+            return KeyUpdate::handled(Update::render());
+        }
+        KeyUpdate::unhandled(Update::none())
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        use tui_lipan::animation::{Easing, TransitionConfig, VisibilityAnimation};
+        use tui_lipan::style::{OverlayChrome, OverlayShadow};
+        use tui_lipan::{Modal, Popover};
+
+        let pop = Popover::new()
+            .open(ctx.state)
+            .chrome(self.opt_in.then_some(OverlayChrome::subtle()))
+            .trigger(Text::new("Trigger"))
+            .content(
+                Frame::new()
+                    .border(false)
+                    .style(Style::new().bg(Color::Rgb(32, 40, 56)).fg(Color::White))
+                    .child(Text::new("Popover body")),
+            );
+        let mut root = VStack::new()
+            .style(Style::new().bg(Color::Rgb(210, 214, 224)).fg(Color::Black))
+            .padding(1)
+            .child(pop);
+        if ctx.state {
+            let mut modal = Modal::new()
+                .border(false)
+                .width(Length::Px(32))
+                .height(Length::Px(7))
+                .frame_style(Style::new().bg(Color::Rgb(26, 34, 50)).fg(Color::White))
+                .child(Text::new("Opt-in rounded dialog"))
+                .animation(VisibilityAnimation::new().enter(TransitionConfig {
+                    duration: Duration::from_millis(240),
+                    easing: Easing::EaseOutQuad,
+                }));
+            if self.opt_in {
+                modal = modal.chrome(OverlayChrome::rounded(0.9).shadow(OverlayShadow::soft()));
+            }
+            root = root.child(Element::from(modal).key("chrome-modal"));
+        }
+        root.into()
+    }
+}
+
+#[test]
+fn overlay_chrome_opt_in_rounds_and_shadows_overlays_with_zero_motion_cells() {
+    let mut plain = DrivenHost::new(OverlayChromeScenario { opt_in: false }, 80, 24, 8, true);
+    let mut styled = DrivenHost::new(OverlayChromeScenario { opt_in: true }, 80, 24, 8, true);
+
+    plain.hosted.dispatch(HostEvent::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyMods::NONE,
+    )));
+    styled.hosted.dispatch(HostEvent::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyMods::NONE,
+    )));
+    plain.step_frame();
+    styled.step_frame();
+
+    let mut motion_frames = 0usize;
+    let mut motion_cells = 0usize;
+    let mut appeared = false;
+    for _ in 0..8 {
+        plain.hosted.advance_clock(Duration::from_millis(40));
+        styled.hosted.advance_clock(Duration::from_millis(40));
+        plain.step_frame();
+        if let Some((surfaces, converted)) = styled.step_frame()
+            && surfaces >= 4
+        {
+            if appeared {
+                motion_frames += 1;
+                motion_cells += converted;
+            } else {
+                appeared = true;
+            }
+        }
+    }
+    assert!(
+        motion_frames >= 3 && motion_cells == 0,
+        "fading opt-in overlays must convert 0 cells: frames={motion_frames} cells={motion_cells}"
+    );
+    // At rest, opt-in overlays differ visually (rounded corners + shadows) from default overlays.
+    assert_ne!(
+        plain.pixels(),
+        styled.pixels(),
+        "opt-in rounded clips and shadows must visibly change overlay pixels compared to default"
+    );
+}
