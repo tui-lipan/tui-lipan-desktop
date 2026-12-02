@@ -3,9 +3,11 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use tui_lipan::PointerShape;
+use tui_lipan::automation::SemanticTree;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
 
+use crate::accessibility::AccessibilityAdapter;
 use crate::clipboard::ClipboardService;
 use crate::drag_drop::{DragDropSupport, detect_support};
 use crate::host::Viewport;
@@ -189,6 +191,7 @@ impl WindowServiceState {
 pub struct WindowServices<'a> {
     window: &'a Window,
     state: &'a mut WindowServiceState,
+    accessibility: &'a mut AccessibilityAdapter,
     clipboard: &'a Arc<ClipboardService>,
     urls: &'a UrlOpener,
     notifications: &'a NotificationService,
@@ -197,9 +200,11 @@ pub struct WindowServices<'a> {
 }
 
 impl<'a> WindowServices<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         window: &'a Window,
         state: &'a mut WindowServiceState,
+        accessibility: &'a mut AccessibilityAdapter,
         clipboard: &'a Arc<ClipboardService>,
         urls: &'a UrlOpener,
         notifications: &'a NotificationService,
@@ -208,12 +213,35 @@ impl<'a> WindowServices<'a> {
         Self {
             window,
             state,
+            accessibility,
             clipboard,
             urls,
             notifications,
             viewport,
             _not_send_sync: PhantomData,
         }
+    }
+
+    /// Whether an assistive technology has activated accessibility for this window.
+    ///
+    /// When `false`, callers should skip projecting `SemanticTree` completely.
+    pub fn accessibility_active(&self) -> bool {
+        self.accessibility.is_active()
+    }
+
+    /// Whether the platform requested an initial accessibility tree that has not been published yet.
+    pub fn accessibility_needs_initial_tree(&self) -> bool {
+        self.accessibility.needs_initial_tree()
+    }
+
+    /// Incrementally publishes `tree` to the platform accessibility adapter when active.
+    pub fn update_accessibility(&mut self, tree: &SemanticTree, cell_pixels: [u32; 2]) {
+        self.accessibility.update(
+            tree,
+            &self.state.title,
+            cell_pixels,
+            self.viewport.physical_size,
+        );
     }
 
     /// Non-blocking clipboard and primary-selection service.

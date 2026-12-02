@@ -1,5 +1,6 @@
 //! The native event loop, input translation and platform window services.
 
+mod accessibility;
 mod clipboard;
 mod color_scheme;
 mod drag_drop;
@@ -9,6 +10,7 @@ mod notification;
 mod services;
 mod url;
 
+pub use accessibility::AccessibilityTree;
 pub use clipboard::{
     ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
     ClipboardRequestId, ClipboardSelection, ClipboardService, DEFAULT_READ_TIMEOUT,

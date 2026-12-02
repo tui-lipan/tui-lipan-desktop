@@ -1,7 +1,9 @@
 use tui_lipan::core::event::{
     AltSide, KeyCode, KeyEvent, KeyMods, MouseButton, MouseEvent, MouseKind,
 };
-use tui_lipan::host::{HostKey, HostKeyCode, HostModifiers, KeyEventKind, ModifierKey};
+use tui_lipan::host::{
+    HostKey, HostKeyCode, HostModifiers, HostSemanticAction, KeyEventKind, ModifierKey,
+};
 use winit::dpi::PhysicalPosition;
 use winit::event::{
     ElementState, KeyEvent as WinitKey, Modifiers, MouseButton as WinitButton, MouseScrollDelta,
@@ -131,6 +133,7 @@ pub enum Input {
     DragDrop(DragDrop),
     UrlOpened(UrlEvent),
     Notification(NotificationEvent),
+    SemanticAction(HostSemanticAction),
     CloseRequested,
 }
 

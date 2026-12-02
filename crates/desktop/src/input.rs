@@ -73,6 +73,7 @@ impl InputAdapter {
                 }
             }
             Input::CloseRequested => out.push(HostEvent::CloseRequested),
+            Input::SemanticAction(action) => out.push(HostEvent::SemanticAction(action.clone())),
             // Handled at the frontend level (color scheme / palette sync and async service replies)
             // or ignored (coordinate-less file hover/cancel) without producing host input events.
             Input::DragDrop(DragDrop::HoveredFiles(_) | DragDrop::Cancelled)

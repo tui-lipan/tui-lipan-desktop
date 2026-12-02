@@ -2,6 +2,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
+use accesskit_winit::{Event as AccessKitEvent, WindowEvent as AccessKitWindowEvent};
 use thiserror::Error;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -13,6 +14,7 @@ use winit::raw_window_handle::{
 };
 use winit::window::{Window, WindowId};
 
+use crate::accessibility::AccessibilityAdapter;
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::drag_drop::DragDropBatcher;
@@ -37,14 +39,28 @@ impl HasDisplayHandle for SurfaceTarget {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum LoopEvent {
+    Wake,
+    AccessKit(AccessKitEvent),
+    #[cfg(all(unix, not(target_os = "macos")))]
+    EnableAccessibility,
+}
+
+impl From<AccessKitEvent> for LoopEvent {
+    fn from(event: AccessKitEvent) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
 /// Wakes the host from any thread. Calls can be batched in one application update.
 #[derive(Clone, Debug)]
-pub struct Waker(EventLoopProxy<()>);
+pub struct Waker(EventLoopProxy<LoopEvent>);
 
 impl Waker {
     /// Returns false once the event loop has closed.
     pub fn wake(&self) -> bool {
-        self.0.send_event(()).is_ok()
+        self.0.send_event(LoopEvent::Wake).is_ok()
     }
 }
 
@@ -140,12 +156,14 @@ pub enum WindowError<E: Error + 'static> {
 
 /// Starts the event loop on the calling thread.
 pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowError<A::Error>> {
-    let events = EventLoop::with_user_event().build()?;
-    let waker = Waker(events.create_proxy());
+    let events = EventLoop::<LoopEvent>::with_user_event().build()?;
+    let proxy = events.create_proxy();
+    let waker = Waker(proxy.clone());
     let shared = SharedServices::new(&options.title, waker.clone());
     let mut host = Host {
         options,
         app,
+        proxy,
         waker,
         shared,
         window: None,
@@ -177,6 +195,7 @@ impl SharedServices {
 struct Host<A: WindowApp> {
     options: WindowOptions,
     app: A,
+    proxy: EventLoopProxy<LoopEvent>,
     waker: Waker,
     shared: SharedServices,
     window: Option<OpenWindow>,
@@ -216,6 +235,7 @@ struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
     services: WindowServiceState,
+    accessibility: AccessibilityAdapter,
     color_scheme_watcher: ColorSchemeWatcher,
     drag_drop: DragDropBatcher,
     translator: InputTranslator,
@@ -230,7 +250,12 @@ struct OpenWindow {
 }
 
 impl OpenWindow {
-    fn new(window: Arc<Window>, options: &WindowOptions, waker: Waker) -> Self {
+    fn new(
+        window: Arc<Window>,
+        accessibility: AccessibilityAdapter,
+        options: &WindowOptions,
+        waker: Waker,
+    ) -> Self {
         let size = window.inner_size();
         let scale = valid_scale(window.scale_factor()).unwrap_or(1.0);
         let initial_color_scheme = initial_system_color_scheme(&window, options.theme);
@@ -249,6 +274,7 @@ impl OpenWindow {
             drag_drop: DragDropBatcher::default(),
             window,
             services,
+            accessibility,
             translator: InputTranslator::default(),
             input: Vec::new(),
             first_key_at: None,
@@ -265,6 +291,7 @@ impl OpenWindow {
         WindowServices::new(
             &self.window,
             &mut self.services,
+            &mut self.accessibility,
             &shared.clipboard,
             &shared.urls,
             &shared.notifications,
@@ -414,6 +441,7 @@ impl OpenWindow {
             window: WindowServices::new(
                 &self.window,
                 &mut self.services,
+                &mut self.accessibility,
                 &shared.clipboard,
                 &shared.urls,
                 &shared.notifications,
@@ -450,12 +478,15 @@ impl<A: WindowApp> Host<A> {
     ) -> Result<OpenWindow, WindowError<A::Error>> {
         let [width, height] = self.options.logical_size;
         let attributes = Window::default_attributes()
+            .with_visible(false)
             .with_title(&self.options.title)
             .with_inner_size(LogicalSize::new(width, height))
             .with_theme(self.options.theme.map(Into::into));
         let window = Arc::new(event_loop.create_window(attributes)?);
+        let accessibility = AccessibilityAdapter::new(event_loop, &window, self.proxy.clone());
+        window.set_visible(true);
         let target = SurfaceTarget(Arc::clone(&window));
-        let mut open = OpenWindow::new(window, &self.options, self.waker.clone());
+        let mut open = OpenWindow::new(window, accessibility, &self.options, self.waker.clone());
         self.app
             .resume(target, &mut open.services(&self.shared), self.waker.clone())
             .map_err(WindowError::App)?;
@@ -463,7 +494,7 @@ impl<A: WindowApp> Host<A> {
     }
 }
 
-impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
+impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             match self.open_window(event_loop) {
@@ -481,10 +512,46 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, (): ()) {
-        if let Some(window) = &mut self.window {
-            window.drain_async_updates(&self.shared);
-            window.update_pending = true;
+    fn user_event(
+        &mut self,
+        #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
+        event_loop: &ActiveEventLoop,
+        event: LoopEvent,
+    ) {
+        let Some(window) = &mut self.window else {
+            return;
+        };
+        match event {
+            LoopEvent::Wake => {
+                window.drain_async_updates(&self.shared);
+                window.update_pending = true;
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            LoopEvent::EnableAccessibility => {
+                window.accessibility.activate_platform_adapter(
+                    event_loop,
+                    &window.window,
+                    self.proxy.clone(),
+                );
+            }
+            LoopEvent::AccessKit(ak_event) if ak_event.window_id == window.window.id() => {
+                match ak_event.window_event {
+                    AccessKitWindowEvent::InitialTreeRequested => {
+                        window.accessibility.on_initial_tree_requested();
+                        window.update_pending = true;
+                    }
+                    AccessKitWindowEvent::ActionRequested(request) => {
+                        if let Some(action) = window.accessibility.translate_action(&request) {
+                            window.enqueue(Input::SemanticAction(action));
+                            window.update_pending = true;
+                        }
+                    }
+                    AccessKitWindowEvent::AccessibilityDeactivated => {
+                        window.accessibility.on_deactivated();
+                    }
+                }
+            }
+            LoopEvent::AccessKit(_) => {}
         }
     }
 
@@ -496,6 +563,9 @@ impl<A: WindowApp> ApplicationHandler<()> for Host<A> {
         else {
             return;
         };
+        window
+            .accessibility
+            .process_window_event(&window.window, &event);
         match event {
             WindowEvent::Resized(size) => {
                 let scale =
