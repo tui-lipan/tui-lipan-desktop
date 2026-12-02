@@ -38,6 +38,8 @@ wgpu = "30.0.2"
 windows = { version = "0.62.2", default-features = false, features = ["UI_Notifications", "Data_Xml_Dom"] }
 # 0.31 is in beta, and accesskit_winit 0.34 (accessibility milestone) needs 0.30.
 winit = "0.30.13"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
 zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [workspace.lints.rust]

@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Record what winit reports for keys on Linux/Wayland, per keyboard layout and input method.
+
+Each layout's keys are typed through a virtual keyboard carrying that layout's real XKB keymap into
+`record-keys`, in a headless sway of its own, and written to
+crates/desktop/tests/fixtures/keys/linux-wayland-<name>.jsonl. Japanese is typed through
+fcitx5 with Mozc, when installed. Nothing touches the user's desktop, input methods or config.
+
+    scripts/record-key-fixtures [NAME ...]
+"""
+
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = ROOT / "crates/desktop/tests/fixtures/keys"
+TARGET = ROOT / "target/debug/examples"
+
+# evdev codes
+SHIFT, CTRL, ALT, ALTGR, SUPER = 42, 29, 56, 100, 125
+KEY = {name: code for code, name in enumerate(
+    "esc 1 2 3 4 5 6 7 8 9 0 minus equal backspace tab q w e r t y u i o p lbrace rbrace enter "
+    "lctrl a s d f g h j k l semicolon apostrophe grave lshift backslash z x c v b n m comma dot "
+    "slash rshift kpasterisk lalt space capslock".split(), start=1)}
+KP5, KPENTER, NUMLOCK, LEFT = 76, 96, 69, 105
+
+
+def tap(*names):
+    return [f"tap {KEY[name]}" for name in names]
+
+
+def chord(modifiers, name):
+    return ([f"press {m}" for m in modifiers] + [f"tap {KEY[name]}"]
+            + [f"release {m}" for m in reversed(modifiers)])
+
+
+# What is typed on each layout: text, Shift, AltGr, dead keys, shortcuts, and keys apps see by
+# position.
+LAYOUTS = {
+    "us": ("us", "", [
+        *tap("a"), *chord([SHIFT], "a"), *chord([CTRL], "c"), *chord([ALT], "x"),
+        *chord([SHIFT], "1"), *tap("enter"), *chord([SHIFT], "tab"),
+        f"press {SHIFT}", f"release {SHIFT}", f"press {ALTGR}", f"release {ALTGR}",
+        f"tap {NUMLOCK}", f"tap {KP5}", f"tap {KPENTER}", f"tap {NUMLOCK}", f"tap {KP5}",
+        f"tap {LEFT}", *tap("capslock", "a", "capslock"),
+        f"press {KEY['a']}", "wait 700", f"release {KEY['a']}",
+    ]),
+    "pl": ("pl", "", [
+        *chord([ALTGR], "a"), *chord([ALTGR], "l"), *chord([SHIFT, ALTGR], "a"), *tap("z"),
+        *chord([CTRL], "c"),
+    ]),
+    "de": ("de", "", [
+        *tap("equal", "e"), *tap("grave", "a"), *chord([ALTGR], "q"), *tap("y", "z"),
+        *chord([CTRL], "y"),
+    ]),
+    "fr": ("fr", "", [
+        *tap("1"), *chord([SHIFT], "1"), *tap("q", "a"), *chord([ALTGR], "0"), *chord([CTRL], "q"),
+    ]),
+    "ru": ("ru", "", [
+        *tap("a"), *chord([SHIFT], "a"), *chord([CTRL], "c"), *tap("semicolon"),
+    ]),
+    # fcitx5 with Mozc: switch to it, type にほん, convert, commit.
+    "ja-mozc": ("us", "mozc", [
+        "wait 1500", *chord([CTRL], "space"), "wait 500", *tap("n", "i", "h", "o", "n", "n"),
+        "wait 300", *tap("space"), "wait 300", *tap("enter"), "wait 300",
+    ]),
+}
+
+
+def environment(root):
+    hidden = {"WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "I3SOCK", "HYPRLAND_INSTANCE_SIGNATURE",
+              "GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS"}
+    env = {key: value for key, value in os.environ.items() if key not in hidden}
+    for name in ("config", "data", "state", "cache"):
+        (root / name).mkdir(mode=0o700)
+    # A socket path must fit in 108 bytes, which the worktree's target directory may not.
+    runtime = tempfile.mkdtemp(prefix="kf-")
+    (root / "runtime").symlink_to(runtime)
+    env |= {
+        "XDG_RUNTIME_DIR": runtime, "XDG_CONFIG_HOME": str(root / "config"),
+        "XDG_DATA_HOME": str(root / "data"), "XDG_STATE_HOME": str(root / "state"),
+        "XDG_CACHE_HOME": str(root / "cache"), "WLR_BACKENDS": "headless",
+        "WLR_LIBINPUT_NO_DEVICES": "1", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={root}/no-bus",
+    }
+    return env
+
+
+def fcitx5_profile(root):
+    config = root / "config/fcitx5"
+    config.mkdir(parents=True)
+    (config / "profile").write_text(
+        "[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=mozc\n\n"
+        "[Groups/0/Items/0]\nName=keyboard-us\nLayout=\n\n"
+        "[Groups/0/Items/1]\nName=mozc\nLayout=\n\n[GroupOrder]\n0=Default\n")
+    (config / "config").write_text(
+        "[Hotkey/TriggerKeys]\n0=Control+space\n\n[Behavior]\nShareInputState=All\n")
+
+
+def record(name, layout, method, script):
+    keymap = subprocess.run(["xkbcli", "compile-keymap", "--layout", layout], check=True,
+                            capture_output=True).stdout
+    with tempfile.TemporaryDirectory(prefix="key-fixtures-", dir=ROOT / "target") as tmp:
+        root = Path(tmp)
+        env = environment(root)
+        (root / "keymap").write_bytes(keymap)
+        # The window has the keyboard a moment after it shows.
+        (root / "script").write_text("\n".join(["wait 1000", *script]) + "\n")
+        out = FIXTURES / f"linux-wayland-{name}.jsonl"
+        out.unlink(missing_ok=True)
+        fcitx5 = ""
+        if method == "mozc":
+            fcitx5_profile(root)
+            fcitx5 = ("fcitx5 --disable=all --enable=wayland,waylandim,mozc,imselector,keyboard "
+                      f">>{root}/fcitx5.log 2>&1 &\nsleep 2\n")
+        # Everything runs inside sway's namespaces, which a client outside cannot reach.
+        (root / "run.sh").write_text(
+            f"{fcitx5}{TARGET}/record-keys --out {out} --idle-ms 2500 &\nrecorder=$!\n"
+            f"sleep 1.5\n{TARGET}/inject-keys {root}/keymap {root}/script "
+            f">>{root}/inject.log 2>&1\nwait $recorder\nswaymsg exit\n")
+        (root / "sway.conf").write_text(
+            f"xwayland disable\nswaybg_command -\nexec sh -x {root}/run.sh >{root}/run.log 2>&1\n")
+        namespaces = ["unshare", "--user", "--map-current-user", "--pid", "--mount-proc", "--fork"]
+        with (root / "sway.log").open("wb") as log:
+            sway = subprocess.Popen([*namespaces, "sway", "--unsupported-gpu", "-c",
+                                     root / "sway.conf"], env=env, stdout=log, stderr=log,
+                                    start_new_session=True)
+            try:
+                sway.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                # The whole namespace goes with its process group.
+                os.killpg(sway.pid, signal.SIGKILL)
+                sway.wait()
+                logs = "".join((root / f).read_text()[-1500:] for f in ("sway.log", "run.log", "inject.log")
+                               if (root / f).exists())
+                shutil.rmtree(env["XDG_RUNTIME_DIR"], ignore_errors=True)
+                raise SystemExit(f"{name}: timed out\n{logs}")
+        shutil.rmtree(env["XDG_RUNTIME_DIR"], ignore_errors=True)
+        for extra in ("inject.log", "fcitx5.log"):
+            if (root / extra).exists() and (root / extra).read_text().strip():
+                print(f"{name} {extra}:\n" + (root / extra).read_text()[-1500:])
+        if not out.exists():
+            raise SystemExit(f"{name}: nothing recorded\n" + (root / "sway.log").read_text()[-2000:])
+        print(f"{out.relative_to(ROOT)}: {sum(1 for _ in out.open())} events")
+
+
+def main():
+    names = sys.argv[1:] or list(LAYOUTS)
+    for tool in ("unshare", "sway", "xkbcli"):
+        if not shutil.which(tool):
+            raise SystemExit(f"{tool} is needed")
+    subprocess.run(["cargo", "build", "-p", "tui-lipan-desktop-window", "--features",
+                    "key-fixtures", "--example", "record-keys", "--example", "inject-keys"],
+                   cwd=ROOT, check=True)
+    FIXTURES.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        layout, method, script = LAYOUTS[name]
+        if method == "mozc" and not shutil.which("fcitx5"):
+            print(f"{name}: skipped, fcitx5 is not installed")
+            continue
+        record(name, layout, method, script)
+
+
+if __name__ == "__main__":
+    main()

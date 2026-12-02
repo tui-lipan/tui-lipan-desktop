@@ -1,14 +1,16 @@
 use tui_lipan::core::event::{
-    AltSide, KeyCode, KeyEvent, KeyMods, MouseButton, MouseEvent, MouseKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyLocks, KeyMods, KeyText, MediaKey, ModifierKey,
+    ModifierSide, ModifierSides, MouseButton, MouseEvent, MouseKind, PhysicalKey,
 };
-use tui_lipan::host::{HostKey, HostKeyCode, HostModifiers, KeyEventKind, ModifierKey};
 use winit::dpi::PhysicalPosition;
 use winit::event::{
     ElementState, KeyEvent as WinitKey, Modifiers, MouseButton as WinitButton, MouseScrollDelta,
 };
 use winit::keyboard::{
-    Key, KeyCode as PhysicalCode, KeyLocation, ModifiersKeyState, NamedKey, PhysicalKey,
+    Key, KeyCode as WinitCode, KeyLocation, ModifiersKeyState, ModifiersState, NamedKey,
+    PhysicalKey as WinitPhysical,
 };
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::clipboard::ClipboardEvent;
 use crate::drag_drop::DragDrop;
@@ -16,15 +18,101 @@ use crate::notification::NotificationEvent;
 use crate::services::ColorScheme;
 use crate::url::UrlEvent;
 
-/// A platform key translated for `tui-lipan`'s host API.
-#[derive(Clone, Debug)]
-pub struct NativeKey {
-    pub platform: WinitKey,
-    pub modifiers: Modifiers,
-    pub lipan: Option<KeyEvent>,
-    pub host: HostKey,
-    /// Multi-scalar text committed by a key press or repeat that does not fit in one `char`.
+/// What a platform reports for one key, as winit tells it: the data key fixtures record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "key-fixtures", derive(serde::Serialize, serde::Deserialize))]
+pub struct KeyReport {
+    pub physical_key: WinitPhysical,
+    pub logical_key: Key,
+    /// What the key typed, with Shift and dead keys applied and Ctrl not.
     pub text: Option<String>,
+    pub location: KeyLocation,
+    pub state: ElementState,
+    pub repeat: bool,
+    /// The logical key with no modifier applied.
+    pub key_without_modifiers: Key,
+}
+
+impl From<&WinitKey> for KeyReport {
+    fn from(key: &WinitKey) -> Self {
+        Self {
+            physical_key: key.physical_key,
+            logical_key: key.logical_key.clone(),
+            text: key.text.as_ref().map(ToString::to_string),
+            location: key.location,
+            state: key.state,
+            repeat: key.repeat,
+            key_without_modifiers: key.key_without_modifiers(),
+        }
+    }
+}
+
+/// The modifiers winit reports, with which sides it knows to be held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "key-fixtures", derive(serde::Serialize, serde::Deserialize))]
+pub struct ModifiersReport {
+    pub state: ModifiersState,
+    /// Left and right Shift, Control, Alt and Super known to be held, in that order.
+    pub sides: [[bool; 2]; 4],
+}
+
+impl From<Modifiers> for ModifiersReport {
+    fn from(modifiers: Modifiers) -> Self {
+        let pressed = |state| state == ModifiersKeyState::Pressed;
+        Self {
+            state: modifiers.state(),
+            sides: [
+                [
+                    pressed(modifiers.lshift_state()),
+                    pressed(modifiers.rshift_state()),
+                ],
+                [
+                    pressed(modifiers.lcontrol_state()),
+                    pressed(modifiers.rcontrol_state()),
+                ],
+                [
+                    pressed(modifiers.lalt_state()),
+                    pressed(modifiers.ralt_state()),
+                ],
+                [
+                    pressed(modifiers.lsuper_state()),
+                    pressed(modifiers.rsuper_state()),
+                ],
+            ],
+        }
+    }
+}
+
+impl From<ModifiersState> for ModifiersReport {
+    fn from(state: ModifiersState) -> Self {
+        Self {
+            state,
+            sides: [[false; 2]; 4],
+        }
+    }
+}
+
+/// Keyboard input as a window received it, recorded for fixtures and replayed through
+/// [`InputTranslator::replay`].
+#[cfg(feature = "key-fixtures")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RecordedInput {
+    Key(KeyReport),
+    Modifiers(ModifiersReport),
+    Preedit {
+        text: String,
+        cursor: Option<(usize, usize)>,
+    },
+    Commit(String),
+    ImeDisabled,
+}
+
+/// A platform key translated for `tui-lipan`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeKey {
+    pub key: KeyEvent,
+    /// Text the key typed that is too long to travel with it, which goes as entered text instead.
+    pub long_text: Option<String>,
 }
 
 /// A scroll movement in the units reported by the platform. Positive y scrolls up.
@@ -113,6 +201,11 @@ pub enum Input {
     Key(NativeKey),
     /// Text committed by an input method.
     TextCommit(String),
+    /// What an input method composes, and the byte range of its cursor in it. Empty text clears it.
+    Preedit {
+        text: String,
+        cursor: Option<(usize, usize)>,
+    },
     Pointer {
         /// Position may be absent if a button is released after the pointer leaves.
         position: Option<Pointer>,
@@ -135,66 +228,108 @@ pub enum Input {
 }
 
 #[derive(Default)]
-pub(crate) struct InputTranslator {
-    modifiers: Modifiers,
-    left_alt: bool,
-    right_alt: bool,
+pub struct InputTranslator {
+    modifiers: ModifiersReport,
+    /// Modifier keys seen held, by side, for platforms that do not report sides themselves.
+    held: [[bool; 2]; 4],
     position: Option<Pointer>,
     // Most recently pressed first when choosing a drag button.
     buttons: Vec<MouseButton>,
 }
 
 impl InputTranslator {
-    pub(crate) fn modifiers_changed(&mut self, modifiers: Modifiers) {
+    pub fn modifiers_changed(&mut self, modifiers: ModifiersReport) {
         self.modifiers = modifiers;
-        if !modifiers.state().alt_key() {
-            self.left_alt = false;
-            self.right_alt = false;
+        let state = modifiers.state;
+        for (index, down) in [
+            state.shift_key(),
+            state.control_key(),
+            state.alt_key(),
+            state.super_key(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !down {
+                self.held[index] = [false; 2];
+            }
         }
     }
 
     fn mods(&self) -> KeyMods {
-        let state = self.modifiers.state();
-        let pressed = |side| side == ModifiersKeyState::Pressed;
-        let alt_side = match (
-            self.left_alt || pressed(self.modifiers.lalt_state()),
-            self.right_alt || pressed(self.modifiers.ralt_state()),
-        ) {
-            (true, false) => AltSide::Left,
-            (false, true) => AltSide::Right,
-            (true, true) => AltSide::Both,
-            (false, false) => AltSide::Unknown,
-        };
+        let state = self.modifiers.state;
         KeyMods {
             ctrl: state.control_key(),
             alt: state.alt_key(),
-            alt_side: if state.alt_key() {
-                alt_side
-            } else {
-                AltSide::Unknown
-            },
             shift: state.shift_key(),
             super_key: state.super_key(),
+            ..KeyMods::NONE
         }
     }
 
-    pub(crate) fn key(&mut self, platform: WinitKey) -> Input {
-        let held = platform.state.is_pressed();
-        match platform.physical_key {
-            PhysicalKey::Code(PhysicalCode::AltLeft) => self.left_alt = held,
-            PhysicalKey::Code(PhysicalCode::AltRight) => self.right_alt = held,
-            _ => {}
+    fn sides(&self) -> ModifierSides {
+        let state = self.modifiers.state;
+        let side = |index: usize, down: bool| {
+            if !down {
+                return ModifierSide::Unknown;
+            }
+            let [left, right] = self.modifiers.sides[index];
+            let [held_left, held_right] = self.held[index];
+            ModifierSide::from_held(left || held_left, right || held_right)
+        };
+        ModifierSides {
+            shift: side(0, state.shift_key()),
+            ctrl: side(1, state.control_key()),
+            alt: side(2, state.alt_key()),
+            super_key: side(3, state.super_key()),
         }
-        let mods = self.mods();
-        let lipan = translate_key(&platform.logical_key.as_ref(), mods);
-        let (host, text) = translate_host_key(&platform, mods);
-        Input::Key(NativeKey {
-            platform,
-            modifiers: self.modifiers,
-            lipan,
-            host,
-            text,
-        })
+    }
+
+    /// What a window that received `recorded` would hand on.
+    #[cfg(feature = "key-fixtures")]
+    pub fn replay(&mut self, recorded: &RecordedInput) -> Option<Input> {
+        match recorded {
+            RecordedInput::Key(report) => Some(self.key(report)),
+            RecordedInput::Modifiers(modifiers) => {
+                self.modifiers_changed(*modifiers);
+                None
+            }
+            RecordedInput::Preedit { text, cursor } => Some(Input::Preedit {
+                text: text.clone(),
+                cursor: *cursor,
+            }),
+            RecordedInput::Commit(text) => {
+                (!text.is_empty()).then(|| Input::TextCommit(text.clone()))
+            }
+            RecordedInput::ImeDisabled => Some(Input::Preedit {
+                text: String::new(),
+                cursor: None,
+            }),
+        }
+    }
+
+    /// Translate a key. Modifier keys update the sides held before the event is made, so a
+    /// modifier's own press carries its side.
+    pub fn key(&mut self, report: &KeyReport) -> Input {
+        let held = report.state.is_pressed();
+        if let WinitPhysical::Code(code) = report.physical_key
+            && let Some((index, side)) = modifier_slot(code)
+        {
+            self.held[index][side] = held;
+        }
+        let mut mods = self.mods();
+        // A platform tells of a modifier's own press or release after the key: a modifier key
+        // carries the state it leaves, as the Kitty keyboard protocol reports it.
+        if let Key::Named(named) = &report.logical_key {
+            match named {
+                NamedKey::Shift => mods.shift = held,
+                NamedKey::Control => mods.ctrl = held,
+                NamedKey::Alt => mods.alt = held,
+                NamedKey::Super | NamedKey::Meta => mods.super_key = held,
+                _ => {}
+            }
+        }
+        Input::Key(translate_key(report, mods, self.sides()))
     }
 
     pub(crate) fn motion(&mut self, position: Pointer) -> Input {
@@ -247,7 +382,7 @@ impl InputTranslator {
 
     pub(crate) fn focus(&mut self, focused: bool) -> Input {
         if !focused {
-            self.modifiers_changed(Modifiers::default());
+            self.modifiers_changed(ModifiersReport::default());
             self.buttons.clear();
         }
         Input::Focused(focused)
@@ -267,121 +402,132 @@ impl InputTranslator {
     }
 }
 
-fn translate_host_key(platform: &WinitKey, mods: KeyMods) -> (HostKey, Option<String>) {
-    let kind = match platform.state {
-        ElementState::Pressed if platform.repeat => KeyEventKind::Repeat,
+/// Which modifier pair and side a physical key is.
+const fn modifier_slot(code: WinitCode) -> Option<(usize, usize)> {
+    Some(match code {
+        WinitCode::ShiftLeft => (0, 0),
+        WinitCode::ShiftRight => (0, 1),
+        WinitCode::ControlLeft => (1, 0),
+        WinitCode::ControlRight => (1, 1),
+        WinitCode::AltLeft => (2, 0),
+        WinitCode::AltRight => (2, 1),
+        WinitCode::SuperLeft => (3, 0),
+        WinitCode::SuperRight => (3, 1),
+        _ => return None,
+    })
+}
+
+/// A key as `tui-lipan` is told of it.
+///
+/// Its text is what winit says it typed, unless Ctrl, Alt or Super made it a shortcut. On Windows
+/// `AltGr` is reported as Ctrl with right Alt; a key that typed text with it typed with `AltGr`, so
+/// both are dropped from its modifiers. Lock states are known only where a key shows them: a
+/// keypad digit typing a digit has Num Lock on, a letter typing against Shift has Caps Lock on.
+pub(crate) fn translate_key(
+    report: &KeyReport,
+    mut mods: KeyMods,
+    sides: ModifierSides,
+) -> NativeKey {
+    let kind = match report.state {
+        ElementState::Pressed if report.repeat => KeyEventKind::Repeat,
         ElementState::Pressed => KeyEventKind::Press,
         ElementState::Released => KeyEventKind::Release,
     };
-    let host_mods = HostModifiers::from(mods);
-    let mut text = None;
-
-    let code = match platform.logical_key.as_ref() {
-        Key::Character(chars_str) => {
-            let mut chars = chars_str.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) => HostKeyCode::Key(KeyCode::Char(ch)),
-                (Some(_), Some(_)) => {
-                    if platform.state.is_pressed() && !mods.ctrl && !mods.alt && !mods.super_key {
-                        text = Some(chars_str.to_owned());
-                    }
-                    HostKeyCode::Other
-                }
-                _ => HostKeyCode::Other,
-            }
-        }
-        Key::Named(NamedKey::Tab) if mods.shift => HostKeyCode::Key(KeyCode::BackTab),
-        Key::Named(named) => {
-            if let Some(key) = named_key(named) {
-                HostKeyCode::Key(key)
-            } else if let Some(modifier) =
-                modifier_key(named, platform.location, platform.physical_key)
-            {
-                HostKeyCode::Modifier(modifier)
-            } else {
-                HostKeyCode::Other
-            }
-        }
-        _ => {
-            if platform.state.is_pressed()
-                && !mods.ctrl
-                && !mods.alt
-                && !mods.super_key
-                && let Some(raw) = platform.text.as_deref()
-                && !raw.is_empty()
-                && !raw.chars().all(char::is_control)
-            {
-                text = Some(raw.to_owned());
-            }
-            HostKeyCode::Other
-        }
+    let physical = match report.physical_key {
+        WinitPhysical::Code(code) => physical_key(code),
+        WinitPhysical::Unidentified(_) => None,
     };
-
-    (HostKey::new(code, kind, host_mods), text)
+    let typed = report
+        .text
+        .as_deref()
+        .filter(|text| !text.is_empty() && !text.chars().any(char::is_control));
+    let altgr = cfg!(windows) && mods.ctrl && mods.alt && sides.alt.right() && typed.is_some();
+    if altgr {
+        mods.ctrl = false;
+        mods.alt = false;
+    }
+    let shortcut = mods.ctrl || mods.alt || mods.super_key;
+    let typed = typed.filter(|_| !shortcut && kind != KeyEventKind::Release);
+    let code = logical_key(&report.logical_key, report.location, mods);
+    let unshifted = single_char(&report.key_without_modifiers);
+    let locks = KeyLocks {
+        caps_lock: caps_lock_shown(typed, unshifted, mods),
+        num_lock: matches!(
+            (physical, &report.logical_key),
+            (Some(key), Key::Character(_)) if numpad_digit(key)
+        ),
+    };
+    let (text, long_text) = match typed.map(KeyText::new) {
+        Some(Some(text)) => (text, None),
+        Some(None) => (KeyText::EMPTY, typed.map(str::to_owned)),
+        None => (KeyText::EMPTY, None),
+    };
+    let key = KeyEvent::new(code, mods)
+        .with_kind(kind)
+        .with_physical(physical)
+        .with_unshifted(unshifted)
+        .with_text(text)
+        .with_sides(sides)
+        .with_locks(locks);
+    NativeKey { key, long_text }
 }
 
-const fn modifier_key(
-    key: NamedKey,
-    location: KeyLocation,
-    physical: PhysicalKey,
-) -> Option<ModifierKey> {
-    let is_right = matches!(location, KeyLocation::Right)
-        || matches!(
-            physical,
-            PhysicalKey::Code(
-                PhysicalCode::ShiftRight
-                    | PhysicalCode::ControlRight
-                    | PhysicalCode::AltRight
-                    | PhysicalCode::SuperRight
-            )
-        );
+fn single_char(key: &Key) -> Option<char> {
+    let Key::Character(text) = key else {
+        return None;
+    };
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+/// Caps Lock is on when a letter typed upper case without Shift, or lower case with it.
+fn caps_lock_shown(typed: Option<&str>, unshifted: Option<char>, mods: KeyMods) -> bool {
+    let (Some(typed), Some(unshifted)) = (typed.and_then(|text| text.chars().next()), unshifted)
+    else {
+        return false;
+    };
+    if !unshifted.is_alphabetic() || unshifted.to_lowercase().eq(unshifted.to_uppercase()) {
+        return false;
+    }
+    typed.is_uppercase() != mods.shift
+}
+
+const fn numpad_digit(key: PhysicalKey) -> bool {
+    matches!(
+        key,
+        PhysicalKey::Numpad0
+            | PhysicalKey::Numpad1
+            | PhysicalKey::Numpad2
+            | PhysicalKey::Numpad3
+            | PhysicalKey::Numpad4
+            | PhysicalKey::Numpad5
+            | PhysicalKey::Numpad6
+            | PhysicalKey::Numpad7
+            | PhysicalKey::Numpad8
+            | PhysicalKey::Numpad9
+            | PhysicalKey::NumpadDecimal
+    )
+}
+
+fn logical_key(key: &Key, location: KeyLocation, mods: KeyMods) -> KeyCode {
     match key {
-        NamedKey::Shift => Some(if is_right {
-            ModifierKey::RightShift
-        } else {
-            ModifierKey::LeftShift
-        }),
-        NamedKey::Control => Some(if is_right {
-            ModifierKey::RightControl
-        } else {
-            ModifierKey::LeftControl
-        }),
-        NamedKey::Alt => Some(if is_right {
-            ModifierKey::RightAlt
-        } else {
-            ModifierKey::LeftAlt
-        }),
-        NamedKey::Super | NamedKey::Meta => Some(if is_right {
-            ModifierKey::RightSuper
-        } else {
-            ModifierKey::LeftSuper
-        }),
-        NamedKey::AltGraph => Some(ModifierKey::AltGraph),
-        NamedKey::Hyper | NamedKey::Symbol => Some(ModifierKey::Other),
-        _ => None,
+        Key::Character(text) => {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => KeyCode::Char(ch),
+                _ => KeyCode::Unidentified,
+            }
+        }
+        Key::Named(NamedKey::Tab) if mods.shift => KeyCode::BackTab,
+        Key::Named(named) => named_key(*named, location).unwrap_or(KeyCode::Unidentified),
+        Key::Dead(_) | Key::Unidentified(_) => KeyCode::Unidentified,
     }
 }
 
-fn translate_key(key: &Key<&str>, mods: KeyMods) -> Option<KeyEvent> {
-    let code = match key {
-        Key::Character(text) => {
-            let mut chars = text.chars();
-            let ch = chars.next()?;
-            if chars.next().is_some() {
-                return None;
-            }
-            KeyCode::Char(ch)
-        }
-        Key::Named(NamedKey::Tab) if mods.shift => KeyCode::BackTab,
-        Key::Named(named) => named_key(*named)?,
-        _ => return None,
-    };
-    Some(KeyEvent { code, mods })
-}
-
-fn named_key(key: NamedKey) -> Option<KeyCode> {
+fn named_key(key: NamedKey, location: KeyLocation) -> Option<KeyCode> {
     use NamedKey as K;
-    const EDITING: &[(NamedKey, KeyCode)] = &[
+    const NAMED: &[(NamedKey, KeyCode)] = &[
         (K::Space, KeyCode::Char(' ')),
         (K::Insert, KeyCode::Insert),
         (K::Enter, KeyCode::Enter),
@@ -397,6 +543,28 @@ fn named_key(key: NamedKey) -> Option<KeyCode> {
         (K::ArrowDown, KeyCode::Down),
         (K::ArrowLeft, KeyCode::Left),
         (K::ArrowRight, KeyCode::Right),
+        (K::CapsLock, KeyCode::CapsLock),
+        (K::ScrollLock, KeyCode::ScrollLock),
+        (K::NumLock, KeyCode::NumLock),
+        (K::PrintScreen, KeyCode::PrintScreen),
+        (K::Pause, KeyCode::Pause),
+        (K::ContextMenu, KeyCode::Menu),
+        (K::MediaPlay, KeyCode::Media(MediaKey::Play)),
+        (K::MediaPause, KeyCode::Media(MediaKey::Pause)),
+        (K::MediaPlayPause, KeyCode::Media(MediaKey::PlayPause)),
+        (K::MediaStop, KeyCode::Media(MediaKey::Stop)),
+        (K::MediaFastForward, KeyCode::Media(MediaKey::FastForward)),
+        (K::MediaRewind, KeyCode::Media(MediaKey::Rewind)),
+        (K::MediaTrackNext, KeyCode::Media(MediaKey::TrackNext)),
+        (
+            K::MediaTrackPrevious,
+            KeyCode::Media(MediaKey::TrackPrevious),
+        ),
+        (K::MediaRecord, KeyCode::Media(MediaKey::Record)),
+        (K::AudioVolumeDown, KeyCode::Media(MediaKey::LowerVolume)),
+        (K::AudioVolumeUp, KeyCode::Media(MediaKey::RaiseVolume)),
+        (K::AudioVolumeMute, KeyCode::Media(MediaKey::MuteVolume)),
+        (K::AltGraph, KeyCode::Modifier(ModifierKey::AltGraph)),
     ];
     const FUNCTION: [NamedKey; 35] = [
         K::F1,
@@ -435,7 +603,23 @@ fn named_key(key: NamedKey) -> Option<KeyCode> {
         K::F34,
         K::F35,
     ];
-    EDITING
+    let right = location == KeyLocation::Right;
+    let modifier = |left, right_key| KeyCode::Modifier(if right { right_key } else { left });
+    match key {
+        K::Shift => return Some(modifier(ModifierKey::LeftShift, ModifierKey::RightShift)),
+        K::Control => {
+            return Some(modifier(
+                ModifierKey::LeftControl,
+                ModifierKey::RightControl,
+            ));
+        }
+        K::Alt => return Some(modifier(ModifierKey::LeftAlt, ModifierKey::RightAlt)),
+        K::Super => return Some(modifier(ModifierKey::LeftSuper, ModifierKey::RightSuper)),
+        K::Hyper => return Some(modifier(ModifierKey::LeftHyper, ModifierKey::RightHyper)),
+        K::Meta => return Some(modifier(ModifierKey::LeftMeta, ModifierKey::RightMeta)),
+        _ => {}
+    }
+    NAMED
         .iter()
         .find_map(|&(named, code)| (key == named).then_some(code))
         .or_else(|| {
@@ -444,30 +628,189 @@ fn named_key(key: NamedKey) -> Option<KeyCode> {
         })
 }
 
+/// winit's function keys, F1 to F35.
+const FUNCTION_KEYS: [WinitCode; 35] = [
+    WinitCode::F1,
+    WinitCode::F2,
+    WinitCode::F3,
+    WinitCode::F4,
+    WinitCode::F5,
+    WinitCode::F6,
+    WinitCode::F7,
+    WinitCode::F8,
+    WinitCode::F9,
+    WinitCode::F10,
+    WinitCode::F11,
+    WinitCode::F12,
+    WinitCode::F13,
+    WinitCode::F14,
+    WinitCode::F15,
+    WinitCode::F16,
+    WinitCode::F17,
+    WinitCode::F18,
+    WinitCode::F19,
+    WinitCode::F20,
+    WinitCode::F21,
+    WinitCode::F22,
+    WinitCode::F23,
+    WinitCode::F24,
+    WinitCode::F25,
+    WinitCode::F26,
+    WinitCode::F27,
+    WinitCode::F28,
+    WinitCode::F29,
+    WinitCode::F30,
+    WinitCode::F31,
+    WinitCode::F32,
+    WinitCode::F33,
+    WinitCode::F34,
+    WinitCode::F35,
+];
+
+/// Where a key is, named as `tui-lipan` names it.
+fn physical_key(code: WinitCode) -> Option<PhysicalKey> {
+    named_physical_key(code).or_else(|| {
+        let index = FUNCTION_KEYS
+            .iter()
+            .position(|&function| function == code)?;
+        Some(PhysicalKey::F(u8::try_from(index + 1).ok()?))
+    })
+}
+
+/// The keys winit and `tui-lipan` name alike.
+macro_rules! alike {
+    ($($name:ident),* $(,)?) => {
+        const ALIKE: &[(WinitCode, PhysicalKey)] = &[$((WinitCode::$name, PhysicalKey::$name)),*];
+    };
+}
+
+alike!(
+    Backquote,
+    Backslash,
+    BracketLeft,
+    BracketRight,
+    Comma,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Equal,
+    IntlBackslash,
+    IntlRo,
+    IntlYen,
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Minus,
+    Period,
+    Quote,
+    Semicolon,
+    Slash,
+    AltLeft,
+    AltRight,
+    Backspace,
+    CapsLock,
+    ContextMenu,
+    ControlLeft,
+    ControlRight,
+    Enter,
+    SuperLeft,
+    SuperRight,
+    ShiftLeft,
+    ShiftRight,
+    Space,
+    Tab,
+    Convert,
+    KanaMode,
+    Lang1,
+    Lang2,
+    Lang3,
+    Lang4,
+    Lang5,
+    NonConvert,
+    Delete,
+    End,
+    Help,
+    Home,
+    Insert,
+    PageDown,
+    PageUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    NumLock,
+    Numpad0,
+    Numpad1,
+    Numpad2,
+    Numpad3,
+    Numpad4,
+    Numpad5,
+    Numpad6,
+    Numpad7,
+    Numpad8,
+    Numpad9,
+    NumpadAdd,
+    NumpadComma,
+    NumpadDecimal,
+    NumpadDivide,
+    NumpadEnter,
+    NumpadEqual,
+    NumpadMultiply,
+    NumpadSubtract,
+    Escape,
+    Fn,
+    PrintScreen,
+    ScrollLock,
+    Pause,
+    MediaPlayPause,
+    MediaStop,
+    MediaTrackNext,
+    MediaTrackPrevious,
+    AudioVolumeDown,
+    AudioVolumeMute,
+    AudioVolumeUp,
+);
+
+fn named_physical_key(code: WinitCode) -> Option<PhysicalKey> {
+    ALIKE
+        .iter()
+        .find_map(|&(winit, key)| (winit == code).then_some(key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use winit::keyboard::ModifiersState;
-
-    #[test]
-    fn shifted_tab_and_layout_text_use_logical_keys() {
-        let mods = KeyMods::SHIFT;
-        assert_eq!(
-            translate_key(&Key::Named(NamedKey::Tab), mods),
-            Some(KeyEvent {
-                code: KeyCode::BackTab,
-                mods
-            })
-        );
-        assert_eq!(
-            translate_key(&Key::Character("ą"), KeyMods::NONE).map(|key| key.code),
-            Some(KeyCode::Char('ą'))
-        );
-        assert_eq!(
-            translate_key(&Key::Character("e\u{301}"), KeyMods::NONE),
-            None
-        );
-    }
 
     #[test]
     fn drag_and_pixel_scroll_keep_position_and_modifiers_until_focus_loss() {

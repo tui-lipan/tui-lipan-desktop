@@ -23,7 +23,9 @@ fails, re-read that area and correct this skill:
 | Run loop | `src/app/runner/mod.rs`, `AppRunner::run` (over 1,200 lines) |
 | Loop events | `RunnerEvent` there; `Terminal(CEvent)` holds a crossterm event |
 | Reading host input | `PlatformInputCoordinator` in the runner: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
-| crossterm to tui-lipan events | `src/app/input/convert.rs`; types in `src/core/event.rs` |
+| crossterm to tui-lipan events | `src/app/input/convert.rs`; key types in `src/core/key.rs` |
+| Pane key encoder (Kitty, modifyOtherKeys, legacy) | `src/widgets/terminal/keys.rs`; Ghostty comparison in `keys/ghostty_tests.rs` |
+| Preedit drawing | `src/backend/ratatui_backend/render/preedit.rs`; state on the runner (`set_preedit`) |
 | Wake hook | `CommandWake::set_hook` in `src/callback.rs`; `CommandWakeHook` in the runner |
 | Terminal type and frame transaction | `HostBackend`, `HostFrame` in `src/backend/ratatui_backend/native_terminal.rs` |
 | Painting the tree | `render` and `render_regions` in `src/backend/ratatui_backend/render/mod.rs`; widgets in `renderers/` |
@@ -45,8 +47,11 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
   separate value next to the event.
 - On Unix, Termina's events are mapped to crossterm's before the loop sees them, so both readers meet
   at `RunnerEvent`.
-- `KeyEvent` is a code and modifiers: no press, repeat or release, no physical key. Releases are used
-  only to track modifiers. There is no preedit event.
+- `KeyEvent` carries kind, physical key (W3C), unshifted char, typed text (`KeyText`, 15 bytes,
+  longer goes as `HostEvent::Text`), modifier sides and lock states. Focus and shortcuts see only
+  `is_dispatched()` keys; releases, lone modifiers and lock keys go only to a focused `Terminal`
+  (`KeyHandler::every_key_event`), which forwards them per its program's Kitty flags and only for
+  presses it got. `HostEvent::Preedit` is drawn at the focused caret and moves the caret area.
 - `render` paints into one `ratatui::Frame` in painter's order, overlays last. Nothing keeps the cells
   an overlay covers.
 - A UI frame has one underline flag per cell. Capture reports `Single` for those cells and drops

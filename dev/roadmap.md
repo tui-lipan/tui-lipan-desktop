@@ -91,6 +91,14 @@ become shader work where they measure better.
 - Preedit in tui-lipan's text widgets; caret rectangle reporting; commits into panes.
 - Dead keys, AltGr, non-Latin layouts, recorded as fixtures per platform.
 
+Open:
+
+- A real input method end to end: fcitx5 with Mozc connects to a headless sway but is never
+  activated by winit's text input there, so preedit and commit are checked only through
+  `HostEvent::Preedit` and `HostEvent::Text`.
+- Key fixtures from X11, macOS and Windows (`scripts/record-key-fixtures` records Wayland).
+- rozi's migration to the new `KeyEvent`.
+
 ## 7. rozi desktop
 
 - A `rozi-desktop` binary: the same client, sessions, config and control API in a native window.

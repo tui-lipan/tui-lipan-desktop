@@ -1221,7 +1221,6 @@ mod tests {
     use std::collections::VecDeque;
 
     use tui_lipan::automation::ClockMode;
-    use tui_lipan::host::{HostKey, HostKeyCode, HostModifiers, KeyEventKind};
     use tui_lipan::prelude::*;
     use tui_lipan_desktop_render::Damage as RenderDamage;
 
@@ -1357,10 +1356,9 @@ mod tests {
 
     fn send_plus(hosted: &mut HostedApp<CounterApp>) {
         hosted.advance_clock(Duration::from_millis(50));
-        hosted.dispatch(HostEvent::Key(HostKey::new(
-            HostKeyCode::Key(KeyCode::Char('+')),
-            KeyEventKind::Press,
-            HostModifiers::NONE,
+        hosted.dispatch(HostEvent::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyMods::NONE,
         )));
     }
 

@@ -550,8 +550,7 @@ mod tests {
 
     use tui_lipan::automation::ClockMode;
     use tui_lipan::host::{
-        HostEvent, HostKey, HostKeyCode, HostModifiers, HostProfile, HostedApp, KeyEventKind,
-        PixelSize as HostPixelSize, PresentOutcome, Wait,
+        HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
     };
     use tui_lipan::prelude::*;
     use tui_lipan_desktop_text::FontConfig;
@@ -643,10 +642,9 @@ mod tests {
         hosted.presented(gen1, PresentOutcome::Presented);
 
         hosted.advance_clock(Duration::from_millis(50));
-        hosted.dispatch(HostEvent::Key(HostKey::new(
-            HostKeyCode::Key(KeyCode::Char('+')),
-            KeyEventKind::Press,
-            HostModifiers::NONE,
+        hosted.dispatch(HostEvent::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyMods::NONE,
         )));
         assert_eq!(hosted.advance().expect("advance"), Wait::Now);
 

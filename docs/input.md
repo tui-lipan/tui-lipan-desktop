@@ -3,11 +3,15 @@
 The desktop frontend translates platform input into `tui_lipan::host::HostEvent` values and drives
 `HostedApp`:
 
-- **Keyboard**: logical keys, press/repeat/release, standalone modifier keys (`LeftShift` through
-  `RightSuper` and `AltGraph`), and held modifiers. Committed text from an input method
-  (`Ime::Commit`) and multi-scalar composed key text are delivered as `HostEvent::Text` (never
-  alongside a duplicate key event) so text reaches focused inputs and terminal panes without
-  triggering single-key shortcuts. Full keyboard protocol and IME preedit are milestone 6.
+- **Keyboard**: every key the platform reports, with its press, repeat and release, where it is
+  (the physical key, whatever the layout), the text it typed (Shift, AltGr and dead keys applied),
+  which side of each modifier is held, and lock states where a key shows them. Applications see
+  presses and repeats; a terminal pane passes releases, modifiers on their own and lock keys to a
+  program that asked for them through the Kitty keyboard protocol. `Ctrl+C` interrupts on any
+  layout.
+- **Input methods**: what an input method composes shows underlined at the focused input or pane's
+  caret, and its candidate window opens beside it. Only committed text is typed or reaches a pane's
+  program. The input method is enabled while the focused widget has a caret.
 - **Pointer**: cell coordinates, sub-cell physical pixel offsets, button press/release/drag, motion,
   and pointer leave.
 - **Scroll**: vertical and horizontal wheel notches (`Notches`) and trackpad pixel deltas (`Pixels`)
@@ -15,6 +19,13 @@ The desktop frontend translates platform input into `tui_lipan::host::HostEvent`
   owns fractional accumulation and direction-reversal resets.
 - **Window state**: focus changes, cell-aware resizes, scale changes, color scheme updates, palette
   updates, and close requests (which the application answers via `Component::on_close_requested`).
+
+## Keyboard layouts
+
+Key handling is checked against keys recorded on Linux (Wayland) with US, Polish, German, French
+(AZERTY) and Russian layouts. On Windows, a key that types text with AltGr is text, not
+`Ctrl+Alt`. Recordings from X11, macOS and Windows, and Japanese, Chinese and Korean input
+methods, are not yet checked.
 
 ## Clipboard
 

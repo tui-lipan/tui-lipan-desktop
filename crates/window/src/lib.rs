@@ -19,7 +19,12 @@ pub use host::{
     DrawStatus, Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp, WindowError,
     WindowOptions, run,
 };
-pub use input::{CellPointer, Input, NativeKey, Pointer, ScrollDelta};
+#[cfg(feature = "key-fixtures")]
+pub use input::RecordedInput;
+pub use input::{
+    CellPointer, Input, InputTranslator, KeyReport, ModifiersReport, NativeKey, Pointer,
+    ScrollDelta,
+};
 pub use notification::{
     Notification, NotificationEvent, NotificationId, NotificationOutcome, NotificationRequestId,
     NotificationService, NotificationTimeout, NotificationUrgency, escape_markup,

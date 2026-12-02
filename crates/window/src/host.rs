@@ -16,7 +16,7 @@ use winit::window::{Window, WindowId};
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::drag_drop::DragDropBatcher;
-use crate::input::{Input, InputTranslator};
+use crate::input::{Input, InputTranslator, KeyReport};
 use crate::notification::NotificationService;
 use crate::services::{ColorScheme, WindowServiceState, WindowServices};
 use crate::url::UrlOpener;
@@ -325,13 +325,19 @@ impl OpenWindow {
                 if event.state.is_pressed() && self.first_key_at.is_none() {
                     self.first_key_at = Some(Instant::now());
                 }
-                Some(self.translator.key(event))
+                Some(self.translator.key(&KeyReport::from(&event)))
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
                 (!text.is_empty()).then_some(Input::TextCommit(text))
             }
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => Some(Input::Preedit { text, cursor }),
+            // An input method that stops takes what it composed with it.
+            WindowEvent::Ime(Ime::Disabled) => Some(Input::Preedit {
+                text: String::new(),
+                cursor: None,
+            }),
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.translator.modifiers_changed(modifiers);
+                self.translator.modifiers_changed(modifiers.into());
                 None
             }
             WindowEvent::CursorMoved { position, .. } => {

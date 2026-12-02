@@ -1,9 +1,9 @@
-use tui_lipan::core::event::MouseKind;
+use tui_lipan::core::event::{KeyMods, MouseKind};
 use tui_lipan::host::{
-    HostEvent, HostKey, HostModifiers, HostPointer, HostPointerKind, HostScroll, HostSize,
-    PixelSize as HostPixelSize, ScrollDelta as HostScrollDelta,
+    HostEvent, HostPointer, HostPointerKind, HostScroll, HostSize, PixelSize as HostPixelSize,
+    Preedit, ScrollDelta as HostScrollDelta,
 };
-use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, ScrollDelta};
+use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, NativeKey, ScrollDelta};
 
 /// Stateful translator from native window inputs to `tui-lipan` host events.
 ///
@@ -24,11 +24,14 @@ impl InputAdapter {
         out: &mut Vec<HostEvent>,
     ) {
         match input {
-            Input::Key(key) => translate_key(key.host, key.text.as_deref(), out),
+            Input::Key(key) => translate_key(key, out),
             Input::TextCommit(text) => {
                 if !text.is_empty() {
                     out.push(HostEvent::Text(text.clone()));
                 }
+            }
+            Input::Preedit { text, cursor } => {
+                out.push(HostEvent::Preedit(Preedit::new(text.clone(), *cursor)));
             }
             Input::Pointer {
                 position,
@@ -44,7 +47,7 @@ impl InputAdapter {
                         map_mouse_kind(*kind),
                         cell,
                         cell_pixels,
-                        HostModifiers::from(*mods),
+                        *mods,
                     )));
                 }
             }
@@ -61,7 +64,7 @@ impl InputAdapter {
                             host_delta,
                             cell,
                             cell_pixels,
-                            HostModifiers::from(*mods),
+                            *mods,
                         )));
                     }
                 }
@@ -104,14 +107,11 @@ pub(crate) fn grid_for_pixels(physical_size: [u32; 2], cell_pixels: [u32; 2]) ->
     ]
 }
 
-/// Reports entered key input as either `HostEvent::Text` or `HostEvent::Key`, never both.
-fn translate_key(host: HostKey, text: Option<&str>, out: &mut Vec<HostEvent>) {
-    if let Some(text) = text {
-        if !text.is_empty() {
-            out.push(HostEvent::Text(text.to_owned()));
-        }
-    } else {
-        out.push(HostEvent::Key(host));
+/// Reports a key, or the text it typed when that is too long to travel with it.
+fn translate_key(key: &NativeKey, out: &mut Vec<HostEvent>) {
+    match &key.long_text {
+        Some(text) => out.push(HostEvent::Text(text.clone())),
+        None => out.push(HostEvent::Key(key.key)),
     }
 }
 
@@ -152,7 +152,7 @@ fn make_pointer(
     kind: HostPointerKind,
     cell: CellPointer,
     cell_pixels: [u32; 2],
-    modifiers: HostModifiers,
+    modifiers: KeyMods,
 ) -> HostPointer {
     let mut pointer = HostPointer::new(kind, cell.column, cell.row);
     pointer.sub_cell = Some(cell_sub_pixel(cell, cell_pixels));
@@ -164,7 +164,7 @@ fn make_scroll(
     delta: HostScrollDelta,
     cell: CellPointer,
     cell_pixels: [u32; 2],
-    modifiers: HostModifiers,
+    modifiers: KeyMods,
 ) -> HostScroll {
     let mut scroll = HostScroll::new(delta, cell.column, cell.row);
     scroll.sub_cell = Some(cell_sub_pixel(cell, cell_pixels));
@@ -174,7 +174,7 @@ fn make_scroll(
 
 #[cfg(test)]
 mod tests {
-    use tui_lipan::core::event::{KeyMods, MouseButton};
+    use tui_lipan::core::event::MouseButton;
     use tui_lipan_desktop_window::Pointer;
 
     use super::*;
@@ -375,26 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn key_with_text_emits_only_text_never_both_key_and_text() {
-        use tui_lipan::core::event::KeyCode;
-        use tui_lipan::host::{HostKeyCode, KeyEventKind};
-
-        let mut out = Vec::new();
-        let multi = HostKey::new(HostKeyCode::Other, KeyEventKind::Press, HostModifiers::NONE);
-        translate_key(multi, Some("e\u{0301}"), &mut out);
-        assert_eq!(out, vec![HostEvent::Text(String::from("e\u{0301}"))]);
-        out.clear();
-
-        let single = HostKey::new(
-            HostKeyCode::Key(KeyCode::Char('a')),
-            KeyEventKind::Press,
-            HostModifiers::NONE,
-        );
-        translate_key(single, None, &mut out);
-        assert_eq!(out, vec![HostEvent::Key(single)]);
-    }
-
-    #[test]
     fn dropped_files_emit_files_dropped_event() {
         use std::path::PathBuf;
 
@@ -408,5 +388,180 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![HostEvent::FilesDropped(paths)]);
+    }
+
+    /// Keys recorded on Linux/Wayland per layout (`scripts/record-key-fixtures`), replayed through
+    /// the window's translation, this adapter and tui-lipan, into an `Input` and into a pane.
+    mod key_fixtures {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use tui_lipan::host::{HostProfile, HostedApp, PixelSize, PresentOutcome, Wait};
+        use tui_lipan::{
+            App, Callback, Component, Context, Element, Input as TextInput, InputEvent, Terminal,
+            TerminalInputEvent, TerminalScreen, TerminalScreenHandle, Update,
+        };
+        use tui_lipan_desktop_window::{InputTranslator, RecordedInput};
+
+        use super::*;
+
+        fn host_events(fixture: &str) -> Vec<HostEvent> {
+            let mut translator = InputTranslator::default();
+            let mut adapter = InputAdapter::default();
+            let mut out = Vec::new();
+            for line in fixture.lines() {
+                let recorded: RecordedInput = serde_json::from_str(line).expect("recorded input");
+                if let Some(input) = translator.replay(&recorded) {
+                    adapter.translate(&input, [10, 20], [40, 4], &mut out);
+                }
+            }
+            out
+        }
+
+        type View = Rc<dyn Fn(&Context<Shown>) -> Element>;
+
+        /// A view of what the test shows, whose messages are the text an `Input` holds.
+        struct Shown(View);
+
+        impl Component for Shown {
+            type Message = String;
+            type Properties = ();
+            type State = String;
+
+            fn create_state(&self, (): &()) -> String {
+                String::new()
+            }
+
+            fn update(&mut self, value: String, ctx: &mut Context<Self>) -> Update {
+                ctx.state = value;
+                Update::full()
+            }
+
+            fn view(&self, ctx: &Context<Self>) -> Element {
+                (self.0)(ctx)
+            }
+        }
+
+        fn run(events: Vec<HostEvent>, view: impl Fn(&Context<Shown>) -> Element + 'static) {
+            let mut app = HostedApp::new(
+                App::new().focus_policy(tui_lipan::FocusPolicy::Auto),
+                Shown(Rc::new(view)),
+                (),
+                HostProfile::new(
+                    40,
+                    4,
+                    PixelSize {
+                        width: 10,
+                        height: 20,
+                    },
+                ),
+                (),
+            )
+            .expect("app");
+            for event in std::iter::once(None).chain(events.into_iter().map(Some)) {
+                if let Some(event) = event {
+                    app.dispatch(event);
+                }
+                while app.advance().expect("advance") == Wait::Now {
+                    if let Some(frame) = app.frame().expect("frame") {
+                        let generation = frame.generation;
+                        app.presented(generation, PresentOutcome::Presented);
+                    }
+                }
+            }
+        }
+
+        /// What typing the fixture into an `Input` leaves in it.
+        fn typed(fixture: &str) -> String {
+            let value = Rc::new(RefCell::new(String::new()));
+            let seen = value.clone();
+            run(host_events(fixture), move |ctx| {
+                seen.borrow_mut().clone_from(&ctx.state);
+                TextInput::new(ctx.state.clone())
+                    .on_change(
+                        ctx.link()
+                            .callback(|event: InputEvent| event.value.to_string()),
+                    )
+                    .into()
+            });
+            value.take()
+        }
+
+        /// The bytes a pane's program gets for the fixture, under `modes` it sent first.
+        fn sent(fixture: &str, modes: &str) -> String {
+            let screen = Rc::new(RefCell::new(TerminalScreen::new(4, 40, 10)));
+            screen.borrow_mut().process_bytes(modes.as_bytes());
+            let bytes = Rc::new(RefCell::new(String::new()));
+            let log = bytes.clone();
+            run(host_events(fixture), move |_| {
+                let log = log.clone();
+                Terminal::new()
+                    .screen(TerminalScreenHandle::new(screen.clone()))
+                    .on_input(Callback::new(move |input: TerminalInputEvent| {
+                        log.borrow_mut()
+                            .push_str(&input.bytes.escape_ascii().to_string());
+                    }))
+                    .into()
+            });
+            bytes.take()
+        }
+
+        const US: &str = include_str!("../tests/fixtures/keys/linux-wayland-us.jsonl");
+        const PL: &str = include_str!("../tests/fixtures/keys/linux-wayland-pl.jsonl");
+        const DE: &str = include_str!("../tests/fixtures/keys/linux-wayland-de.jsonl");
+        const FR: &str = include_str!("../tests/fixtures/keys/linux-wayland-fr.jsonl");
+        const RU: &str = include_str!("../tests/fixtures/keys/linux-wayland-ru.jsonl");
+
+        /// Text, `AltGr`, dead keys and shortcuts, typed into an `Input`. Ctrl with the German
+        /// layout's Z key is undo, which takes back what was typed.
+        #[test]
+        fn layouts_type_what_they_show() {
+            assert_eq!(typed(US), "aA!Aaaaaa5");
+            assert_eq!(typed(PL), "ąłĄz");
+            assert_eq!(typed(DE), "");
+            assert_eq!(typed(FR), "&1aq@");
+            assert_eq!(typed(RU), "фФж");
+        }
+
+        /// What a pane's program gets with no keyboard modes, and with the Kitty protocol's
+        /// disambiguation, event types and all keys as escapes. Ctrl on a non-Latin layout takes
+        /// the US key's control code; releases come only for presses the program got.
+        #[test]
+        fn layouts_reach_a_pane_in_the_encoding_it_asked_for() {
+            assert_eq!(sent(US, ""), r"aA\x03\x1bx!\r5\r\x1b[DAaaaaa");
+            assert_eq!(sent(PL, ""), r"\xc4\x85\xc5\x82\xc4\x84z\x03");
+            assert_eq!(sent(DE, ""), r"\xc3\xa9\xc3\xa2@zy\x1a");
+            assert_eq!(sent(FR, ""), r"&1aq@\x01");
+            assert_eq!(sent(RU, ""), r"\xd1\x84\xd0\xa4\x03\xd0\xb6");
+            assert_eq!(
+                sent(US, "\x1b[>11u"),
+                concat!(
+                    r"\x1b[97u\x1b[97;1:3u",
+                    r"\x1b[57441;2u\x1b[97;2u\x1b[97;2:3u\x1b[57441;1:3u",
+                    r"\x1b[57442;5u\x1b[99;5u\x1b[99;5:3u\x1b[57442;1:3u",
+                    r"\x1b[57443;3u\x1b[120;3u\x1b[120;3:3u\x1b[57443;1:3u",
+                    r"\x1b[57441;2u\x1b[49;2u\x1b[49;2:3u\x1b[57441;1:3u",
+                    r"\x1b[13u\x1b[13;1:3u",
+                    r"\x1b[57441;2u\x1b[57441;1:3u",
+                    r"\x1b[57441;2u\x1b[57441;1:3u",
+                    r"\x1b[57449;3u\x1b[57449;1:3u",
+                    r"\x1b[57360u\x1b[57360;1:3u\x1b[57404;129u\x1b[57404;129:3u",
+                    r"\x1b[57414u\x1b[57414;1:3u\x1b[57360u\x1b[57360;1:3u",
+                    r"\x1b[57427u\x1b[57427;1:3u\x1b[D\x1b[1;1:3D",
+                    r"\x1b[57358u\x1b[57358;1:3u\x1b[97;65u\x1b[97;1:3u",
+                    r"\x1b[57358u\x1b[57358;1:3u",
+                    r"\x1b[97u\x1b[97;1:2u\x1b[97;1:2u\x1b[97;1:2u\x1b[97;1:2u\x1b[97;1:3u",
+                )
+            );
+            assert_eq!(
+                sent(DE, "\x1b[>11u"),
+                concat!(
+                    r"\x1b[101u\x1b[101;1:3u\x1b[97u\x1b[97;1:3u",
+                    r"\x1b[57453u\x1b[113u\x1b[113;1:3u\x1b[57453;1:3u",
+                    r"\x1b[122u\x1b[122;1:3u\x1b[121u\x1b[121;1:3u",
+                    r"\x1b[57442;5u\x1b[122;5u\x1b[122;5:3u\x1b[57442;1:3u",
+                )
+            );
+        }
     }
 }
