@@ -11,10 +11,11 @@ backdrops, popovers, and solid-background toasts) are composited as separate sur
 base window up to the host's surface limit (16). Opening, updating, moving, fading, dimming/tinting
 the backdrop, or closing a separate overlay leaves the cells underneath untouched; sliding or
 restacking overlays move at physical-pixel granularity and opacity fades and backdrop `dim`/`tint`
-transforms composite on the host without re-converting cells. Overlays that read cells beneath them
-in non-compositable ways (solid/foreground backdrop effects, translucent backgrounds, or custom
-backdrop-reading effects) merge with what is below so they draw identically to a single-surface
-frame.
+transforms composite on the host without re-converting cells. Trackpad pixel scrolling in
+`ScrollView`, `List`, `DocumentView`, and `TextArea` likewise promotes the inner viewport to a
+clipped surface that moves by physical pixels with zero cell conversions and settles smoothly onto
+the nearest cell boundary when input pauses. Overlays and scroll views that read cells beneath them
+or are overlapped by merged layers stay merged so they draw identically to a single-surface frame.
 
 ## Images
 

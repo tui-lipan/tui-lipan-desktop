@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use tui_lipan::automation::ClockMode;
 use tui_lipan::host::{
-    HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
+    HostEvent, HostProfile, HostScroll, HostedApp, PixelSize as HostPixelSize, PresentOutcome,
+    ScrollDelta, Wait,
 };
 use tui_lipan::prelude::*;
 use tui_lipan::{CellEffect, EffectCell, EffectContext, OverlayId};
@@ -1095,4 +1096,196 @@ fn backdrop_tint_composites_with_full_frame_pixel_parity() {
         multi.pixels(),
         "tint backdrop close full-frame pixel parity"
     );
+}
+
+// --- Pixel scrolling scenario ---
+
+#[derive(Clone, Copy, Debug)]
+enum PixelScrollKind {
+    ScrollView,
+    List,
+    DocumentView,
+    TextArea,
+}
+
+struct PixelScrollScenario {
+    kind: PixelScrollKind,
+}
+
+impl Component for PixelScrollScenario {
+    type Message = ();
+    type Properties = ();
+    type State = ();
+
+    fn create_state(&self, (): &()) {}
+
+    fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+        Update::none()
+    }
+
+    fn view(&self, _ctx: &Context<Self>) -> Element {
+        let content: Element = match self.kind {
+            PixelScrollKind::ScrollView => ScrollView::new()
+                .border(true)
+                .children((0..40).map(|i| {
+                    Text::new(format!(
+                        "ScrollView row {i:02} — smooth trackpad pixel motion"
+                    ))
+                    .into()
+                }))
+                .into(),
+            PixelScrollKind::List => List::new()
+                .border(true)
+                .items((0..40).map(|i| ListItem::new(format!("List entry {i:02} — smooth scroll"))))
+                .into(),
+            PixelScrollKind::DocumentView => {
+                let text = (0..40)
+                    .map(|i| {
+                        format!(
+                            "Document line {i:02}: alpha beta gamma delta epsilon zeta eta theta"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                DocumentView::new(text)
+                    .border(true)
+                    .line_numbers(true)
+                    .wrap(false)
+                    .h_scrollbar(true)
+                    .into()
+            }
+            PixelScrollKind::TextArea => {
+                let text = (0..40)
+                    .map(|i| {
+                        format!(
+                            "Editor line {i:02}: fn tick() {{ smooth_scroll({i}); }} // pixel scroll"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                TextArea::new(text)
+                    .border(true)
+                    .line_numbers(true)
+                    .wrap(false)
+                    .h_scrollbar(true)
+                    .into()
+            }
+        };
+        VStack::new()
+            .style(
+                Style::new()
+                    .bg(Color::Rgb(18, 24, 34))
+                    .fg(Color::Rgb(220, 224, 230)),
+            )
+            .child(Text::new(format!("Header — {:?}", self.kind)))
+            .child(content)
+            .into()
+    }
+}
+
+fn pixel_scroll(col: u16, row: u16, x: f64, y: f64) -> HostEvent {
+    HostEvent::Scroll(HostScroll::new(ScrollDelta::Pixels { x, y }, col, row))
+}
+
+#[test]
+fn pixel_scroll_moves_clipped_surface_by_pixels_with_zero_motion_cells_and_settles() {
+    for kind in [
+        PixelScrollKind::ScrollView,
+        PixelScrollKind::List,
+        PixelScrollKind::DocumentView,
+        PixelScrollKind::TextArea,
+    ] {
+        let mut single = DrivenHost::new(PixelScrollScenario { kind }, 64, 16, 1, true);
+        let mut multi = DrivenHost::new(PixelScrollScenario { kind }, 64, 16, 16, true);
+        let cell_h_u32 = multi.scene.metrics().cell.height;
+        let cell_h = f64::from(cell_h_u32);
+        let quarter = (cell_h_u32 / 4).max(1);
+        let step_px = f64::from(quarter);
+        let step_delta = i32::try_from(quarter).expect("step fits in i32");
+
+        single.step_frame();
+        multi.step_frame();
+        let initial_px = multi.pixels();
+        assert_eq!(single.pixels(), initial_px, "{kind:?}: initial parity");
+
+        // Sub-cell step 1: promotes scroll surface and shifts origin by -step_px inside clip.
+        multi.hosted.dispatch(pixel_scroll(12, 6, 0.0, -step_px));
+        let (surfaces_1, _) = multi.step_frame().expect("step 1");
+        assert_eq!(surfaces_1, 2, "{kind:?}: scroll view promotes to surface");
+        let clip = multi.surface_clip(1).expect("scroll clip");
+        let (_, oy_1, _) = multi.surface_motion(1).expect("motion 1");
+        assert_eq!(oy_1, clip.origin.y - step_delta, "{kind:?}: step 1 origin");
+        let mid_px_1 = multi.pixels();
+        assert_ne!(
+            mid_px_1, initial_px,
+            "{kind:?}: sub-cell pixel scroll must visibly shift pixels"
+        );
+        assert_pixels_match_outside(
+            &initial_px,
+            &mid_px_1,
+            multi.size,
+            clip,
+            &format!("{kind:?} chrome outside clip"),
+        );
+
+        // Sub-cell steps 2 & 3 (crossing half a cell): 0 cells converted on the host.
+        for step in 2..=3 {
+            multi.hosted.dispatch(pixel_scroll(12, 6, 0.0, -step_px));
+            let (surfaces, converted) = multi.step_frame().expect("sub-cell step");
+            assert_eq!(surfaces, 2, "{kind:?}: stays promoted at step {step}");
+            assert_eq!(
+                converted, 0,
+                "{kind:?}: sub-cell step {step} must convert 0 cells"
+            );
+            let (_, oy, _) = multi.surface_motion(1).expect("motion");
+            assert_eq!(oy, clip.origin.y - step_delta * step);
+        }
+
+        // Pause for settle: every animation frame converts 0 cells while easing toward -cell_h.
+        multi.hosted.advance_clock(Duration::from_millis(95));
+        let _ = multi.step_frame();
+        let mut settle_frames = 0usize;
+        let mut settle_converted = 0usize;
+        for _ in 0..12 {
+            multi.hosted.advance_clock(Duration::from_millis(20));
+            if let Some((surfaces, converted)) = multi.step_frame() {
+                if surfaces == 2 {
+                    settle_frames += 1;
+                    settle_converted += converted;
+                } else {
+                    break;
+                }
+            }
+        }
+        assert!(
+            settle_frames >= 2,
+            "{kind:?}: expected ease-out settle frames"
+        );
+        assert_eq!(
+            settle_converted, 0,
+            "{kind:?}: settle motion must convert 0 cells/frame"
+        );
+
+        // After settling, multi-surface returns to 1 surface and matches a 1-row cell scroll.
+        multi.hosted.advance_clock(Duration::from_millis(200));
+        let _ = multi.step_frame();
+        assert_eq!(
+            multi.hosted.advance().expect("idle"),
+            Wait::Idle,
+            "{kind:?}: must return to Wait::Idle after settle"
+        );
+        assert_eq!(
+            multi.scene.scene().expect("scene").surfaces.len(),
+            1,
+            "{kind:?}: scroll surface drops at rest"
+        );
+
+        single.hosted.dispatch(pixel_scroll(12, 6, 0.0, -cell_h));
+        single.step_frame();
+        assert_eq!(
+            single.pixels(),
+            multi.pixels(),
+            "{kind:?}: settled pixel scroll must match single-surface 1-row scroll pixel for pixel"
+        );
+    }
 }

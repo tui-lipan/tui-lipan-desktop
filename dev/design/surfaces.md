@@ -132,3 +132,37 @@ position):
 This invariant is tested across the gallery's overlay archetypes (command palette, opaque and
 backdrop modals, popovers, solid and default toasts, stacked overlays, and surface limits), paired
 with desktop offscreen pixel-equivalence and per-frame cell-conversion counts.
+
+## Pixel-scrolling scroll views
+
+On multi-surface hosts (`max_surfaces > 1`), trackpad `ScrollDelta::Pixels` remainders in
+`ScrollView`, `List`, `DocumentView`, and `TextArea` move content by physical pixels and ease onto
+the nearest cell boundary after input pauses (90 ms delay, 120 ms ease-out).
+
+### Why a scroll view must be its own surface
+
+A scroll view cannot use a clip on surface `0` for sub-cell pixel scrolling:
+
+1. Each `Surface` carries one `origin: PixelPoint` and one `clip: PixelRect` for its whole
+   `CellGrid`; cells stay on an integer grid ([presentation.md](presentation.md)).
+2. Surface `0` (`SurfaceId::FRAME`) holds the surrounding chrome — borders, scrollbars, headers,
+   sibling panels, and pinned gutters — anchored at `(0, 0)`. Moving surface `0`'s `origin` would
+   shift the whole window, and narrowing its `clip` would hide everything outside the scroll view.
+3. Promoting the active scroll viewport to its own surface above its owning layer (`0` when in the
+   base tree, or right above its at-rest split overlay) with `clip` set to the inner viewport pixel
+   rect and an overscanned local grid (1 extra row or column in the scroll direction, or the full
+   previous item height for multi-line `List` items) shifts only the viewport content by physical
+   pixels while leaving chrome stationary on surface `0`.
+4. While the sub-cell offset moves within a cell (during continuous trackpad input or the settle
+   ease-out), neither surface `0` nor the scroll surface changes cells (`Damage::Rows(&[])`), so
+   **0 cells/frame** are converted on the host and the GPU repaints only `surface.clip`. Once
+   settled, the scroll surface drops and the frame matches a single-surface cell scroll pixel for
+   pixel, returning to `Wait::Idle`.
+5. **Merge-first Z-order safety**: the scroll view stays merged into its owning surface whenever a
+   merged overlay sits above it, its owning split overlay is moving or fading, an ancestor
+   `EffectScope` blocks splitting, or any later-painted node in the same root overlaps its viewport
+   (such as a later `ZStack` sibling). On horizontal pixel scroll in `DocumentView` and `TextArea`,
+   any line-number gutter stays pinned on surface `0`; diagonal input with a gutter locks to the
+   dominant axis so line numbers stay aligned with text rows.
+6. The terminal frontend (`max_surfaces == 1`) never promotes a scroll surface and keeps row-step
+   scrolling unchanged.
