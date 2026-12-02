@@ -38,7 +38,7 @@ pub(crate) fn paint(
         pass: new_pass(Into::Target, false),
     };
     for area in painter.areas {
-        let Rgba([red, green, blue, _]) = scene.background;
+        let Rgba([red, green, blue, _]) = blend::apply_backdrops(scene, None, scene.background);
         painter.fill(*area, *area, Rgba([red, green, blue, u8::MAX]));
     }
     for (index, shown) in shown.iter().enumerate() {
@@ -185,7 +185,8 @@ impl<'a> Painter<'a> {
                     for run in &row.backgrounds {
                         let metrics = &self.scene.metrics;
                         let area = layout::cells(ink.surface, index, &run.columns, metrics);
-                        self.fill(area, ink.clip, run.color);
+                        let color = blend::apply_backdrops(self.scene, Some(ink.index), run.color);
+                        self.fill(area, ink.clip, color);
                     }
                 }
                 Part::Underlines | Part::Strikethroughs => {
@@ -347,7 +348,7 @@ impl<'a> Painter<'a> {
                     row_areas: &shown.rows,
                     clip: cells.intersect(clip),
                     recolor: Some(Recolor {
-                        text,
+                        text: blend::apply_backdrops(self.scene, Some(index), text),
                         under: blend::over(below, cursor.color),
                     }),
                 };

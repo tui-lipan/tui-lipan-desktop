@@ -22,8 +22,11 @@ Only `NodeTree::overlay_roots()` are candidates in part 1 (pane surfaces belong 
 Splitting obeys two rules:
 
 1. **Merge first — nothing painted above a surface may read its cells.** An overlay merges into the
-   layer below whenever anything in its paint depends on cells underneath it:
-   - A non-empty `backdrop` (`Style` dim, tint, or fill over the viewport).
+   layer below whenever anything in its paint depends on cells underneath it, unless that effect is
+   a host-compositable property:
+   - A non-empty `backdrop` other than a per-cell background `ColorTransform::Dim` or
+     `ColorTransform::Tint` (solid fills, foreground transforms, `dim_by`, `tint`, or contrast
+     overrides still merge).
    - A translucent surface background (`Paint::Alpha` with `alpha < 255`).
    - A custom visual effect whose `uses_backdrop()` returns `true` (e.g. `PortalReveal`).
    - `OverlayClearRestoreMode::PreserveBackgroundOnly` when any painted cell in the overlay's rect
@@ -42,18 +45,23 @@ Splitting obeys two rules:
 
 Under these rules:
 
-- `command_palette` (empty backdrop, opaque `Modal` frame), non-backdrop `Modal`s and solid-bg
-  `Popover`s, and solid-bg `Toast`s (including sliding and restacking toasts) split into their own
-  surfaces.
-- `modal_animation` uses both `backdrop_style(transform_bg(dim(0.35)))` and `PortalReveal`
-  (`uses_backdrop() == true`), so it stays merged into surface `0` while either reads below.
+- `command_palette`, opaque `Modal`s (with empty backdrop or with a `transform_bg(dim/tint)`
+  backdrop), solid-bg `Popover`s, and solid-bg `Toast`s (including sliding and restacking toasts)
+  split into their own surfaces.
+- `modal_animation` uses `PortalReveal` (`uses_backdrop() == true`), so it stays merged into
+  surface `0`. With `PortalReveal` removed, its `transform_bg(dim(0.35))` backdrop composites on
+  the host via `Surface.backdrop`.
 
-### Next compositable property (after part 2)
+### Compositable backdrop transforms
 
-The first backdrop effect to promote from merged to host-composited is the backdrop's per-cell
-background `ColorTransform` (e.g. `dim` / `tint` on `bg` of the surfaces below), applied by the
-host and pixel-checked against the merged result. `VisualEffect::Custom` with `uses_backdrop()`
-always merges because an arbitrary callback can inspect any cell beneath it.
+When an overlay's `backdrop` style sets only `bg_transform` to `ColorTransform::Dim` or
+`ColorTransform::Tint`, `tui-lipan` emits `Surface.backdrop = Some(BackdropTransform::Dim(amount))`
+or `Tint { color, amount }` (scaled by the overlay's animation visibility progress). The host
+applies active backdrop transforms in back-to-front order to the frame background, lower surfaces'
+`BackgroundRun` colors, and the linear-corrected glyph background reference (`blend::background`),
+matching one-surface cell transforms bit for bit with zero cell conversions during enter and exit.
+`VisualEffect::Custom` with `uses_backdrop()` always merges because an arbitrary callback can
+inspect any cell beneath it.
 
 ## Surface cells and transparency
 

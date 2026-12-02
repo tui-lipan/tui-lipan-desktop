@@ -27,7 +27,8 @@ pub use gpu::{AdapterChoice, AdapterInfo, Warmup, WarmupStatus};
 pub use pixels::Pixels;
 pub use renderer::{Outcome, Renderer, Skip};
 pub use scene::{
-    BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph, Image, ImageId,
-    ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Recolor, RecolorArea,
-    RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface, SurfaceId,
+    BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind,
+    Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint,
+    Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface,
+    SurfaceId,
 };

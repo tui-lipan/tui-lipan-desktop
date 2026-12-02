@@ -12,7 +12,10 @@ use tui_lipan_desktop_text::{CellMetrics, PixelOffset, PixelSize};
 use crate::{
     area::Area,
     layout::{self, Extent},
-    scene::{Cursor, Damage, Glyph, ImageId, ImagePlacement, Rgba, Row, Scene, Surface, SurfaceId},
+    scene::{
+        BackdropTransform, Cursor, Damage, Glyph, ImageId, ImagePlacement, Rgba, Row, Scene,
+        Surface, SurfaceId,
+    },
 };
 
 /// Past this many separate areas, one that covers them all is cheaper.
@@ -111,11 +114,30 @@ impl ShownImage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackdropKey {
+    Dim(u32),
+    Tint { color: [u8; 3], amount: u32 },
+}
+
+impl BackdropKey {
+    fn of(backdrop: Option<BackdropTransform>) -> Option<Self> {
+        match backdrop? {
+            BackdropTransform::Dim(amount) => Some(Self::Dim(amount.clamp(0.0, 1.0).to_bits())),
+            BackdropTransform::Tint { color, amount } => Some(Self::Tint {
+                color,
+                amount: amount.clamp(0.0, 1.0).to_bits(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Geometry {
     origin: PixelOffset,
     clip: Area,
     opacity: f32,
+    backdrop: Option<BackdropKey>,
     columns: u16,
     rows: usize,
 }
@@ -126,6 +148,7 @@ impl Geometry {
             origin: layout::origin(surface),
             clip: surface.clip.into(),
             opacity: layout::opacity(surface),
+            backdrop: BackdropKey::of(surface.backdrop),
             columns: surface.columns,
             rows: surface.rows.len(),
         }
@@ -164,6 +187,7 @@ impl Tracker {
         let (mut old_surfaces, old_cursor) = previous
             .map(|shown| (shown.surfaces, shown.cursor))
             .unwrap_or_default();
+        let backdrop_changed = !full && !same_backdrops(&old_surfaces, &scene.surfaces);
 
         let revisions: HashMap<ImageId, u64> = (scene.images.iter())
             .map(|image| (image.id, image.revision))
@@ -203,7 +227,7 @@ impl Tracker {
             }
         }
 
-        if full {
+        if full || backdrop_changed {
             region = Region::default();
             region.add(window);
         } else {
@@ -335,6 +359,16 @@ fn same_stacking(old: &[ShownSurface], new: &[Surface]) -> bool {
         .eq(new.iter().map(|surface| surface.id).filter(known))
 }
 
+fn same_backdrops(old: &[ShownSurface], new: &[Surface]) -> bool {
+    let old_backdrops = old
+        .iter()
+        .filter_map(|surface| Some((surface.id, surface.geometry.backdrop?)));
+    let new_backdrops = new
+        .iter()
+        .filter_map(|surface| Some((surface.id, BackdropKey::of(surface.backdrop)?)));
+    old_backdrops.eq(new_backdrops)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -413,6 +447,7 @@ mod tests {
                     size,
                 },
                 opacity: 1.0,
+                backdrop: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
                 images: Vec::new(),

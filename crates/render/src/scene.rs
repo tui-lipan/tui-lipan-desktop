@@ -39,6 +39,47 @@ pub struct Scene {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceId(pub u64);
 
+/// A per-cell background color transform a [`Surface`] applies to every surface below it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BackdropTransform {
+    /// Scale each background sRGB channel by `(1.0 - amount)`.
+    Dim(f32),
+    /// Blend each background sRGB channel toward `color` by `amount`.
+    Tint { color: [u8; 3], amount: f32 },
+}
+
+impl BackdropTransform {
+    /// Transform an sRGB background color, preserving its alpha channel.
+    pub(crate) fn apply(self, color: Rgba) -> Rgba {
+        let [r, g, b, a] = color.0;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0.0..=255.0 before cast"
+        )]
+        let rgb = match self {
+            Self::Dim(amount) => {
+                let scale = 1.0 - amount.clamp(0.0, 1.0);
+                let scale_ch = |c: u8| (f32::from(c) * scale).round().clamp(0.0, 255.0) as u8;
+                [scale_ch(r), scale_ch(g), scale_ch(b)]
+            }
+            Self::Tint {
+                color: [tr, tg, tb],
+                amount,
+            } => {
+                let alpha = amount.clamp(0.0, 1.0);
+                let blend_ch = |c: u8, t: u8| {
+                    (f32::from(c) * (1.0 - alpha) + f32::from(t) * alpha)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                [blend_ch(r, tr), blend_ch(g, tg), blend_ch(b, tb)]
+            }
+        };
+        Rgba([rgb[0], rgb[1], rgb[2], a])
+    }
+}
+
 /// A grid of cells.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Surface {
@@ -50,12 +91,14 @@ pub struct Surface {
     pub clip: PixelRect,
     /// Applied to the finished surface, so overlapping content does not blend twice.
     pub opacity: f32,
+    /// Per-cell background color transform applied to surfaces below this one, if any.
+    pub backdrop: Option<BackdropTransform>,
     pub columns: u16,
     pub rows: Vec<Row>,
     /// Drawn over the cell backgrounds: those below text first, then each plane back to front.
     pub images: Vec<ImagePlacement>,
-    /// What changed inside the rows. A changed origin, clip, opacity or stacking order, a new or
-    /// removed surface, and any change of images, are noticed without it.
+    /// What changed inside the rows. A changed origin, clip, opacity, backdrop or stacking order,
+    /// a new or removed surface, and any change of images, are noticed without it.
     pub damage: Damage,
 }
 

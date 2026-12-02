@@ -107,6 +107,10 @@ impl<C: Component<Properties = ()>> DrivenHost<C> {
         renderer.pixels().expect("readback").rgba.clone()
     }
 
+    fn surface_clip(&self, index: usize) -> Option<tui_lipan_desktop_text::PixelRect> {
+        Some(self.scene.scene()?.surfaces.get(index)?.clip)
+    }
+
     fn surface_motion(&self, index: usize) -> Option<(i32, i32, f32)> {
         let surface = self.scene.scene()?.surfaces.get(index)?;
         #[allow(clippy::cast_possible_truncation)]
@@ -800,4 +804,295 @@ fn fading_and_sliding_modal_composites_on_gpu_with_zero_cells_converted() {
         "settled closed pixel parity"
     );
     assert_eq!(multi.pixels(), base_pixels);
+}
+
+// --- Compositable backdrop ColorTransform (dim & tint) ---
+
+struct ModalBackdropScenario {
+    backdrop: ColorTransform,
+    animated: bool,
+}
+
+#[derive(Default)]
+struct ModalBackdropState {
+    open: bool,
+}
+
+enum ModalBackdropMsg {
+    Toggle,
+}
+
+impl Component for ModalBackdropScenario {
+    type Message = ModalBackdropMsg;
+    type Properties = ();
+    type State = ModalBackdropState;
+
+    fn create_state(&self, (): &()) -> ModalBackdropState {
+        ModalBackdropState::default()
+    }
+
+    fn update(&mut self, _: ModalBackdropMsg, ctx: &mut Context<Self>) -> Update {
+        ctx.state.open = !ctx.state.open;
+        Update::render()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+        if key.code == KeyCode::Char('m') && key.mods == KeyMods::NONE {
+            ctx.link().send(ModalBackdropMsg::Toggle);
+            return KeyUpdate::handled(Update::render());
+        }
+        KeyUpdate::unhandled(Update::none())
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        let mut root = ZStack::new().child(
+            VStack::new()
+                .style(
+                    Style::new()
+                        .bg(Color::Rgb(18, 24, 34))
+                        .fg(Color::Rgb(220, 224, 230)),
+                )
+                .padding(2)
+                .gap(1)
+                .child(Text::new("Custom modal animation"))
+                .child(Text::new(
+                    "The portal reveals the live content beneath the dialog.",
+                ))
+                .child(
+                    Button::new("Open picker")
+                        .on_click(ctx.link().callback(|_| ModalBackdropMsg::Toggle))
+                        .automation_id("open"),
+                )
+                .child(
+                    Text::new("Live application content beneath the picker.\n".repeat(12))
+                        .style(Style::new().fg(Color::Rgb(100, 125, 150))),
+                ),
+        );
+        if ctx.state.open {
+            let mut modal = Modal::new()
+                .title("Picker")
+                .width(Length::Px(44))
+                .backdrop_style(Style::new().transform_bg(self.backdrop))
+                .on_close(ctx.link().callback(|()| ModalBackdropMsg::Toggle))
+                .child(
+                    VStack::new()
+                        .height(Length::Auto)
+                        .gap(1)
+                        .child(Text::new("Any VisualEffect can use lifecycle progress."))
+                        .child(
+                            Button::new("Close")
+                                .on_click(ctx.link().callback(|_| ModalBackdropMsg::Toggle))
+                                .automation_id("close"),
+                        ),
+                );
+            if self.animated {
+                modal = modal.animation(
+                    VisibilityAnimation::new()
+                        .enter(TransitionConfig {
+                            duration: Duration::from_millis(400),
+                            easing: Easing::EaseOutQuad,
+                        })
+                        .exit(TransitionConfig {
+                            duration: Duration::from_millis(300),
+                            easing: Easing::EaseInQuad,
+                        }),
+                );
+            }
+            let element: Element = modal.into();
+            root = root.child(element.key("picker"));
+        }
+        root.into()
+    }
+}
+
+fn assert_pixels_match_outside(
+    single: &[u8],
+    multi: &[u8],
+    size: PixelSize,
+    exclude: tui_lipan_desktop_text::PixelRect,
+    label: &str,
+) {
+    assert_eq!(single.len(), multi.len(), "{label}: buffer length");
+    let width = usize::try_from(size.width).expect("width");
+    let height = usize::try_from(size.height).expect("height");
+    let ex_l = exclude.origin.x;
+    let ex_t = exclude.origin.y;
+    let ex_r = ex_l.saturating_add_unsigned(exclude.size.width);
+    let ex_b = ex_t.saturating_add_unsigned(exclude.size.height);
+    for y in 0..height {
+        let py = i32::try_from(y).expect("py");
+        for x in 0..width {
+            let px = i32::try_from(x).expect("px");
+            if px >= ex_l && px < ex_r && py >= ex_t && py < ex_b {
+                continue;
+            }
+            let off = (y * width + x) * 4;
+            assert_eq!(
+                &single[off..off + 4],
+                &multi[off..off + 4],
+                "{label}: backdrop pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+}
+
+fn step_backdrop_phase(
+    single: &mut DrivenHost<ModalBackdropScenario>,
+    multi: &mut DrivenHost<ModalBackdropScenario>,
+    step_ms: u64,
+    skip_first: bool,
+    label: &str,
+) -> (usize, usize, usize) {
+    let mut frames = 0usize;
+    let mut single_cells = 0usize;
+    let mut multi_cells = 0usize;
+    let mut skipped = !skip_first;
+    for step in 1..=10 {
+        single.hosted.advance_clock(Duration::from_millis(step_ms));
+        multi.hosted.advance_clock(Duration::from_millis(step_ms));
+        let s = single.step_frame();
+        let m = multi.step_frame();
+        if let (Some((_, sc)), Some((ms, mc))) = (s, m)
+            && ms == 2
+        {
+            let clip = multi.surface_clip(1).expect("modal clip");
+            assert_pixels_match_outside(
+                &single.pixels(),
+                &multi.pixels(),
+                multi.size,
+                clip,
+                &format!("{label} frame {step}"),
+            );
+            if skipped {
+                frames += 1;
+                single_cells += sc;
+                multi_cells += mc;
+            } else {
+                skipped = true;
+            }
+        }
+    }
+    (frames, single_cells, multi_cells)
+}
+
+#[test]
+fn backdrop_dim_animates_with_pixel_parity_and_zero_motion_cells() {
+    let mut single = DrivenHost::new(
+        ModalBackdropScenario {
+            backdrop: ColorTransform::dim(0.35),
+            animated: true,
+        },
+        100,
+        32,
+        1,
+        true,
+    );
+    let mut multi = DrivenHost::new(
+        ModalBackdropScenario {
+            backdrop: ColorTransform::dim(0.35),
+            animated: true,
+        },
+        100,
+        32,
+        16,
+        true,
+    );
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(single.pixels(), multi.pixels(), "initial base parity");
+
+    single.hosted.dispatch(key(KeyCode::Char('m')));
+    multi.hosted.dispatch(key(KeyCode::Char('m')));
+    single.step_frame();
+    multi.step_frame();
+
+    let (enter_frames, enter_single, enter_multi) =
+        step_backdrop_phase(&mut single, &mut multi, 36, true, "enter");
+    assert!(enter_frames >= 5);
+    assert!(enter_single > 0);
+    assert_eq!(
+        enter_multi, 0,
+        "dim backdrop enter should convert 0 cells/frame after spawn (single={enter_single})"
+    );
+
+    single.hosted.advance_clock(Duration::from_millis(400));
+    multi.hosted.advance_clock(Duration::from_millis(400));
+    single.step_frame();
+    let (ms, mc) = multi.step_frame().expect("settled open");
+    assert_eq!(ms, 2);
+    assert_eq!(mc, 0);
+    assert_eq!(single.pixels(), multi.pixels(), "settled dim open parity");
+
+    single.hosted.dispatch(key(KeyCode::Esc));
+    multi.hosted.dispatch(key(KeyCode::Esc));
+    single.step_frame();
+    multi.step_frame();
+
+    let (exit_frames, exit_single, exit_multi) =
+        step_backdrop_phase(&mut single, &mut multi, 28, false, "exit");
+    assert!(exit_frames >= 5);
+    assert!(exit_single > 0);
+    assert_eq!(
+        exit_multi, 0,
+        "dim backdrop exit should convert 0 cells/frame (single={exit_single})"
+    );
+
+    single.hosted.advance_clock(Duration::from_millis(300));
+    multi.hosted.advance_clock(Duration::from_millis(300));
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(single.pixels(), multi.pixels(), "settled dim closed parity");
+}
+
+#[test]
+fn backdrop_tint_composites_with_full_frame_pixel_parity() {
+    let mut single = DrivenHost::new(
+        ModalBackdropScenario {
+            backdrop: ColorTransform::tint(Color::Rgb(14, 28, 72), 0.45),
+            animated: false,
+        },
+        100,
+        32,
+        1,
+        true,
+    );
+    let mut multi = DrivenHost::new(
+        ModalBackdropScenario {
+            backdrop: ColorTransform::tint(Color::Rgb(14, 28, 72), 0.45),
+            animated: false,
+        },
+        100,
+        32,
+        16,
+        true,
+    );
+    single.step_frame();
+    multi.step_frame();
+
+    single.hosted.dispatch(key(KeyCode::Char('m')));
+    multi.hosted.dispatch(key(KeyCode::Char('m')));
+    let (_, s_open) = single.step_frame().expect("single tint open");
+    let (m_surfaces, m_open) = multi.step_frame().expect("multi tint open");
+    assert_eq!(m_surfaces, 2);
+    assert!(m_open < s_open, "tint open: multi={m_open} single={s_open}");
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "tint backdrop full-frame pixel parity"
+    );
+
+    single.hosted.dispatch(key(KeyCode::Esc));
+    multi.hosted.dispatch(key(KeyCode::Esc));
+    let (_, s_close) = single.step_frame().expect("single tint close");
+    let (m_closed, m_close) = multi.step_frame().expect("multi tint close");
+    assert_eq!(m_closed, 1);
+    assert!(
+        m_close < s_close,
+        "tint close should convert only focus-changed row: multi={m_close} single={s_close}"
+    );
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "tint backdrop close full-frame pixel parity"
+    );
 }

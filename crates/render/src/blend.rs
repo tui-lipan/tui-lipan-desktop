@@ -66,16 +66,28 @@ pub(crate) fn over(bottom: Rgba, top: Rgba) -> Rgba {
     }
 }
 
+/// Apply every backdrop transform above `surface` (`None` for the window background below all
+/// surfaces) in back-to-front order.
+pub(crate) fn apply_backdrops(scene: &Scene, surface: Option<usize>, mut color: Rgba) -> Rgba {
+    let start = surface.map_or(0, |index| index.saturating_add(1));
+    for above in scene.surfaces.get(start..).unwrap_or(&[]) {
+        if let Some(backdrop) = above.backdrop {
+            color = backdrop.apply(color);
+        }
+    }
+    color
+}
+
 /// What text in a cell of `scene.surfaces[surface]` is drawn over.
 pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16) -> Rgba {
     let Some(top) = scene.surfaces.get(surface) else {
-        return scene.background;
+        return apply_backdrops(scene, None, scene.background);
     };
     let own = top.rows.get(row).and_then(|row| row.background(column));
     if let Some(color) = own
         && color.0[3] == u8::MAX
     {
-        return color;
+        return apply_backdrops(scene, Some(surface), color);
     }
     let cell = layout::cells(
         top,
@@ -85,16 +97,20 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
     );
     let x = i32::midpoint(cell.left, cell.right);
     let y = i32::midpoint(cell.top, cell.bottom);
-    let mut below = Linear::new(scene.background);
-    for surface in scene.surfaces.iter().take(surface) {
-        if !Area::from(surface.clip).contains(x, y) {
+    let mut below = Linear::new(apply_backdrops(scene, None, scene.background));
+    for (index, lower) in scene.surfaces.iter().enumerate().take(surface) {
+        if !Area::from(lower.clip).contains(x, y) {
             continue;
         }
-        let covering = layout::cell_at(surface, x, y, &scene.metrics)
-            .and_then(|(row, column)| surface.rows.get(row)?.background(column));
+        let covering = layout::cell_at(lower, x, y, &scene.metrics)
+            .and_then(|(row, column)| lower.rows.get(row)?.background(column));
         if let Some(color) = covering {
-            below = below.under(color, layout::opacity(surface));
+            let color = apply_backdrops(scene, Some(index), color);
+            below = below.under(color, layout::opacity(lower));
         }
     }
-    own.map_or(below, |color| below.under(color, 1.0)).encode()
+    own.map_or(below, |color| {
+        below.under(apply_backdrops(scene, Some(surface), color), 1.0)
+    })
+    .encode()
 }

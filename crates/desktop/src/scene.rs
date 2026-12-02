@@ -4,16 +4,17 @@ use std::rc::Rc;
 
 use tui_lipan::capture::{CellModifiers, CursorShape as HostCursorShape, UnderlineStyle};
 use tui_lipan::host::{
-    CellRow, Damage as HostDamage, Hyperlink, ImagePlane as HostImagePlane, ImageRecolor,
-    ImageRevision, ImageScene, ImageSource as HostImageSource, ImageSourceKey,
-    PixelRect as HostPixelRect, PresentationFrame, RecolorKey, RecolorTable as HostRecolorTable,
-    Surface as HostSurface, SurfaceId as HostSurfaceId,
+    BackdropTransform as HostBackdropTransform, CellRow, Damage as HostDamage, Hyperlink,
+    ImagePlane as HostImagePlane, ImageRecolor, ImageRevision, ImageScene,
+    ImageSource as HostImageSource, ImageSourceKey, PixelRect as HostPixelRect, PresentationFrame,
+    RecolorKey, RecolorTable as HostRecolorTable, Surface as HostSurface,
+    SurfaceId as HostSurfaceId,
 };
 use tui_lipan::style::Color;
 use tui_lipan_desktop_render::{
-    BackgroundRun, Cursor, CursorShape, Damage as RenderDamage, Decoration, DecorationKind, Glyph,
-    Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Recolor,
-    RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene,
+    BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage as RenderDamage, Decoration,
+    DecorationKind, Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource,
+    PixelPoint, Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene,
     Surface as RenderSurface, SurfaceId as RenderSurfaceId,
 };
 use tui_lipan_desktop_text::{
@@ -279,6 +280,13 @@ impl FrameScene {
             },
         };
         let opacity = host.opacity.clamp(0.0, 1.0);
+        let backdrop = host.backdrop.map(|transform| match transform {
+            HostBackdropTransform::Dim(amount) => BackdropTransform::Dim(amount),
+            HostBackdropTransform::Tint { color, amount } => BackdropTransform::Tint {
+                color: self.palette.resolve(color, self.palette.foreground, false),
+                amount,
+            },
+        });
 
         if let (Some((mut prev_surface, mut prev_links)), HostDamage::Rows(damaged)) =
             (previous, host.damage)
@@ -314,6 +322,7 @@ impl FrameScene {
             prev_surface.origin = origin;
             prev_surface.clip = clip;
             prev_surface.opacity = opacity;
+            prev_surface.backdrop = backdrop;
             // Kept unless the frame says they changed.
             prev_surface.damage = if dirty_rows.is_empty() {
                 RenderDamage::None
@@ -344,6 +353,7 @@ impl FrameScene {
             origin,
             clip,
             opacity,
+            backdrop,
             columns,
             rows,
             images: Vec::new(),
