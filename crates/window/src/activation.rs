@@ -21,6 +21,10 @@ impl Activation {
         reply: Reply<ActivationOutcome>,
     ) -> bool {
         if window.has_focus() {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            if let Some(token) = token {
+                x11::activate(window, token, false);
+            }
             reply.answer(Ok(ActivationOutcome::Activated));
             return false;
         }
@@ -88,6 +92,11 @@ fn request_focus(
                     .is_ok()
             });
         }
+        if let Some(token) = token
+            && x11::activate(window, token, true)
+        {
+            return true;
+        }
     }
 
     #[cfg(not(all(unix, not(target_os = "macos"))))]
@@ -100,3 +109,6 @@ fn request_focus(
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11;

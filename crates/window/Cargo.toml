@@ -41,6 +41,7 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 zbus.workspace = true
 wayland-client = { version = "0.31.11", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+x11rb = "0.13.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true

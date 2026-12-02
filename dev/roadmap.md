@@ -25,7 +25,7 @@ milestone.
 | 6. Keyboard and IME | both | Done on Linux, waits for a tui-lipan release | `docs/input.md` |
 | 7. rozi desktop | rozi | Done on Linux, on rozi branch `feat/desktop-api` | rozi docs |
 | 8. Accessibility | both | Done, waits for a tui-lipan release | `docs/accessibility.md` |
-| 9. Platforms and packaging | here, rozi | Not started | `docs/platforms.md` |
+| 9. Platforms and packaging | here, rozi | Linux checked, desktop release gated. macOS and Windows runtime checks open | `docs/platforms.md` |
 | 10. Native motion | both | In progress | `docs/graphics.md` |
 
 2 and 3 may proceed in parallel after gate A. 5, 6 and 8 are independent of each other after gate B.
@@ -154,9 +154,14 @@ Open:
 Linux (Wayland, X11), macOS, Windows: IME, scaling, GPU fallback, menus where the platform expects
 them, signing and notarization, installers, updates through rozi's existing release path.
 
-Open from 4: drops on Wayland, dropped text and drop positions (winit 0.30 delivers none); clipboard
-on Wayland compositors without data-control (GNOME), only through XWayland; window services never
-run on X11, macOS or Windows.
+Xwayland checks covered keys, clipboard and primary selection, file drops, startup IDs, initial
+scaling and OpenGL fallback. The Rozi release workflow can build and sign separate Linux desktop
+packages when enabled for a compatible release.
+
+Open: native clipboard without data control still requires a winit integration for gesture
+serials and protocol dispatch. Keep the XWayland fallback on GNOME in the meantime.
+Wayland file drops, dropped text and drop positions are also open. macOS and Windows still
+need live verification, signing and installers.
 
 ## 10. Native motion
 

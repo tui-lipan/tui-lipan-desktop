@@ -70,6 +70,8 @@ impl Waker {
 pub struct WindowOptions {
     /// A compositor token to use when creating the first window.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
+    /// Application ID used by Wayland and as the X11 window class.
+    pub app_id: Option<String>,
     pub title: String,
     /// Initial width and height in logical pixels.
     pub logical_size: [f64; 2],
@@ -501,7 +503,15 @@ impl<A: WindowApp> Host<A> {
         #[cfg(all(unix, not(target_os = "macos")))]
         let attributes = {
             use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
             use winit::window::ActivationToken;
+            let attributes = if let Some(id) = &self.options.app_id {
+                let attributes = WindowAttributesExtWayland::with_name(attributes, id, id);
+                WindowAttributesExtX11::with_name(attributes, id, id)
+            } else {
+                attributes
+            };
             if let Some(token) = self.options.activation_token.take() {
                 attributes.with_activation_token(ActivationToken::from_raw(token.into_string()))
             } else {

@@ -162,6 +162,8 @@ pub fn launch_activation_token() -> Option<tui_lipan::host::ActivationToken> {
 pub struct DesktopOptions {
     /// Token issued by a desktop launcher when this process was started.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
+    /// Application ID used by Wayland and as the X11 window class.
+    pub app_id: Option<String>,
     pub title: String,
     pub size: WindowSize,
     pub font: FontConfig,
@@ -183,6 +185,7 @@ impl Default for DesktopOptions {
         Self {
             title: String::from("tui-lipan"),
             activation_token: None,
+            app_id: None,
             size: WindowSize::default(),
             font: FontConfig::default(),
             palette: ThemePalette::default(),
@@ -208,6 +211,13 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
+        self
+    }
+
+    /// Use the same ID as the installed desktop file, without the `.desktop` suffix.
+    #[must_use]
+    pub fn with_app_id(mut self, id: impl Into<String>) -> Self {
+        self.app_id = Some(id.into());
         self
     }
 
@@ -344,6 +354,7 @@ where
     };
     let window_options = WindowOptions {
         activation_token: options.activation_token.clone(),
+        app_id: options.app_id.clone(),
         title: options.title.clone(),
         logical_size,
         theme: options.theme,
@@ -740,6 +751,16 @@ impl SurfaceState {
     fn renderer(&mut self) -> Result<&mut Renderer, DesktopError> {
         if let Self::Unconfigured(target) = self {
             let renderer = Box::new(Renderer::for_window(target.clone(), AdapterChoice::System)?);
+            if let Some(adapter) = renderer.adapter() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "tui-lipan-desktop: {} adapter {:?} (driver {:?}, software {})",
+                    adapter.backend,
+                    adapter.name,
+                    adapter.driver,
+                    adapter.software
+                );
+            }
             *self = Self::Configured {
                 target: target.clone(),
                 renderer,
