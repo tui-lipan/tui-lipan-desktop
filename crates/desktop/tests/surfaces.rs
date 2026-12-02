@@ -1742,7 +1742,8 @@ fn animated_panes_move_and_resize_on_surfaces_with_zero_motion_cells_and_deferre
     single.hosted.dispatch(key(KeyCode::Char('r')));
     multi.hosted.dispatch(key(KeyCode::Char('r')));
     single.step_frame();
-    assert_eq!(multi.step_frame().expect("resize start").0, 3);
+    // Surface 0 is the base, followed by each pane's body and right border.
+    assert_eq!(multi.step_frame().expect("resize start").0, 5);
 
     let (mut resize_frames, mut resize_cells) = (0usize, 0usize);
     for _ in 0..8 {
@@ -1750,19 +1751,20 @@ fn animated_panes_move_and_resize_on_surfaces_with_zero_motion_cells_and_deferre
         multi.hosted.advance_clock(Duration::from_millis(24));
         single.step_frame();
         if let Some((surfaces, converted)) = multi.step_frame()
-            && surfaces == 3
+            && surfaces == 5
         {
             resize_frames += 1;
             resize_cells += converted;
-            let left_clip = multi.surface_clip(1).expect("left clip");
-            let right_clip = multi.surface_clip(2).expect("right clip");
-            assert_eq!(
-                left_clip
-                    .origin
-                    .x
-                    .saturating_add_unsigned(left_clip.size.width),
-                right_clip.origin.x
-            );
+            for index in 1..4 {
+                let clip = multi.surface_clip(index).expect("pane surface clip");
+                let next = multi
+                    .surface_clip(index + 1)
+                    .expect("next pane surface clip");
+                assert_eq!(
+                    clip.origin.x.saturating_add_unsigned(clip.size.width),
+                    next.origin.x
+                );
+            }
             assert!(left_resizes.borrow().is_empty() && right_resizes.borrow().is_empty());
         }
     }
