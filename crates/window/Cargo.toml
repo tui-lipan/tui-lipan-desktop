@@ -8,11 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+accesskit.workspace = true
+accesskit_winit.workspace = true
 arboard.workspace = true
 png.workspace = true
 tui-lipan.workspace = true
 winit.workspace = true
 thiserror.workspace = true
+unicode-width.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
@@ -27,6 +30,9 @@ objc2-user-notifications.workspace = true
 [target.'cfg(windows)'.dependencies]
 open.workspace = true
 windows.workspace = true
+
+[dev-dependencies]
+accesskit_consumer.workspace = true
 
 [lints]
 workspace = true

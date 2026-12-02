@@ -28,7 +28,9 @@ multiple-versions = "allow"
 # each of these directly.
 deny = [
     { crate = "wgpu", wrappers = ["tui-lipan-desktop-render"] },
-    { crate = "winit", wrappers = ["tui-lipan-desktop-window"] },
+    { crate = "winit", wrappers = ["tui-lipan-desktop-window", "accesskit_winit"] },
+    { crate = "accesskit_winit", wrappers = ["tui-lipan-desktop-window"] },
+    { crate = "accesskit", wrappers = ["tui-lipan-desktop-window", "accesskit_winit", "accesskit_unix", "accesskit_atspi_common", "accesskit_consumer", "accesskit_macos", "accesskit_windows", "accesskit_ios"] },
     { crate = "cosmic-text", wrappers = ["tui-lipan-desktop-text"] },
     { crate = "tui-lipan", wrappers = ["tui-lipan-desktop", "tui-lipan-desktop-window"] },
     # tui-lipan keeps its terminal backend private; nothing here may reach around it.
@@ -42,6 +44,9 @@ yanked = "warn"
 # Every ignore needs a reason saying why the vulnerable path is unreachable here.
 ignore = [
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained - fontdb (cosmic-text) and sctk-adwaita (winit) parse installed or app-chosen fonts with it, never bytes from a pane or a network. Drop when both migrate." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained (merged into zbus 6.0) - pulled by accesskit_unix 0.24 / atspi 0.29 (zbus 5.19); only processes local session/AT-SPI D-Bus traffic, never pane output or network data. Drop when accesskit_unix migrates to zbus 6." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained (merged into zbus 6.0) - pulled by accesskit_unix 0.24 / atspi 0.29 (zbus 5.19); only validates local session/AT-SPI D-Bus names, never pane output or network data. Drop when accesskit_unix migrates to zbus 6." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained (merged into zbus 6.0) - proc-macro pulled by zvariant 5.15 via accesskit_unix 0.24 / atspi 0.29; compile-time only. Drop when accesskit_unix migrates to zbus 6." },
 ]
 
 [sources]
