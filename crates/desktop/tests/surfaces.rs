@@ -1289,3 +1289,273 @@ fn pixel_scroll_moves_clipped_surface_by_pixels_with_zero_motion_cells_and_settl
         );
     }
 }
+
+// --- Animated terminal panes scenario ---
+
+struct AnimatedPanesScenario {
+    left_screen: std::rc::Rc<std::cell::RefCell<tui_lipan::TerminalScreen>>,
+    right_screen: std::rc::Rc<std::cell::RefCell<tui_lipan::TerminalScreen>>,
+    left_resizes: std::rc::Rc<std::cell::RefCell<Vec<tui_lipan::TerminalViewport>>>,
+    right_resizes: std::rc::Rc<std::cell::RefCell<Vec<tui_lipan::TerminalViewport>>>,
+}
+
+#[derive(Default)]
+struct AnimatedPanesState {
+    swapped: bool,
+    wide_right: bool,
+}
+
+enum AnimatedPanesMsg {
+    Swap,
+    ToggleRatio,
+}
+
+impl Component for AnimatedPanesScenario {
+    type Message = AnimatedPanesMsg;
+    type Properties = ();
+    type State = AnimatedPanesState;
+
+    fn create_state(&self, (): &()) -> AnimatedPanesState {
+        AnimatedPanesState::default()
+    }
+
+    fn update(&mut self, msg: AnimatedPanesMsg, ctx: &mut Context<Self>) -> Update {
+        match msg {
+            AnimatedPanesMsg::Swap => ctx.state.swapped = !ctx.state.swapped,
+            AnimatedPanesMsg::ToggleRatio => ctx.state.wide_right = !ctx.state.wide_right,
+        }
+        Update::render()
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        let (w_first, w_second) = if ctx.state.wide_right {
+            (28, 52)
+        } else {
+            (40, 40)
+        };
+        let (first, second) = if ctx.state.swapped {
+            (
+                build_animated_pane(
+                    ctx,
+                    "pane-b",
+                    "Pane B — build",
+                    Color::Rgb(20, 26, 40),
+                    &self.right_screen,
+                    &self.right_resizes,
+                    w_first,
+                ),
+                build_animated_pane(
+                    ctx,
+                    "pane-a",
+                    "Pane A — shell",
+                    Color::Rgb(16, 22, 32),
+                    &self.left_screen,
+                    &self.left_resizes,
+                    w_second,
+                ),
+            )
+        } else {
+            (
+                build_animated_pane(
+                    ctx,
+                    "pane-a",
+                    "Pane A — shell",
+                    Color::Rgb(16, 22, 32),
+                    &self.left_screen,
+                    &self.left_resizes,
+                    w_first,
+                ),
+                build_animated_pane(
+                    ctx,
+                    "pane-b",
+                    "Pane B — build",
+                    Color::Rgb(20, 26, 40),
+                    &self.right_screen,
+                    &self.right_resizes,
+                    w_second,
+                ),
+            )
+        };
+
+        VStack::new()
+            .style(
+                Style::new()
+                    .bg(Color::Rgb(10, 14, 20))
+                    .fg(Color::Rgb(220, 224, 230)),
+            )
+            .child(Text::new("Animated Panes | [s] swap | [r] resize split"))
+            .child(HStack::new().child(first).child(second))
+            .into()
+    }
+}
+
+fn build_animated_pane(
+    ctx: &Context<AnimatedPanesScenario>,
+    key: &'static str,
+    title: &'static str,
+    bg: Color,
+    screen: &std::rc::Rc<std::cell::RefCell<tui_lipan::TerminalScreen>>,
+    log: &PaneResizeLog,
+    width: u16,
+) -> Element {
+    let link = ctx.link().clone();
+    let log = std::rc::Rc::clone(log);
+    let screen_cb = std::rc::Rc::clone(screen);
+    Animated::new(
+        Frame::new()
+            .title(title)
+            .border(true)
+            .width(Length::Px(width))
+            .style(Style::new().bg(bg))
+            .child(
+                Terminal::new()
+                    .screen(tui_lipan::TerminalScreenHandle::new(std::rc::Rc::clone(
+                        screen,
+                    )))
+                    .cursor_blinking(false)
+                    .on_key(KeyHandler::new(move |ev: KeyEvent| match ev.code {
+                        KeyCode::Char('s') => {
+                            link.send(AnimatedPanesMsg::Swap);
+                            true
+                        }
+                        KeyCode::Char('r') => {
+                            link.send(AnimatedPanesMsg::ToggleRatio);
+                            true
+                        }
+                        _ => false,
+                    }))
+                    .on_resize(Callback::new(move |vp: tui_lipan::TerminalViewport| {
+                        screen_cb.borrow_mut().resize(vp.rows, vp.cols);
+                        log.borrow_mut().push(vp);
+                    })),
+            ),
+    )
+    .position_transition(true)
+    .size_transition(true)
+    .transition(TransitionConfig {
+        duration: Duration::from_millis(240),
+        easing: Easing::EaseOutQuad,
+    })
+    .key(key)
+}
+
+type PaneResizeLog = std::rc::Rc<std::cell::RefCell<Vec<tui_lipan::TerminalViewport>>>;
+
+fn make_panes_scenario() -> (AnimatedPanesScenario, PaneResizeLog, PaneResizeLog) {
+    let left_screen = std::rc::Rc::new(std::cell::RefCell::new(tui_lipan::TerminalScreen::new(
+        19, 38, 100,
+    )));
+    left_screen
+        .borrow_mut()
+        .process_bytes(b"\x1b[1;36mPane A\x1b[0m $ git status\r\n M surfaces.rs\r\n$ ");
+    let right_screen = std::rc::Rc::new(std::cell::RefCell::new(tui_lipan::TerminalScreen::new(
+        19, 38, 100,
+    )));
+    right_screen
+        .borrow_mut()
+        .process_bytes(b"\x1b[1;32mPane B\x1b[0m $ cargo test\r\n ok: 59 passed\r\n$ ");
+    let left_resizes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let right_resizes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let scenario = AnimatedPanesScenario {
+        left_screen,
+        right_screen,
+        left_resizes: std::rc::Rc::clone(&left_resizes),
+        right_resizes: std::rc::Rc::clone(&right_resizes),
+    };
+    (scenario, left_resizes, right_resizes)
+}
+
+fn settle_panes(
+    single: &mut DrivenHost<AnimatedPanesScenario>,
+    multi: &mut DrivenHost<AnimatedPanesScenario>,
+    label: &str,
+) {
+    for _ in 0..5 {
+        single.hosted.advance_clock(Duration::from_millis(40));
+        multi.hosted.advance_clock(Duration::from_millis(40));
+        single.step_frame();
+        multi.step_frame();
+    }
+    assert_eq!(multi.hosted.advance().expect("idle"), Wait::Idle, "{label}");
+    assert_eq!(multi.scene.scene().expect("scene").surfaces.len(), 1);
+    assert_eq!(single.pixels(), multi.pixels(), "{label}");
+}
+
+#[test]
+fn animated_panes_move_and_resize_on_surfaces_with_zero_motion_cells_and_deferred_pty_resize() {
+    let (single_app, _, _) = make_panes_scenario();
+    let (multi_app, left_resizes, right_resizes) = make_panes_scenario();
+    let mut single = DrivenHost::new(single_app, 80, 22, 1, true);
+    let mut multi = DrivenHost::new(multi_app, 80, 22, 16, true);
+    single.hosted.set_waker(Arc::new(|| {}));
+    multi.hosted.set_waker(Arc::new(|| {}));
+
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(single.pixels(), multi.pixels(), "initial panes parity");
+    left_resizes.borrow_mut().clear();
+    right_resizes.borrow_mut().clear();
+
+    // 1. Swap panes (pure move): 3 surfaces, 0 cells/frame, sub-cell origin, 0 PTY resizes.
+    single.hosted.dispatch(key(KeyCode::Char('s')));
+    multi.hosted.dispatch(key(KeyCode::Char('s')));
+    single.step_frame();
+    assert_eq!(multi.step_frame().expect("swap start").0, 3);
+
+    let cell_w = i32::try_from(multi.scene.metrics().cell.width).expect("cell width");
+    let (mut swap_frames, mut swap_cells, mut saw_subcell) = (0usize, 0usize, false);
+    for _ in 0..8 {
+        single.hosted.advance_clock(Duration::from_millis(24));
+        multi.hosted.advance_clock(Duration::from_millis(24));
+        single.step_frame();
+        if let Some((surfaces, converted)) = multi.step_frame()
+            && surfaces == 3
+        {
+            swap_frames += 1;
+            swap_cells += converted;
+            saw_subcell |= multi.surface_motion(1).expect("pane 1").0 % cell_w != 0;
+            assert!(left_resizes.borrow().is_empty() && right_resizes.borrow().is_empty());
+        }
+    }
+    assert!(swap_frames >= 5 && swap_cells == 0 && saw_subcell);
+    settle_panes(&mut single, &mut multi, "settled swap parity");
+
+    // 2. Resize split (40/40 -> 28/52): 0 cells/frame, flush clips, PTY resized once at settle.
+    single.hosted.dispatch(key(KeyCode::Char('r')));
+    multi.hosted.dispatch(key(KeyCode::Char('r')));
+    single.step_frame();
+    assert_eq!(multi.step_frame().expect("resize start").0, 3);
+
+    let (mut resize_frames, mut resize_cells) = (0usize, 0usize);
+    for _ in 0..8 {
+        single.hosted.advance_clock(Duration::from_millis(24));
+        multi.hosted.advance_clock(Duration::from_millis(24));
+        single.step_frame();
+        if let Some((surfaces, converted)) = multi.step_frame()
+            && surfaces == 3
+        {
+            resize_frames += 1;
+            resize_cells += converted;
+            let left_clip = multi.surface_clip(1).expect("left clip");
+            let right_clip = multi.surface_clip(2).expect("right clip");
+            assert_eq!(
+                left_clip
+                    .origin
+                    .x
+                    .saturating_add_unsigned(left_clip.size.width),
+                right_clip.origin.x
+            );
+            assert!(left_resizes.borrow().is_empty() && right_resizes.borrow().is_empty());
+        }
+    }
+    assert!(resize_frames >= 5 && resize_cells == 0);
+    settle_panes(&mut single, &mut multi, "settled resize parity");
+    assert_eq!(
+        left_resizes.borrow().as_slice(),
+        &[tui_lipan::TerminalViewport { cols: 50, rows: 19 }]
+    );
+    assert_eq!(
+        right_resizes.borrow().as_slice(),
+        &[tui_lipan::TerminalViewport { cols: 26, rows: 19 }]
+    );
+}

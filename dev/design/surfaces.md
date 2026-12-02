@@ -166,3 +166,29 @@ A scroll view cannot use a clip on surface `0` for sub-cell pixel scrolling:
    dominant axis so line numbers stay aligned with text rows.
 6. The terminal frontend (`max_surfaces == 1`) never promotes a scroll surface and keeps row-step
    scrolling unchanged.
+
+## Animating terminal panes
+
+An `Animated` subtree containing a `Terminal` pane (using `position_transition(true)` and/or
+`size_transition(true)`) promotes to its own presentation surface above surface `0` (and below split
+overlays) while motion is in flight:
+
+- **No double-paint on surface `0`**: promoted animating panes are skipped when painting surface
+  `0`, so surface `0` shows the background or settled panes underneath without ghosts at the
+  destination and emits `Damage::Rows(&[])` while panes glide.
+- **Physical-pixel `origin` and `clip`**: each animating pane paints once into a local grid sized
+  to `max(start_size, target_size)` (so shrinking panes keep their content intact without
+  re-laying out mid-motion). Every animation tick updates only `origin` (1-pixel sub-cell glide)
+  and `clip` (1-pixel visual width/height), yielding **0 cells/frame** converted on both surface
+  `0` and the moving panes while keeping adjacent resizing panes flush to the exact pixel.
+- **Deferred PTY resize**: while any ancestor `Animated` is animating position or size,
+  `Terminal` holds back `on_resize` and keeps its pre-motion PTY size. As soon as motion finishes,
+  `Terminal::on_resize` fires once with the settled `(cols, rows)` and the pane merges back into
+  surface `0`. Pure moves never resize the PTY.
+- **Live output, images, and cursor**: live PTY output arriving mid-motion routes through the full
+  surface paint so only the pane's changed rows update; Kitty images and the focused caret ride on
+  the pane's own surface in surface-local coordinates.
+- **Merge-first Z-order safety**: panes promote only when no merged overlay sits above surface `0`,
+  no ancestor `EffectScope` or custom/color animation blocks splitting, and no later non-promoted
+  sibling overlaps the pane's visual bounds.
+- Demonstrated end to end by tui-lipan's `animated_panes` gallery example.

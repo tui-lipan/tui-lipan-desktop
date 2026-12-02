@@ -147,11 +147,17 @@ run on X11, macOS or Windows.
 ## 10. Native motion
 
 - Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces`, sub-cell pixel
-  `origin` for moving overlays/toasts, and host-composited GPU opacity fades with zero cell
-  conversions during motion (`dev/design/surfaces.md`): done, unreleased.
-- Next: animated panes, pane motion and resize as surface motion, and pixel scrolling in scroll
-  views and panes.
-- Multiple windows; translucency; rounded clips and shadows where they carry meaning.
+  `origin` for moving overlays/toasts, host-composited GPU opacity fades, and compositable
+  per-cell background `Dim`/`Tint` backdrop transforms with zero cell conversions during motion
+  (`dev/design/surfaces.md`): done, unreleased.
+- Pixel scrolling on clipped surfaces for `ScrollView`, `List`, `DocumentView`, and `TextArea`
+  with smooth cell-boundary settle and zero cell conversions during sub-cell motion: done,
+  unreleased.
+- Animated terminal panes (`Animated::position_transition` / `size_transition`): surface motion
+  with physical-pixel `origin`/`clip`, zero cell conversions during motion, and deferred PTY
+  `on_resize` until motion settles (`animated_panes` gallery example): done, unreleased.
+- Next: pixel scrolling in terminal panes, multiple windows, translucency, rounded clips and
+  shadows where they carry meaning.
 
 ## Not planned
 
