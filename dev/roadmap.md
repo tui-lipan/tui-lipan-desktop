@@ -127,6 +127,12 @@ Open:
 
 - Releases of tui-lipan (with `tui_lipan::host`), then rozi; this repository's publication.
 - X11, macOS and Windows activation; a remote SSH session from the native window.
+- Pane motion bugs in `rozi-desktop`, reported by the user on 2026-12-02 (the tui-lipan examples,
+  including `animated_panes`, behave correctly):
+  1. While a pane's resize transition runs, its bottom and right borders are not drawn.
+  2. When a pane's top or left border moves outside the workspace area, the whole pane disappears.
+  3. Dragging a pane with the right mouse button while one or more other panes exist freezes it in
+     place, or it disappears after a slight movement.
 
 ## 8. Accessibility
 
