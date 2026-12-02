@@ -1,6 +1,6 @@
 //! Integer pixel rectangles as edges, for clipping and damage.
 
-use tui_lipan_desktop_text::{PixelRect, PixelSize};
+use tui_lipan_desktop_text::{PixelOffset, PixelRect, PixelSize};
 
 /// Half-open. Empty when an edge pair is equal or inverted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +90,18 @@ impl Area {
 
     pub(crate) fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    pub(crate) fn translate(self, offset: PixelOffset) -> Self {
+        if self.is_empty() {
+            return Self::default();
+        }
+        Self {
+            left: self.left.saturating_add(offset.x),
+            top: self.top.saturating_add(offset.y),
+            right: self.right.saturating_add(offset.x),
+            bottom: self.bottom.saturating_add(offset.y),
+        }
     }
 }
 

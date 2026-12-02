@@ -12,7 +12,7 @@
 use crate::{
     area::Area,
     layout,
-    scene::{Rgba, Scene},
+    scene::{BackdropTransform, Rgba, Scene},
 };
 
 /// A color being composited, in linear light. Always opaque.
@@ -64,6 +64,25 @@ pub(crate) fn over(bottom: Rgba, top: Rgba) -> Rgba {
         u8::MAX => top,
         _ => Linear::new(bottom).under(top, 1.0).encode(),
     }
+}
+
+/// Every backdrop transform above `surface` in back-to-front order.
+pub(crate) fn backdrops_above(scene: &Scene, surface: usize) -> Vec<BackdropTransform> {
+    scene
+        .surfaces
+        .get(surface.saturating_add(1)..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|above| above.backdrop)
+        .collect()
+}
+
+/// Apply `backdrops` in back-to-front order to `color`.
+pub(crate) fn apply_backdrop_list(backdrops: &[BackdropTransform], mut color: Rgba) -> Rgba {
+    for &backdrop in backdrops {
+        color = backdrop.apply(color);
+    }
+    color
 }
 
 /// Apply every backdrop transform above `surface` (`None` for the window background below all

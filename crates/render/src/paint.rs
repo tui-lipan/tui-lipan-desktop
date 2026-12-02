@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use tui_lipan_desktop_text::{Fonts, PixelOffset};
+use tui_lipan_desktop_text::{CellMetrics, Fonts, PixelOffset};
 
 use crate::{
     area::Area,
@@ -15,7 +15,6 @@ use crate::{
     gpu::{Batch, Draw, Gpu, Into, Pass},
     layout,
     quads::{IMAGE_STRIDE, ImageQuad, Paint, Quad, STRIDE},
-    recolors,
     scene::{
         Cursor, CursorShape, Decoration, DecorationKind, Glyph, ImagePlane, Rgba, Row, Scene,
         Surface,
@@ -29,25 +28,123 @@ pub(crate) fn paint(
     shown: &[ShownSurface],
     region: &Region,
 ) {
+    let covers: Vec<Area> = (scene.surfaces.iter())
+        .map(|surface| opaque_cover(surface, &scene.metrics))
+        .collect();
     let mut painter = Painter {
         gpu,
         fonts,
         scene,
-        areas: region.areas(),
         batch: Batch::default(),
         pass: new_pass(Into::Target, false),
     };
-    for area in painter.areas {
+    let background_areas = visible_areas(region.areas(), &covers);
+    if !background_areas.is_empty() {
         let Rgba([red, green, blue, _]) = blend::apply_backdrops(scene, None, scene.background);
-        painter.fill(*area, *area, Rgba([red, green, blue, u8::MAX]));
+        let fill = Rgba([red, green, blue, u8::MAX]);
+        for area in background_areas {
+            painter.fill(area, area, fill);
+        }
     }
     for (index, shown) in shown.iter().enumerate() {
-        painter.surface(index, shown);
+        let areas = visible_areas(region.areas(), &covers[index + 1..]);
+        if !areas.is_empty() {
+            painter.surface(index, shown, &areas);
+        }
     }
     painter.flush();
     if scene.surfaces.iter().all(|s| !needs_layer(s)) {
         gpu.drop_layer();
     }
+}
+
+/// Conservative area completely overwritten with opaque (alpha 255) pixels by `surface`.
+fn opaque_cover(surface: &Surface, metrics: &CellMetrics) -> Area {
+    if layout::opacity(surface) < 1.0 || surface.columns == 0 || surface.rows.is_empty() {
+        return Area::default();
+    }
+    let cw = i64::from(metrics.cell.width);
+    let ch = i64::from(metrics.cell.height);
+    if cw <= 0 || ch <= 0 {
+        return Area::default();
+    }
+    let origin = layout::origin(surface);
+    let surface_area = Area::at(
+        origin.x,
+        origin.y,
+        u32::from(surface.columns).saturating_mul(metrics.cell.width),
+        u32::try_from(surface.rows.len())
+            .unwrap_or(u32::MAX)
+            .saturating_mul(metrics.cell.height),
+    );
+    let visible = Area::from(surface.clip).intersect(surface_area);
+    if visible.is_empty() {
+        return Area::default();
+    }
+    let rel_top = i64::from(visible.top) - i64::from(origin.y);
+    let rel_bottom = i64::from(visible.bottom) - i64::from(origin.y);
+    let rel_left = i64::from(visible.left) - i64::from(origin.x);
+    let rel_right = i64::from(visible.right) - i64::from(origin.x);
+    let Ok(first_row) = usize::try_from(rel_top / ch) else {
+        return Area::default();
+    };
+    let last_row = usize::try_from((rel_bottom + ch - 1) / ch)
+        .unwrap_or(surface.rows.len())
+        .min(surface.rows.len());
+    let Ok(first_col) = u16::try_from(rel_left / cw) else {
+        return Area::default();
+    };
+    let last_col = u16::try_from((rel_right + cw - 1) / cw)
+        .unwrap_or(surface.columns)
+        .min(surface.columns);
+    if first_row >= last_row || first_col >= last_col {
+        return Area::default();
+    }
+    if surface.rows[first_row..last_row]
+        .iter()
+        .all(|row| row_opaque_covers(row, first_col, last_col))
+    {
+        visible
+    } else {
+        Area::default()
+    }
+}
+
+fn row_opaque_covers(row: &Row, start: u16, end: u16) -> bool {
+    let mut covered = start;
+    for run in &row.backgrounds {
+        if run.color.0[3] != u8::MAX || run.columns.end <= covered {
+            continue;
+        }
+        if run.columns.start > covered {
+            return false;
+        }
+        covered = run.columns.end;
+        if covered >= end {
+            return true;
+        }
+    }
+    covered >= end
+}
+
+/// Subtract opaque covers of higher surfaces from `areas` without fragmenting excessively.
+fn visible_areas(areas: &[Area], covers: &[Area]) -> Vec<Area> {
+    const MAX_PIECES: usize = 16;
+    let mut visible = areas.to_vec();
+    for &cover in covers {
+        if cover.is_empty() || visible.is_empty() {
+            continue;
+        }
+        let mut next = Vec::with_capacity(visible.len());
+        for area in &visible {
+            next.extend(area.minus(cover));
+        }
+        if next.len() > MAX_PIECES {
+            break;
+        }
+        visible = next;
+    }
+    visible
 }
 
 /// Parts of a row, in paint order.
@@ -113,25 +210,23 @@ struct Painter<'a> {
     gpu: &'a mut Gpu,
     fonts: &'a mut Fonts,
     scene: &'a Scene,
-    areas: &'a [Area],
     /// Encoded, for the passes of this batch.
     batch: Batch,
     pass: Pass,
 }
 
 impl<'a> Painter<'a> {
-    fn surface(&mut self, index: usize, shown: &'a ShownSurface) {
+    fn surface(&mut self, index: usize, shown: &'a ShownSurface, areas: &[Area]) {
         let surface = &self.scene.surfaces[index];
         let opacity = layout::opacity(surface);
         let bounds = Area::from(surface.clip);
-        if opacity == 0.0 || !self.areas.iter().any(|area| area.intersects(bounds)) {
+        if opacity == 0.0 || !areas.iter().any(|area| area.intersects(bounds)) {
             return;
         }
         let layered = needs_layer(surface);
         if layered {
             self.switch(new_pass(Into::Layer, true));
         }
-        let areas = self.areas;
         for part in [
             Part::Backgrounds,
             Part::Images(ImagePlane::BelowText),
@@ -223,7 +318,8 @@ impl<'a> Painter<'a> {
                 .collect();
             let mut quads = Vec::new();
             for recolored in &placement.recolored {
-                let Some(recolor) = self.gpu.recolors.get(recolored.recolor) else {
+                let Some(recolor) = self.gpu.recolors.for_surface(ink.index, recolored.recolor)
+                else {
                     continue;
                 };
                 let within = layout::shifted(recolored.area, origin);
@@ -237,7 +333,8 @@ impl<'a> Painter<'a> {
                 }
                 plain = outside;
             }
-            quads.extend(plain.into_iter().map(|area| (area, recolors::NONE)));
+            let plain_recolor = self.gpu.recolors.plain_for_surface(ink.index);
+            quads.extend(plain.into_iter().map(|area| (area, plain_recolor)));
             let quads = quads.into_iter().map(|(area, recolor)| ImageQuad {
                 area,
                 dest,

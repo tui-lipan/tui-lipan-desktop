@@ -48,7 +48,24 @@ pub enum BackdropTransform {
     Tint { color: [u8; 3], amount: f32 },
 }
 
+/// Exact cache/comparison key for a [`BackdropTransform`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BackdropKey {
+    Dim(u32),
+    Tint { color: [u8; 3], amount: u32 },
+}
+
 impl BackdropTransform {
+    pub(crate) fn key(self) -> BackdropKey {
+        match self {
+            Self::Dim(amount) => BackdropKey::Dim(amount.clamp(0.0, 1.0).to_bits()),
+            Self::Tint { color, amount } => BackdropKey::Tint {
+                color,
+                amount: amount.clamp(0.0, 1.0).to_bits(),
+            },
+        }
+    }
+
     /// Transform an sRGB background color, preserving its alpha channel.
     pub(crate) fn apply(self, color: Rgba) -> Rgba {
         let [r, g, b, a] = color.0;

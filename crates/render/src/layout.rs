@@ -52,8 +52,12 @@ fn pixels(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
-fn cell_origin(surface: &Surface, row: usize, column: u16, metrics: &CellMetrics) -> PixelOffset {
-    let origin = origin(surface);
+fn cell_origin_at(
+    origin: PixelOffset,
+    row: usize,
+    column: u16,
+    metrics: &CellMetrics,
+) -> PixelOffset {
     let row = i32::try_from(row).unwrap_or(i32::MAX);
     let across = i32::from(column).saturating_mul(pixels(metrics.cell.width));
     PixelOffset {
@@ -62,20 +66,24 @@ fn cell_origin(surface: &Surface, row: usize, column: u16, metrics: &CellMetrics
     }
 }
 
-pub(crate) fn cells(
-    surface: &Surface,
-    row: usize,
-    columns: &Range<u16>,
-    metrics: &CellMetrics,
-) -> Area {
-    let start = cell_origin(surface, row, columns.start, metrics);
-    let end = cell_origin(surface, row, columns.end, metrics);
+fn cells_at(origin: PixelOffset, row: usize, columns: &Range<u16>, metrics: &CellMetrics) -> Area {
+    let start = cell_origin_at(origin, row, columns.start, metrics);
+    let end = cell_origin_at(origin, row, columns.end, metrics);
     Area::at(
         start.x,
         start.y,
         u32::try_from(end.x.saturating_sub(start.x)).unwrap_or(0),
         metrics.cell.height,
     )
+}
+
+pub(crate) fn cells(
+    surface: &Surface,
+    row: usize,
+    columns: &Range<u16>,
+    metrics: &CellMetrics,
+) -> Area {
+    cells_at(origin(surface), row, columns, metrics)
 }
 
 /// The cell of a surface that covers a window pixel.
@@ -93,14 +101,14 @@ pub(crate) fn cell_at(
     (column < surface.columns && row < surface.rows.len()).then_some((row, column))
 }
 
-pub(crate) fn glyph(
-    surface: &Surface,
+fn glyph_at(
+    origin: PixelOffset,
     row: usize,
     glyph: &Glyph,
     extent: Extent,
     metrics: &CellMetrics,
 ) -> Area {
-    let cell = cell_origin(surface, row, glyph.placed.column, metrics);
+    let cell = cell_origin_at(origin, row, glyph.placed.column, metrics);
     let place =
         |cell: i32, placed: i32, image: i32| cell.saturating_add(placed).saturating_add(image);
     Area::at(
@@ -111,14 +119,23 @@ pub(crate) fn glyph(
     )
 }
 
-/// The lines a decoration consists of. A second line only for double underlines.
-pub(crate) fn lines(
+pub(crate) fn glyph(
     surface: &Surface,
+    row: usize,
+    glyph: &Glyph,
+    extent: Extent,
+    metrics: &CellMetrics,
+) -> Area {
+    glyph_at(origin(surface), row, glyph, extent, metrics)
+}
+
+fn lines_at(
+    origin: PixelOffset,
     row: usize,
     decoration: &Decoration,
     metrics: &CellMetrics,
 ) -> [Option<Area>; 2] {
-    let cells = cells(surface, row, &decoration.columns, metrics);
+    let cells = cells_at(origin, row, &decoration.columns, metrics);
     let line = |top: u32, height: u32| {
         // Lines stay inside their row: the row below would paint over the rest.
         let top = top.min(metrics.cell.height.saturating_sub(height));
@@ -160,6 +177,16 @@ pub(crate) fn lines(
     }
 }
 
+/// The lines a decoration consists of. A second line only for double underlines.
+pub(crate) fn lines(
+    surface: &Surface,
+    row: usize,
+    decoration: &Decoration,
+    metrics: &CellMetrics,
+) -> [Option<Area>; 2] {
+    lines_at(origin(surface), row, decoration, metrics)
+}
+
 /// Full height of a curly underline: one wave per cell, as tall as a cell is wide over pi.
 fn curl_height(metrics: &CellMetrics) -> u32 {
     let thickness = metrics.underline_thickness.max(1);
@@ -167,24 +194,24 @@ fn curl_height(metrics: &CellMetrics) -> u32 {
     thickness + swing.max(thickness)
 }
 
-/// Everything a row may draw.
-pub(crate) fn row_area(
-    surface: &Surface,
+/// Everything a row may draw, in surface-local pixels relative to `(0, 0)`.
+pub(crate) fn row_area_local(
     index: usize,
     row: &Row,
     metrics: &CellMetrics,
     extent: &mut dyn FnMut(&Glyph) -> Option<Extent>,
 ) -> Area {
+    let zero = PixelOffset { x: 0, y: 0 };
     let backgrounds = (row.backgrounds.iter())
-        .map(|run| cells(surface, index, &run.columns, metrics))
+        .map(|run| cells_at(zero, index, &run.columns, metrics))
         .fold(Area::default(), Area::union);
     let decorated = (row.decorations.iter())
-        .flat_map(|decoration| lines(surface, index, decoration, metrics))
+        .flat_map(|decoration| lines_at(zero, index, decoration, metrics))
         .flatten()
         .fold(backgrounds, Area::union);
     row.glyphs
         .iter()
-        .filter_map(|item| Some(glyph(surface, index, item, extent(item)?, metrics)))
+        .filter_map(|item| Some(glyph_at(zero, index, item, extent(item)?, metrics)))
         .fold(decorated, Area::union)
 }
 
