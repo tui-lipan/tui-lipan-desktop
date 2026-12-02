@@ -21,9 +21,9 @@ milestone.
 | 3. Host-neutral runner | tui-lipan | Done, unreleased | tui-lipan docs |
 | 4. Desktop frontend | here | Done, waits for a tui-lipan release | `docs/getting-started.md`, `docs/input.md` |
 | **Gate B: real-path performance** | | Passed | |
-| 5. Images | both | In progress | `docs/graphics.md` |
-| 6. Keyboard and IME | both | In progress | `docs/input.md` |
-| 7. rozi desktop | rozi | Not started | rozi docs |
+| 5. Images | both | Done, waits for a tui-lipan release | `docs/graphics.md` |
+| 6. Keyboard and IME | both | Done on Linux, waits for a tui-lipan release | `docs/input.md` |
+| 7. rozi desktop | rozi | Done on Linux, on rozi branch `feat/desktop-api` | rozi docs |
 | 8. Accessibility | both | Done, waits for a tui-lipan release | `docs/accessibility.md` |
 | 9. Platforms and packaging | here, rozi | Not started | `docs/platforms.md` |
 | 10. Native motion | both | In progress | `docs/graphics.md` |
@@ -88,8 +88,10 @@ now recolor them on the GPU.
 
 Open:
 
-- Frame cost and CPU of 1080p video at 60 fps in a pane, and of recoloring on the GPU against
-  the CPU, measured on a quiet machine.
+- Measured on a quiet machine ([2026-12-02](measurements/2026-12-02-quiet.md)): 1080p video at 60 fps
+  in a pane costs 12.8 % CPU (Ghostty 11.5 %), 0.51 ms per frame, no dropped frames; a dimming
+  modal over it adds 0.03 ms on the GPU, where the CPU path took 8.5 ms (dim) to 91 ms (elevate).
+  Nothing open.
 
 ## 6. Keyboard and IME
 
@@ -102,8 +104,8 @@ Open:
 
 Open:
 
-- Key fixtures from X11, macOS and Windows (`scripts/record-key-fixtures` records Wayland).
-- rozi's migration to the new `KeyEvent`.
+- Key fixtures from X11, macOS and Windows (`scripts/record-key-fixtures` records Wayland); see 9.
+- rozi's migration to the new `KeyEvent`: done on rozi branch `feat/desktop-api`.
 
 ## 7. rozi desktop
 
@@ -113,6 +115,18 @@ Open:
 - Replacements for terminal handoffs and for settings that assume a host terminal (theme, colors,
   doctor).
 - Images and pixel mouse into panes; remote sessions with no extra native privilege.
+
+State: built on rozi branch `feat/desktop-api` (a separate `rozi-desktop` package beside the
+GPU-free CLI and server, depending on a sibling checkout of this repository until it is
+published). Verified in an isolated headless sway: shared sessions, detach on close and reattach
+from a window or a terminal, login environment, `--open PATH`, second-instance activation with a
+launcher token and attention without one, images, pixel mouse, copy mode. Wayland activation of an
+existing window needs one scoped unsafe adapter until winit offers it.
+
+Open:
+
+- Releases of tui-lipan (with `tui_lipan::host`), then rozi; this repository's publication.
+- X11, macOS and Windows activation; a remote SSH session from the native window.
 
 ## 8. Accessibility
 
