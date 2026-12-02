@@ -512,9 +512,11 @@ mod tests {
         const DE: &str = include_str!("../tests/fixtures/keys/linux-wayland-de.jsonl");
         const FR: &str = include_str!("../tests/fixtures/keys/linux-wayland-fr.jsonl");
         const RU: &str = include_str!("../tests/fixtures/keys/linux-wayland-ru.jsonl");
+        /// fcitx5 with Mozc: にほん composed, converted to 日本 and committed.
+        const JA: &str = include_str!("../tests/fixtures/keys/linux-wayland-ja-mozc.jsonl");
 
-        /// Text, `AltGr`, dead keys and shortcuts, typed into an `Input`. Ctrl with the German
-        /// layout's Z key is undo, which takes back what was typed.
+        /// Text, `AltGr`, dead keys, shortcuts and an input method's commit, typed into an `Input`.
+        /// Ctrl with the German layout's Z key is undo, which takes back what was typed.
         #[test]
         fn layouts_type_what_they_show() {
             assert_eq!(typed(US), "aA!Aaaaaa5");
@@ -522,11 +524,13 @@ mod tests {
             assert_eq!(typed(DE), "");
             assert_eq!(typed(FR), "&1aq@");
             assert_eq!(typed(RU), "фФж");
+            assert_eq!(typed(JA), "日本");
         }
 
         /// What a pane's program gets with no keyboard modes, and with the Kitty protocol's
         /// disambiguation, event types and all keys as escapes. Ctrl on a non-Latin layout takes
-        /// the US key's control code; releases come only for presses the program got.
+        /// the US key's control code; releases come only for presses the program got. What an input
+        /// method composes reaches the program only once committed.
         #[test]
         fn layouts_reach_a_pane_in_the_encoding_it_asked_for() {
             assert_eq!(sent(US, ""), r"aA\x03\x1bx!\r5\r\x1b[DAaaaaa");
@@ -534,6 +538,11 @@ mod tests {
             assert_eq!(sent(DE, ""), r"\xc3\xa9\xc3\xa2@zy\x1a");
             assert_eq!(sent(FR, ""), r"&1aq@\x01");
             assert_eq!(sent(RU, ""), r"\xd1\x84\xd0\xa4\x03\xd0\xb6");
+            assert_eq!(
+                sent(JA, ""),
+                r"\xe6\x97\xa5\xe6\x9c\xac",
+                "the commit, never the preedit"
+            );
             assert_eq!(
                 sent(US, "\x1b[>11u"),
                 concat!(

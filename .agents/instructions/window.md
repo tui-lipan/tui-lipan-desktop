@@ -21,6 +21,9 @@
 
 - Preedit is shown by the focused widget and never reaches a PTY. Only committed text does.
 - Report the caret rectangle after every frame that moves it.
+- To test with a real input method, the seat needs its keyboard before the window maps: sway never
+  enters a text input made while its surface has the focus
+  ([write-up](../../dev/upstream/sway-text-input-enter.md)).
 
 ## Pointer
 

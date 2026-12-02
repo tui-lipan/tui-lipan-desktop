@@ -70,4 +70,3 @@
 {"Key":{"physical_key":{"Code":"KeyA"},"logical_key":{"Character":"a"},"text":"a","location":"Standard","state":"Pressed","repeat":true,"key_without_modifiers":{"Character":"a"}}}
 {"Key":{"physical_key":{"Code":"KeyA"},"logical_key":{"Character":"a"},"text":"a","location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Character":"a"}}}
 {"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
-{"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}

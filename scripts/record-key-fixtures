@@ -108,8 +108,8 @@ def record(name, layout, method, script):
         root = Path(tmp)
         env = environment(root)
         (root / "keymap").write_bytes(keymap)
-        # The window has the keyboard a moment after it shows.
-        (root / "script").write_text("\n".join(["wait 1000", *script]) + "\n")
+        # The keyboard is there before the window, which has it a moment after it shows.
+        (root / "script").write_text("\n".join(["wait 2500", *script]) + "\n")
         out = FIXTURES / f"linux-wayland-{name}.jsonl"
         out.unlink(missing_ok=True)
         fcitx5 = ""
@@ -117,11 +117,13 @@ def record(name, layout, method, script):
             fcitx5_profile(root)
             fcitx5 = ("fcitx5 --disable=all --enable=wayland,waylandim,mozc,imselector,keyboard "
                       f">>{root}/fcitx5.log 2>&1 &\nsleep 2\n")
-        # Everything runs inside sway's namespaces, which a client outside cannot reach.
+        # Everything runs inside sway's namespaces, which a client outside cannot reach. The seat
+        # has no keyboard until the virtual one comes, and sway tells a text input of the focus
+        # only when the focus moves: one made for a window that has it already is never enabled.
         (root / "run.sh").write_text(
-            f"{fcitx5}{TARGET}/record-keys --out {out} --idle-ms 2500 &\nrecorder=$!\n"
-            f"sleep 1.5\n{TARGET}/inject-keys {root}/keymap {root}/script "
-            f">>{root}/inject.log 2>&1\nwait $recorder\nswaymsg exit\n")
+            f"{fcitx5}{TARGET}/inject-keys {root}/keymap {root}/script >>{root}/inject.log 2>&1 &\n"
+            f"injector=$!\nsleep 0.5\n{TARGET}/record-keys --out {out} --idle-ms 4000 &\n"
+            f"recorder=$!\nwait $injector\nwait $recorder\nswaymsg exit\n")
         (root / "sway.conf").write_text(
             f"xwayland disable\nswaybg_command -\nexec sh -x {root}/run.sh >{root}/run.log 2>&1\n")
         namespaces = ["unshare", "--user", "--map-current-user", "--pid", "--mount-proc", "--fork"]

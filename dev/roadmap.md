@@ -75,7 +75,9 @@ Open:
 
 Gate B (2026-12-02, [measurements](measurements/gate-b-2026-12-02.md)): passed against Ghostty on
 every metric, judged by the orchestrator. One exception accepted: with 4 or 16 flooding panes the
-median key-to-frame is 24-25 ms against 16-17 ms (p99 equal); tune before 7. The user waived the
+median key-to-frame is 24-25 ms against 16-17 ms (p99 equal); tune before 7. The answer to input
+waited for tui-lipan's frame clock and then for the display: it now goes to the host at once (not
+measured yet). The user waived the
 confirmation by rozi users. Latency is to queue-present, not to light.
 
 ## 5. Images
@@ -96,12 +98,11 @@ Open:
   forward what their child's Kitty keyboard mode asks for. Breaking, in tui-lipan.
 - Preedit in tui-lipan's text widgets; caret rectangle reporting; commits into panes.
 - Dead keys, AltGr, non-Latin layouts, recorded as fixtures per platform.
+- A real input method end to end: fcitx5 with Mozc on Wayland, recorded as a fixture
+  (`linux-wayland-ja-mozc`) and captured composing in an input and in a pane.
 
 Open:
 
-- A real input method end to end: fcitx5 with Mozc connects to a headless sway but is never
-  activated by winit's text input there, so preedit and commit are checked only through
-  `HostEvent::Preedit` and `HostEvent::Text`.
 - Key fixtures from X11, macOS and Windows (`scripts/record-key-fixtures` records Wayland).
 - rozi's migration to the new `KeyEvent`.
 

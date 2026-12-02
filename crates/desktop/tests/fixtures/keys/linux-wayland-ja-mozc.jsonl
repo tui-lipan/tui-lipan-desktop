@@ -1,0 +1,17 @@
+{"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
+{"Preedit":{"text":"","cursor":null}}
+{"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
+{"Key":{"physical_key":{"Code":"ControlLeft"},"logical_key":{"Named":"Control"},"text":null,"location":"Left","state":"Pressed","repeat":false,"key_without_modifiers":{"Named":"Control"}}}
+{"Modifiers":{"state":{"shift_key":false,"control_key":true,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
+{"Key":{"physical_key":{"Code":"ControlLeft"},"logical_key":{"Named":"Control"},"text":null,"location":"Left","state":"Released","repeat":false,"key_without_modifiers":{"Named":"Control"}}}
+{"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
+{"Preedit":{"text":"ｎ","cursor":[3,3]}}
+{"Preedit":{"text":"に","cursor":[3,3]}}
+{"Preedit":{"text":"にｈ","cursor":[6,6]}}
+{"Preedit":{"text":"にほ","cursor":[6,6]}}
+{"Preedit":{"text":"にほｎ","cursor":[9,9]}}
+{"Preedit":{"text":"にほん","cursor":[9,9]}}
+{"Preedit":{"text":"日本","cursor":[0,6]}}
+{"Preedit":{"text":"","cursor":null}}
+{"Commit":"日本"}
+{"Preedit":{"text":"","cursor":null}}

@@ -97,6 +97,19 @@ GPU selection there. A headless Sway output using pixman can reject Vulkan windo
   pauses the `image` example's GIF): run the program under a small pty wrapper that writes the keys
   after a delay.
 
+### With an input method
+
+fcitx5 with Mozc composes in the same kind of sway, with the environment and profile of
+`scripts/record-key-fixtures` (`environment`, `fcitx5_profile`; `Ctrl+Space` switches to Mozc). Run
+`fcitx5 --disable=all --enable=wayland,waylandim,mozc,imselector,keyboard`, then `inject-keys`
+(`crates/window/examples`, built with `--features key-fixtures`), and only then the window: sway
+never enables a text input made while its window has the focus, and with
+`WLR_LIBINPUT_NO_DEVICES=1` the seat has no keyboard until the virtual one comes. Take `grim -o`
+shots at fixed delays while the keys are typed. The gallery's binaries are in
+`target/desktop-gallery-target/debug/<example>`, with the gallery's options as `TUI_LIPAN_GALLERY_*`
+variables. `inputs` (Tab focuses the first input) and `terminal_filetree_devtools` (Tab twice for
+the pane; set `SHELL=/bin/sh` and start it in a scratch directory) show an input and a pane.
+
 At a fractional scale, place the window at 0,0 on an output whose logical size is an integer
 (2000x1500 at 1.25, 2004x1500 at 1.5), grab the whole output with `grim -o`, and crop. Anywhere else
 the compositor or `grim -g` resamples by a pixel, for Ghostty too, and text looks soft. An aligned

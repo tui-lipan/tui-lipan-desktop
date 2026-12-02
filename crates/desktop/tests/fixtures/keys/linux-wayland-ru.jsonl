@@ -16,4 +16,3 @@
 {"Key":{"physical_key":{"Code":"Semicolon"},"logical_key":{"Character":"ж"},"text":"ж","location":"Standard","state":"Pressed","repeat":false,"key_without_modifiers":{"Character":"ж"}}}
 {"Key":{"physical_key":{"Code":"Semicolon"},"logical_key":{"Character":"ж"},"text":"ж","location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Character":"ж"}}}
 {"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
-{"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":false,"super_key":false},"sides":[[false,false],[false,false],[false,false],[false,false]]}}
