@@ -913,6 +913,85 @@ mod tests {
         }
     }
 
+    /// The cursor, as the window would draw it, of an `Input` holding `value` after `keys`.
+    fn cursor_after(value: &'static str, keys: &[KeyCode]) -> Cursor {
+        struct WideApp(&'static str);
+        impl Component for WideApp {
+            type Message = String;
+            type Properties = ();
+            type State = String;
+
+            fn create_state(&self, (): &()) -> String {
+                self.0.to_owned()
+            }
+
+            fn update(&mut self, msg: String, ctx: &mut Context<Self>) -> Update {
+                ctx.state = msg;
+                Update::render()
+            }
+
+            fn view(&self, ctx: &Context<Self>) -> Element {
+                Input::new(ctx.state.clone())
+                    .on_change(
+                        ctx.link()
+                            .callback(|event: InputEvent| event.value.to_string()),
+                    )
+                    .into()
+            }
+        }
+
+        let fonts = test_fonts();
+        let metrics = fonts.metrics();
+        let host_cell = HostPixelSize {
+            width: metrics.cell.width,
+            height: metrics.cell.height,
+        };
+        let mut hosted = HostedApp::new(
+            App::new().focus_policy(FocusPolicy::Auto),
+            WideApp(value),
+            (),
+            controlled_profile(20, 3, host_cell),
+            (),
+        )
+        .expect("hosted app");
+        let size = PixelSize {
+            width: 20 * metrics.cell.width,
+            height: 3 * metrics.cell.height,
+        };
+        let mut scene = FrameScene::new(fonts, Palette::default());
+        scene.set_focused(true);
+        let mut cursor = None;
+        for key in std::iter::once(None).chain(keys.iter().map(Some)) {
+            if let Some(&code) = key {
+                hosted.dispatch(HostEvent::Key(KeyEvent::new(code, KeyMods::NONE)));
+            }
+            while hosted.advance().expect("advance") == Wait::Now {
+                let Some(frame) = hosted.frame().expect("frame") else {
+                    continue;
+                };
+                scene.update(&frame, size);
+                cursor.clone_from(&scene.scene().expect("scene").cursor);
+                let generation = frame.generation;
+                drop(frame);
+                scene.submitted();
+                hosted.presented(generation, PresentOutcome::Presented);
+            }
+        }
+        cursor.expect("a cursor")
+    }
+
+    /// Every shape is drawn over `columns`, so a cursor on a wide glyph covers both of its cells.
+    #[test]
+    fn a_cursor_on_a_wide_glyph_covers_both_of_its_cells() {
+        // The input's text starts at column 2.
+        assert_eq!(cursor_after("日本", &[KeyCode::Home]).columns, 2..4);
+        assert_eq!(
+            cursor_after("日本", &[KeyCode::Home, KeyCode::Right]).columns,
+            4..6
+        );
+        assert_eq!(cursor_after("日本", &[]).columns, 6..7, "past the text");
+    }
+
     struct StyledApp;
 
     impl Component for StyledApp {
