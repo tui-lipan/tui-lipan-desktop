@@ -1,0 +1,557 @@
+#![allow(clippy::expect_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tui_lipan::automation::ClockMode;
+use tui_lipan::host::{
+    HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
+};
+use tui_lipan::prelude::*;
+use tui_lipan::{CellEffect, EffectCell, EffectContext, OverlayId};
+use tui_lipan_desktop::{FrameScene, Palette};
+use tui_lipan_desktop_render::{AdapterChoice, Renderer};
+use tui_lipan_desktop_text::{FontConfig, Fonts, PixelSize, ScaleFactor};
+
+fn test_fonts() -> Fonts {
+    Fonts::with_font_data(
+        FontConfig::default(),
+        ScaleFactor(1.0),
+        [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
+    )
+    .expect("embedded test font")
+}
+
+fn make_profile(cols: u16, rows: u16, cell: PixelSize, max_surfaces: usize) -> HostProfile {
+    let mut profile = HostProfile::new(
+        cols,
+        rows,
+        HostPixelSize {
+            width: cell.width,
+            height: cell.height,
+        },
+    );
+    profile.clock = ClockMode::Controlled;
+    profile.palette = Some(Palette::dark().to_host_colors());
+    profile.max_surfaces = max_surfaces;
+    profile
+}
+
+fn key(code: KeyCode) -> HostEvent {
+    HostEvent::Key(KeyEvent::new(code, KeyMods::NONE))
+}
+
+struct DrivenHost<C: Component> {
+    hosted: HostedApp<C>,
+    scene: FrameScene,
+    size: PixelSize,
+    renderer: Option<Renderer>,
+}
+
+impl<C: Component<Properties = ()>> DrivenHost<C> {
+    fn new(component: C, cols: u16, rows: u16, max_surfaces: usize, render_gpu: bool) -> Self {
+        let fonts = test_fonts();
+        let cell = fonts.metrics().cell;
+        let size = PixelSize {
+            width: u32::from(cols) * cell.width,
+            height: u32::from(rows) * cell.height,
+        };
+        let profile = make_profile(cols, rows, cell, max_surfaces);
+        let hosted = HostedApp::new(
+            App::new().focus_policy(FocusPolicy::Auto),
+            component,
+            (),
+            profile,
+            (),
+        )
+        .expect("hosted app");
+        let scene = FrameScene::new(fonts, Palette::dark());
+        let renderer =
+            render_gpu.then(|| Renderer::offscreen(AdapterChoice::System).expect("offscreen GPU"));
+        Self {
+            hosted,
+            scene,
+            size,
+            renderer,
+        }
+    }
+
+    fn step_frame(&mut self) -> Option<(usize, usize)> {
+        let mut last = None;
+        for _ in 0..8 {
+            match self.hosted.advance().expect("advance") {
+                Wait::Now => {
+                    if let Some(frame) = self.hosted.frame().expect("frame") {
+                        let gen_id = frame.generation;
+                        let surface_count = frame.surfaces.len();
+                        self.scene.update(&frame, self.size);
+                        let converted = self.scene.last_converted_cells();
+                        drop(frame);
+                        if let Some(renderer) = &mut self.renderer {
+                            let (scene, fonts) = self.scene.rendering().expect("scene");
+                            renderer.render(scene, fonts, || {}).expect("render");
+                        }
+                        self.scene.submitted();
+                        self.hosted.presented(gen_id, PresentOutcome::Presented);
+                        last = Some((surface_count, converted));
+                    }
+                }
+                Wait::Until(_) | Wait::Idle | Wait::Exit => break,
+            }
+        }
+        last
+    }
+
+    fn pixels(&mut self) -> Vec<u8> {
+        let renderer = self.renderer.as_mut().expect("gpu renderer enabled");
+        renderer.pixels().expect("readback").rgba.clone()
+    }
+}
+
+// --- Command palette scenario ---
+
+struct PaletteScenario;
+
+#[derive(Default)]
+struct PaletteState {
+    open: bool,
+}
+
+enum PaletteMsg {
+    Toggle,
+    Close,
+}
+
+impl Component for PaletteScenario {
+    type Message = PaletteMsg;
+    type Properties = ();
+    type State = PaletteState;
+
+    fn create_state(&self, (): &()) -> PaletteState {
+        PaletteState::default()
+    }
+
+    fn init(&mut self, ctx: &mut Context<Self>) -> Update {
+        let registry = ctx.command_registry();
+        for (id, label) in [
+            ("app.open-main", "Open src/main.rs"),
+            ("app.open-lib", "Open src/lib.rs"),
+            ("app.toggle-wrap", "Toggle word wrap"),
+            ("editor.save", "Editor: Save"),
+            ("editor.save-all", "Editor: Save all"),
+        ] {
+            registry.register(
+                CommandEntry::builder(id)
+                    .label(label)
+                    .category("Commands")
+                    .enabled(true)
+                    .handler(Callback::new(|()| {}))
+                    .build(),
+            );
+        }
+        Update::none()
+    }
+
+    fn update(&mut self, msg: PaletteMsg, ctx: &mut Context<Self>) -> Update {
+        match msg {
+            PaletteMsg::Toggle => ctx.state.open = !ctx.state.open,
+            PaletteMsg::Close => ctx.state.open = false,
+        }
+        Update::render()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+        if key.code == KeyCode::Char('p') && key.mods == KeyMods::NONE {
+            ctx.link().send(PaletteMsg::Toggle);
+            return KeyUpdate::handled(Update::render());
+        }
+        KeyUpdate::unhandled(Update::none())
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        let mut root = VStack::new()
+            .style(Style::new().bg(Color::Rgb(18, 24, 34)).fg(Color::White))
+            .padding(1)
+            .gap(1)
+            .child(Text::new("p: open palette | q: quit"))
+            .child(
+                Frame::new()
+                    .title("Workspace")
+                    .border(true)
+                    .padding(1)
+                    .child(Text::new("Background editor content line.\n".repeat(16))),
+            );
+        if ctx.state.open {
+            root = root.child(
+                CommandPalette::new()
+                    .title("Commands")
+                    .width(Length::Px(60))
+                    .height(Length::Px(14))
+                    .on_close(ctx.link().callback(|()| PaletteMsg::Close)),
+            );
+        }
+        root.into()
+    }
+}
+
+#[test]
+fn command_palette_multi_surface_matches_pixels_and_cuts_converted_cells() {
+    let mut single = DrivenHost::new(PaletteScenario, 100, 32, 1, true);
+    let mut multi = DrivenHost::new(PaletteScenario, 100, 32, 16, true);
+
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(single.pixels(), multi.pixels(), "initial base frame pixels");
+
+    // Open palette (default Color::Reset opaque modal — must NOT be see-through!)
+    single.hosted.dispatch(key(KeyCode::Char('p')));
+    multi.hosted.dispatch(key(KeyCode::Char('p')));
+    let (s_cnt_open, s_cells_open) = single.step_frame().expect("single open");
+    let (m_cnt_open, m_cells_open) = multi.step_frame().expect("multi open");
+    assert_eq!(s_cnt_open, 1);
+    assert_eq!(m_cnt_open, 2);
+    assert!(
+        m_cells_open < s_cells_open,
+        "opening palette should convert fewer cells: multi={m_cells_open} vs single={s_cells_open}"
+    );
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "open command palette must match single-surface frame pixel for pixel"
+    );
+
+    // Type inside palette
+    single.hosted.dispatch(key(KeyCode::Char('s')));
+    multi.hosted.dispatch(key(KeyCode::Char('s')));
+    let (_, s_cells_type) = single.step_frame().expect("single type");
+    let (m_cnt_type, m_cells_type) = multi.step_frame().expect("multi type");
+    assert_eq!(m_cnt_type, 2);
+    assert!(
+        m_cells_type < s_cells_type,
+        "typing in palette should convert fewer cells: multi={m_cells_type} vs single={s_cells_type}"
+    );
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "filtered command palette must match single-surface frame pixel for pixel"
+    );
+
+    // Close palette — 0 cells converted on multi-surface!
+    single.hosted.dispatch(key(KeyCode::Esc));
+    multi.hosted.dispatch(key(KeyCode::Esc));
+    let (_, s_cells_close) = single.step_frame().expect("single close");
+    let (m_cnt_close, m_cells_close) = multi.step_frame().expect("multi close");
+    assert_eq!(m_cnt_close, 1);
+    assert_eq!(
+        m_cells_close, 0,
+        "closing palette should convert zero cells (single converted {s_cells_close})"
+    );
+    assert!(s_cells_close > 0);
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "closed command palette must restore exact base pixels"
+    );
+}
+
+// --- Restacking solid-bg toasts ---
+
+struct ToastGlideScenario;
+
+#[derive(Default)]
+struct ToastGlideState {
+    second: Option<OverlayId>,
+}
+
+enum ToastGlideMsg {
+    PushTwo,
+    DismissNewest,
+}
+
+impl Component for ToastGlideScenario {
+    type Message = ToastGlideMsg;
+    type Properties = ();
+    type State = ToastGlideState;
+
+    fn create_state(&self, (): &()) -> ToastGlideState {
+        ToastGlideState::default()
+    }
+
+    fn update(&mut self, msg: ToastGlideMsg, ctx: &mut Context<Self>) -> Update {
+        let instant_cfg = TransitionConfig {
+            duration: Duration::ZERO,
+            easing: Easing::Linear,
+        };
+        let instant = VisibilityAnimation::new()
+            .enter(instant_cfg)
+            .exit(instant_cfg);
+        let restack = TransitionConfig {
+            duration: Duration::from_millis(200),
+            easing: Easing::Linear,
+        };
+        match msg {
+            ToastGlideMsg::PushTwo => {
+                ctx.toast().push(
+                    Toast::new("Build succeeded (0 warnings)")
+                        .frame_style(Style::new().bg(Color::Rgb(28, 44, 64)).fg(Color::White))
+                        .duration(30.0)
+                        .animation(instant.clone())
+                        .restack(restack),
+                );
+                let second = ctx.toast().push(
+                    Toast::new("Tests passed (42/42)")
+                        .frame_style(Style::new().bg(Color::Rgb(36, 56, 44)).fg(Color::White))
+                        .duration(30.0)
+                        .animation(instant)
+                        .restack(restack),
+                );
+                ctx.state.second = Some(second);
+            }
+            ToastGlideMsg::DismissNewest => {
+                if let Some(id) = ctx.state.second.take() {
+                    ctx.toast().dismiss(id);
+                }
+            }
+        }
+        Update::render()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+        let msg = match key.code {
+            KeyCode::Char('1') => ToastGlideMsg::PushTwo,
+            KeyCode::Char('2') => ToastGlideMsg::DismissNewest,
+            _ => return KeyUpdate::unhandled(Update::none()),
+        };
+        KeyUpdate::handled(self.update(msg, ctx))
+    }
+
+    fn view(&self, _ctx: &Context<Self>) -> Element {
+        VStack::new()
+            .style(Style::new().bg(Color::Rgb(14, 18, 26)).fg(Color::White))
+            .padding(1)
+            .child(Text::new("Live dashboard background\n".repeat(24)))
+            .into()
+    }
+}
+
+#[test]
+fn restacking_toasts_glide_with_zero_cells_converted_and_match_pixels() {
+    let mut single = DrivenHost::new(ToastGlideScenario, 100, 32, 1, true);
+    let mut multi = DrivenHost::new(ToastGlideScenario, 100, 32, 16, true);
+    single.step_frame();
+    multi.step_frame();
+
+    single.hosted.dispatch(key(KeyCode::Char('1')));
+    multi.hosted.dispatch(key(KeyCode::Char('1')));
+    let (_, s_push) = single.step_frame().expect("single push");
+    let (m_surfaces, m_push) = multi.step_frame().expect("multi push");
+    assert_eq!(m_surfaces, 3);
+    assert!(m_push < s_push, "push: multi={m_push} vs single={s_push}");
+    assert_eq!(single.pixels(), multi.pixels(), "two toasts pixel parity");
+
+    single.hosted.dispatch(key(KeyCode::Char('2')));
+    multi.hosted.dispatch(key(KeyCode::Char('2')));
+    single.step_frame();
+    multi.step_frame();
+
+    let mut single_glide_cells = 0usize;
+    let mut multi_glide_cells = 0usize;
+    let mut glide_frames = 0usize;
+    for _ in 0..5 {
+        single.hosted.advance_clock(Duration::from_millis(40));
+        multi.hosted.advance_clock(Duration::from_millis(40));
+        let s = single.step_frame();
+        let m = multi.step_frame();
+        if let (Some((_, sc)), Some((ms, mc))) = (s, m) {
+            assert_eq!(ms, 2);
+            single_glide_cells += sc;
+            multi_glide_cells += mc;
+            glide_frames += 1;
+            assert_eq!(
+                single.pixels(),
+                multi.pixels(),
+                "gliding toast pixel parity at frame {glide_frames}"
+            );
+        }
+    }
+    assert!(glide_frames >= 2, "expected multiple glide frames");
+    assert!(
+        single_glide_cells > 0,
+        "single-surface must convert cells while toast glides"
+    );
+    assert_eq!(
+        multi_glide_cells, 0,
+        "multi-surface toast glide should convert 0 cells across all {glide_frames} frames (single converted {single_glide_cells})"
+    );
+}
+
+// --- Non-backdrop Popover & merged modal_animation parity ---
+
+#[derive(Debug)]
+struct PortalReveal {
+    progress: f32,
+}
+
+impl CellEffect for PortalReveal {
+    fn apply(&self, _: &mut EffectCell, _: &EffectContext) {}
+    fn uses_backdrop(&self) -> bool {
+        true
+    }
+    fn apply_with_backdrop(
+        &self,
+        cell: &mut EffectCell,
+        backdrop: &EffectCell,
+        ctx: &EffectContext,
+    ) {
+        let half_w = f32::from(ctx.bounds.w.saturating_sub(1)) / 2.0;
+        let half_h = f32::from(ctx.bounds.h.saturating_sub(1));
+        let x = f32::from(ctx.x - ctx.bounds.x) - half_w;
+        let y = f32::from(ctx.y - ctx.bounds.y) * 2.0 - half_h;
+        let radius = half_w.hypot(half_h) * self.progress;
+        if self.progress > 0.0 && x.hypot(y) <= radius {
+            return;
+        }
+        *cell = backdrop.clone();
+    }
+}
+
+struct PopoverAndModalApp {
+    popover_open: bool,
+    modal_open: bool,
+}
+
+impl Component for PopoverAndModalApp {
+    type Message = ();
+    type Properties = ();
+    type State = ();
+
+    fn create_state(&self, (): &()) {}
+
+    fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+        Update::none()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, _ctx: &mut Context<Self>) -> KeyUpdate {
+        match key.code {
+            KeyCode::Char('p') => {
+                self.popover_open = !self.popover_open;
+                KeyUpdate::handled(Update::render())
+            }
+            KeyCode::Char('m') => {
+                self.modal_open = !self.modal_open;
+                KeyUpdate::handled(Update::render())
+            }
+            _ => KeyUpdate::unhandled(Update::none()),
+        }
+    }
+
+    fn view(&self, _ctx: &Context<Self>) -> Element {
+        let popup = Frame::new()
+            .title("Inspector")
+            .border(true)
+            .style(Style::new().bg(Color::Rgb(24, 34, 48)).fg(Color::White))
+            .width(Length::Px(32))
+            .child(Text::new("Solid popover surface\nNo backdrop dim"));
+        let base = VStack::new()
+            .style(Style::new().bg(Color::Rgb(18, 24, 34)).fg(Color::White))
+            .padding(1)
+            .gap(1)
+            .child(
+                Popover::new()
+                    .trigger(Button::new("Toggle popover"))
+                    .content(popup)
+                    .capture_focus(false)
+                    .open(self.popover_open),
+            )
+            .child(Text::new("Live application content beneath.\n".repeat(16)));
+        let mut root = ZStack::new().child(base);
+        if self.modal_open {
+            let animation = VisibilityAnimation::new()
+                .enter(TransitionConfig {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::EaseOutQuad,
+                })
+                .effect(|ctx| {
+                    VisualEffect::Custom(Arc::new(PortalReveal {
+                        progress: ctx.progress,
+                    }))
+                });
+            root = root.child(
+                Modal::new()
+                    .title("Picker")
+                    .width(Length::Px(44))
+                    .animation(animation)
+                    .backdrop_style(Style::new().transform_bg(ColorTransform::dim(0.35)))
+                    .child(Text::new("Modal with dim backdrop + PortalReveal")),
+            );
+        }
+        root.into()
+    }
+}
+
+#[test]
+fn solid_popover_splits_while_modal_animation_merges_with_pixel_parity() {
+    let mut single = DrivenHost::new(
+        PopoverAndModalApp {
+            popover_open: false,
+            modal_open: false,
+        },
+        100,
+        32,
+        1,
+        true,
+    );
+    let mut multi = DrivenHost::new(
+        PopoverAndModalApp {
+            popover_open: false,
+            modal_open: false,
+        },
+        100,
+        32,
+        16,
+        true,
+    );
+    single.step_frame();
+    multi.step_frame();
+
+    // Open solid popover -> splits, fewer cells, pixel-identical.
+    single.hosted.dispatch(key(KeyCode::Char('p')));
+    multi.hosted.dispatch(key(KeyCode::Char('p')));
+    let (_, s_pop) = single.step_frame().expect("single popover");
+    let (m_cnt, m_pop) = multi.step_frame().expect("multi popover");
+    assert_eq!(m_cnt, 2);
+    assert!(
+        m_pop < s_pop,
+        "popover open: multi={m_pop} vs single={s_pop}"
+    );
+    assert_eq!(single.pixels(), multi.pixels(), "popover pixel parity");
+
+    // Close popover -> 0 cells converted on multi-surface.
+    single.hosted.dispatch(key(KeyCode::Char('p')));
+    multi.hosted.dispatch(key(KeyCode::Char('p')));
+    let (_, s_pop_close) = single.step_frame().expect("single popover close");
+    let (m_cnt_closed, m_pop_close) = multi.step_frame().expect("multi popover close");
+    assert_eq!(m_cnt_closed, 1);
+    assert!(s_pop_close > 0);
+    assert_eq!(m_pop_close, 0);
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "popover close pixel parity"
+    );
+
+    // Open modal_animation-style modal -> merges cleanly (1 surface), pixel-identical mid-flight and at rest.
+    single.hosted.dispatch(key(KeyCode::Char('m')));
+    multi.hosted.dispatch(key(KeyCode::Char('m')));
+    single.step_frame();
+    let (m_cnt_anim0, _) = multi.step_frame().expect("modal anim start");
+    assert_eq!(m_cnt_anim0, 1, "dim backdrop + PortalReveal must merge");
+    assert_eq!(single.pixels(), multi.pixels(), "modal anim start parity");
+
+    single.hosted.advance_clock(Duration::from_millis(200));
+    multi.hosted.advance_clock(Duration::from_millis(200));
+    single.step_frame();
+    let (m_cnt_mid, _) = multi.step_frame().expect("modal anim mid");
+    assert_eq!(m_cnt_mid, 1, "PortalReveal mid-flight must merge");
+    assert_eq!(single.pixels(), multi.pixels(), "modal anim mid parity");
+}
