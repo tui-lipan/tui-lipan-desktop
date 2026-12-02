@@ -4,9 +4,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tui_lipan::host::{
-    ClipboardFormat as HostClipboardFormat, ClipboardSelection as HostClipboardSelection,
-    HostServices, Notification as HostNotification, Reply, ServiceError as HostServiceError,
-    ServiceResult,
+    ActivationOutcome, ActivationToken, ClipboardFormat as HostClipboardFormat,
+    ClipboardSelection as HostClipboardSelection, HostServices, Notification as HostNotification,
+    Reply, ServiceError as HostServiceError, ServiceResult,
 };
 use tui_lipan::style::{
     ColorScheme as HostColorScheme, HostTerminalColors, PointerShape, Rect as CellRect,
@@ -25,6 +25,7 @@ use crate::palette::Palette;
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
 enum WindowAction {
     SetTitle(String),
+    Activate(Option<ActivationToken>, Reply<ActivationOutcome>),
     SetPointer(PointerCursor),
     SetCaretArea(Option<CellRect>),
     Notify {
@@ -96,6 +97,7 @@ impl ServiceBridge {
         for action in actions {
             match action {
                 WindowAction::SetTitle(title) => window.set_title(&title),
+                WindowAction::Activate(token, reply) => window.activate(token, reply),
                 WindowAction::SetPointer(cursor) => window.set_pointer(cursor),
                 WindowAction::SetCaretArea(Some(area)) => {
                     window.set_ime_allowed(true);
@@ -225,6 +227,13 @@ impl HostServices for DesktopHostServices {
         };
         let id = clipboard.write(map_selection(selection), window_content);
         state.pending_clipboard_writes.insert(id, reply);
+    }
+
+    fn activate(&mut self, token: Option<ActivationToken>, reply: Reply<ActivationOutcome>) {
+        self.state
+            .borrow_mut()
+            .actions
+            .push(WindowAction::Activate(token, reply));
     }
 
     fn set_title(&mut self, title: &str) -> ServiceResult {

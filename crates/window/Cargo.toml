@@ -30,7 +30,6 @@ serde_json.workspace = true
 softbuffer = { version = "0.4.6", default-features = false, features = ["wayland", "x11"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dev-dependencies]
-wayland-client = "0.31.11"
 wayland-protocols-misc = { version = "0.3.9", features = ["client"] }
 
 [[example]]
@@ -40,6 +39,8 @@ required-features = ["key-fixtures"]
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
 zbus.workspace = true
+wayland-client = { version = "0.31.11", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true

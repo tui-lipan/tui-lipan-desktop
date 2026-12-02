@@ -1,13 +1,17 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Instant;
 
 use thiserror::Error;
 use tui_lipan::PointerShape;
 use tui_lipan::automation::SemanticTree;
+use tui_lipan::host::{ActivationOutcome, ActivationToken, Reply};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
 
 use crate::accessibility::AccessibilityAdapter;
+use crate::activation::Activation;
 use crate::clipboard::ClipboardService;
 use crate::drag_drop::{DragDropSupport, detect_support};
 use crate::host::Viewport;
@@ -132,6 +136,8 @@ pub(crate) struct WindowServiceState {
     ime_caret: Option<PhysicalRect>,
     ime_caret_applied: Option<PhysicalRect>,
     attention_requested: bool,
+    pub(crate) activation: Activation,
+    display: OwnedDisplayHandle,
     focused: bool,
     color_scheme: Option<ColorScheme>,
     theme_override: Option<ColorScheme>,
@@ -143,6 +149,7 @@ impl WindowServiceState {
         theme_override: Option<ColorScheme>,
         color_scheme: Option<ColorScheme>,
         focused: bool,
+        display: OwnedDisplayHandle,
     ) -> Self {
         Self {
             title,
@@ -151,6 +158,8 @@ impl WindowServiceState {
             ime_caret: None,
             ime_caret_applied: None,
             attention_requested: false,
+            activation: Activation::default(),
+            display,
             focused,
             color_scheme,
             theme_override,
@@ -171,11 +180,16 @@ impl WindowServiceState {
 
     pub(crate) fn on_focus_changed(&mut self, window: &Window, focused: bool) {
         self.focused = focused;
+        self.finish_activation(window, Instant::now());
         if focused && self.attention_requested {
             // X11 keeps WM_HINTS urgency set until explicitly cleared.
             window.request_user_attention(None);
             self.attention_requested = false;
         }
+    }
+
+    pub(crate) fn finish_activation(&mut self, window: &Window, now: Instant) {
+        self.attention_requested |= self.activation.finish(window, self.focused, now);
     }
 
     pub(crate) fn set_system_color_scheme(&mut self, scheme: Option<ColorScheme>) -> bool {
@@ -189,7 +203,7 @@ impl WindowServiceState {
 
 /// Event-loop-thread services tied to the active native window.
 pub struct WindowServices<'a> {
-    window: &'a Window,
+    window: &'a Arc<Window>,
     state: &'a mut WindowServiceState,
     accessibility: &'a mut AccessibilityAdapter,
     clipboard: &'a Arc<ClipboardService>,
@@ -202,7 +216,7 @@ pub struct WindowServices<'a> {
 impl<'a> WindowServices<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        window: &'a Window,
+        window: &'a Arc<Window>,
         state: &'a mut WindowServiceState,
         accessibility: &'a mut AccessibilityAdapter,
         clipboard: &'a Arc<ClipboardService>,
@@ -356,6 +370,14 @@ impl<'a> WindowServices<'a> {
             apply_ime_caret(self.window, rect);
             self.state.ime_caret_applied = Some(rect);
         }
+    }
+
+    /// Bring the existing window forward, or request attention if focus does not arrive.
+    pub fn activate(&mut self, token: Option<ActivationToken>, reply: Reply<ActivationOutcome>) {
+        self.state.attention_requested |=
+            self.state
+                .activation
+                .request(self.window, &self.state.display, token, reply);
     }
 
     /// Requests user attention (bell) or clears an active request with `None`.

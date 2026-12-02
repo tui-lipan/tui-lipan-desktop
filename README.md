@@ -7,6 +7,11 @@ In development: milestone 4 (desktop frontend and gallery) is running against `t
 contract, with images, the full keyboard protocols and input-method preedit; see the
 [roadmap](dev/roadmap.md).
 
+A Linux launcher can pass its activation token to `DesktopOptions::with_activation_token`.
+Use `launch_activation_token()` to read it. An existing window can request focus with
+`ctx.host().activate(token, callback)`. Wayland asks for attention when the launcher supplied
+no token or the compositor does not focus the window.
+
 ## Docs
 
 | Page | Covers |

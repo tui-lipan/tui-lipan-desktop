@@ -10,8 +10,8 @@ mod services;
 
 pub use app::{
     CAPTURE_DELAY_ENV, CAPTURE_ENV, CAPTURE_EXIT_ENV, CaptureOptions, DesktopError, DesktopOptions,
-    OffscreenOptions, ThemePalette, WindowSize, render_offscreen, render_offscreen_with_props, run,
-    run_with_props,
+    OffscreenOptions, ThemePalette, WindowSize, launch_activation_token, render_offscreen,
+    render_offscreen_with_props, run, run_with_props,
 };
 pub use palette::Palette;
 pub use scene::{FrameScene, HyperlinkRun};

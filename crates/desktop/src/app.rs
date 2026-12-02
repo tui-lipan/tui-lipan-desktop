@@ -140,6 +140,19 @@ impl CaptureOptions {
     }
 }
 
+/// Read the launch token issued by a Wayland compositor or X11 window manager.
+pub fn launch_activation_token() -> Option<tui_lipan::host::ActivationToken> {
+    std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+        .or_else(|| {
+            std::env::var("DESKTOP_STARTUP_ID")
+                .ok()
+                .filter(|token| !token.is_empty())
+        })
+        .map(tui_lipan::host::ActivationToken::new)
+}
+
 /// Configuration for running a `tui-lipan` application in a native window.
 ///
 /// [`DesktopOptions::default`] reads no environment variables and writes no files. Opt in to
@@ -147,6 +160,8 @@ impl CaptureOptions {
 /// and frame-timing logs with [`DesktopOptions::with_metrics`].
 #[derive(Clone, Debug)]
 pub struct DesktopOptions {
+    /// Token issued by a desktop launcher when this process was started.
+    pub activation_token: Option<tui_lipan::host::ActivationToken>,
     pub title: String,
     pub size: WindowSize,
     pub font: FontConfig,
@@ -165,6 +180,7 @@ impl Default for DesktopOptions {
     fn default() -> Self {
         Self {
             title: String::from("tui-lipan"),
+            activation_token: None,
             size: WindowSize::default(),
             font: FontConfig::default(),
             palette: ThemePalette::default(),
@@ -177,6 +193,15 @@ impl Default for DesktopOptions {
 }
 
 impl DesktopOptions {
+    #[must_use]
+    pub fn with_activation_token(
+        mut self,
+        token: Option<tui_lipan::host::ActivationToken>,
+    ) -> Self {
+        self.activation_token = token;
+        self
+    }
+
     #[must_use]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
@@ -297,6 +322,7 @@ where
     let initial_palette = options.palette.resolve(options.theme);
     let metrics = MetricsLog::new(options.metrics.clone(), started_at);
     let window_options = WindowOptions {
+        activation_token: options.activation_token.clone(),
         title: options.title.clone(),
         logical_size,
         theme: options.theme,

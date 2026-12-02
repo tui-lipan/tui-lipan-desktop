@@ -1,6 +1,7 @@
 //! The native event loop, input translation and platform window services.
 
 mod accessibility;
+mod activation;
 mod clipboard;
 mod color_scheme;
 mod drag_drop;
