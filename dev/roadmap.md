@@ -146,10 +146,11 @@ run on X11, macOS or Windows.
 
 ## 10. Native motion
 
-- Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces` and multi-surface
-  composition in desktop (`dev/design/surfaces.md`): done, unreleased.
-- Next: sub-cell surface motion and host-composited opacity fades; then animated panes, pane motion
-  and resize as surface motion, and pixel scrolling in scroll views and panes.
+- Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces`, sub-cell pixel
+  `origin` for moving overlays/toasts, and host-composited GPU opacity fades with zero cell
+  conversions during motion (`dev/design/surfaces.md`): done, unreleased.
+- Next: animated panes, pane motion and resize as surface motion, and pixel scrolling in scroll
+  views and panes.
 - Multiple windows; translucency; rounded clips and shadows where they carry meaning.
 
 ## Not planned

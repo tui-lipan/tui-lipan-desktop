@@ -106,6 +106,16 @@ impl<C: Component<Properties = ()>> DrivenHost<C> {
         let renderer = self.renderer.as_mut().expect("gpu renderer enabled");
         renderer.pixels().expect("readback").rgba.clone()
     }
+
+    fn surface_motion(&self, index: usize) -> Option<(i32, i32, f32)> {
+        let surface = self.scene.scene()?.surfaces.get(index)?;
+        #[allow(clippy::cast_possible_truncation)]
+        Some((
+            surface.origin.x.round() as i32,
+            surface.origin.y.round() as i32,
+            surface.opacity,
+        ))
+    }
 }
 
 // --- Command palette scenario ---
@@ -354,12 +364,14 @@ fn restacking_toasts_glide_with_zero_cells_converted_and_match_pixels() {
     single.step_frame();
     multi.step_frame();
 
+    let cell_h = i32::try_from(multi.scene.metrics().cell.height).expect("cell height");
     let mut single_glide_cells = 0usize;
     let mut multi_glide_cells = 0usize;
     let mut glide_frames = 0usize;
-    for _ in 0..5 {
-        single.hosted.advance_clock(Duration::from_millis(40));
-        multi.hosted.advance_clock(Duration::from_millis(40));
+    let mut saw_subcell = false;
+    for _ in 0..8 {
+        single.hosted.advance_clock(Duration::from_millis(24));
+        multi.hosted.advance_clock(Duration::from_millis(24));
         let s = single.step_frame();
         let m = multi.step_frame();
         if let (Some((_, sc)), Some((ms, mc))) = (s, m) {
@@ -367,14 +379,17 @@ fn restacking_toasts_glide_with_zero_cells_converted_and_match_pixels() {
             single_glide_cells += sc;
             multi_glide_cells += mc;
             glide_frames += 1;
-            assert_eq!(
-                single.pixels(),
-                multi.pixels(),
-                "gliding toast pixel parity at frame {glide_frames}"
-            );
+            let (_, oy, _) = multi.surface_motion(1).expect("toast surface");
+            if oy % cell_h != 0 {
+                saw_subcell = true;
+            }
         }
     }
-    assert!(glide_frames >= 2, "expected multiple glide frames");
+    assert!(glide_frames >= 3, "expected multiple glide frames");
+    assert!(
+        saw_subcell,
+        "expected sub-cell pixel origin during toast glide"
+    );
     assert!(
         single_glide_cells > 0,
         "single-surface must convert cells while toast glides"
@@ -382,6 +397,17 @@ fn restacking_toasts_glide_with_zero_cells_converted_and_match_pixels() {
     assert_eq!(
         multi_glide_cells, 0,
         "multi-surface toast glide should convert 0 cells across all {glide_frames} frames (single converted {single_glide_cells})"
+    );
+
+    // At rest after glide settles: pixel-for-pixel identical to single-surface.
+    single.hosted.advance_clock(Duration::from_millis(250));
+    multi.hosted.advance_clock(Duration::from_millis(250));
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "settled toast pixel parity"
     );
 }
 
@@ -554,4 +580,224 @@ fn solid_popover_splits_while_modal_animation_merges_with_pixel_parity() {
     let (m_cnt_mid, _) = multi.step_frame().expect("modal anim mid");
     assert_eq!(m_cnt_mid, 1, "PortalReveal mid-flight must merge");
     assert_eq!(single.pixels(), multi.pixels(), "modal anim mid parity");
+}
+
+// --- Host-composited opacity fade + sub-cell slide ---
+
+struct FadeSlideScenario;
+
+#[derive(Default)]
+struct FadeSlideState {
+    open: bool,
+}
+
+enum FadeSlideMsg {
+    Toggle,
+    Close,
+}
+
+impl Component for FadeSlideScenario {
+    type Message = FadeSlideMsg;
+    type Properties = ();
+    type State = FadeSlideState;
+
+    fn create_state(&self, (): &()) -> FadeSlideState {
+        FadeSlideState::default()
+    }
+
+    fn update(&mut self, msg: FadeSlideMsg, ctx: &mut Context<Self>) -> Update {
+        match msg {
+            FadeSlideMsg::Toggle => ctx.state.open = !ctx.state.open,
+            FadeSlideMsg::Close => ctx.state.open = false,
+        }
+        Update::render()
+    }
+
+    fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+        if key.code == KeyCode::Char('m') && key.mods == KeyMods::NONE {
+            ctx.link().send(FadeSlideMsg::Toggle);
+            return KeyUpdate::handled(Update::render());
+        }
+        KeyUpdate::unhandled(Update::none())
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Element {
+        let mut root = ZStack::new().child(
+            VStack::new()
+                .style(
+                    Style::new()
+                        .bg(Color::Rgb(18, 24, 34))
+                        .fg(Color::Rgb(210, 220, 232)),
+                )
+                .padding(1)
+                .gap(1)
+                .child(Text::new("Workspace beneath fading + sliding modal"))
+                .child(
+                    Frame::new()
+                        .title("Live content")
+                        .border(true)
+                        .padding(1)
+                        .child(Text::new(
+                            "Background code and status rows remain untouched.\n".repeat(16),
+                        )),
+                ),
+        );
+        if ctx.state.open {
+            let anim = VisibilityAnimation::new()
+                .enter(TransitionConfig {
+                    duration: Duration::from_millis(200),
+                    easing: Easing::Linear,
+                })
+                .exit(TransitionConfig {
+                    duration: Duration::from_millis(200),
+                    easing: Easing::Linear,
+                })
+                .slide(0.0, 0.5);
+            let modal: Element = Modal::new()
+                .title("Smooth Motion")
+                .width(Length::Px(46))
+                .padding(1)
+                .frame_style(Style::new().bg(Color::Rgb(32, 46, 68)).fg(Color::White))
+                .animation(anim)
+                .on_close(ctx.link().callback(|()| FadeSlideMsg::Close))
+                .child(Text::new(
+                    "Slides by physical pixels and fades on the GPU\nwith zero cell conversions per frame.",
+                ))
+                .into();
+            root = root.child(modal.key("smooth-motion-modal"));
+        }
+        root.into()
+    }
+}
+
+struct MotionSummary {
+    frames: usize,
+    single_cells: usize,
+    multi_cells: usize,
+    saw_subcell: bool,
+    saw_partial_opacity: bool,
+    mid_pixels: Option<Vec<u8>>,
+}
+
+fn step_overlay_motion<C: Component<Properties = ()>>(
+    single: &mut DrivenHost<C>,
+    multi: &mut DrivenHost<C>,
+    skip_first: bool,
+    capture_frame: Option<usize>,
+) -> MotionSummary {
+    let cell_h = i32::try_from(multi.scene.metrics().cell.height).expect("cell height");
+    let mut summary = MotionSummary {
+        frames: 0,
+        single_cells: 0,
+        multi_cells: 0,
+        saw_subcell: false,
+        saw_partial_opacity: false,
+        mid_pixels: None,
+    };
+    let mut skipped = !skip_first;
+    for _ in 0..8 {
+        single.hosted.advance_clock(Duration::from_millis(24));
+        multi.hosted.advance_clock(Duration::from_millis(24));
+        let s = single.step_frame();
+        let m = multi.step_frame();
+        if let (Some((_, sc)), Some((ms, mc))) = (s, m)
+            && ms == 2
+        {
+            let (_, oy, opacity) = multi.surface_motion(1).expect("overlay surface");
+            summary.saw_subcell |= oy % cell_h != 0;
+            summary.saw_partial_opacity |= opacity > 0.0 && opacity < 1.0;
+            if skipped {
+                summary.frames += 1;
+                summary.single_cells += sc;
+                summary.multi_cells += mc;
+                if capture_frame == Some(summary.frames) {
+                    summary.mid_pixels = Some(multi.pixels());
+                }
+            } else {
+                skipped = true;
+            }
+        }
+    }
+    summary
+}
+
+#[test]
+fn fading_and_sliding_modal_composites_on_gpu_with_zero_cells_converted() {
+    let mut single = DrivenHost::new(FadeSlideScenario, 100, 32, 1, true);
+    let mut multi = DrivenHost::new(FadeSlideScenario, 100, 32, 16, true);
+    single.step_frame();
+    multi.step_frame();
+    let base_pixels = multi.pixels();
+
+    single.hosted.dispatch(key(KeyCode::Char('m')));
+    multi.hosted.dispatch(key(KeyCode::Char('m')));
+    single.step_frame();
+    multi.step_frame();
+
+    let enter = step_overlay_motion(&mut single, &mut multi, true, Some(3));
+    assert!(
+        enter.saw_subcell,
+        "expected sub-cell origin during slide-in"
+    );
+    assert!(
+        enter.saw_partial_opacity,
+        "expected partial opacity during fade-in"
+    );
+    assert!(enter.frames >= 3);
+    assert!(enter.single_cells > 0);
+    assert_eq!(
+        enter.multi_cells, 0,
+        "sub-cell slide + opacity fade should convert 0 cells/frame (single converted {})",
+        enter.single_cells
+    );
+
+    // Settled open: 100% pixel parity with single-surface frame.
+    single.hosted.advance_clock(Duration::from_millis(250));
+    multi.hosted.advance_clock(Duration::from_millis(250));
+    single.step_frame();
+    let (ms, mc) = multi.step_frame().expect("settled open");
+    assert_eq!(ms, 2);
+    assert_eq!(mc, 0);
+    let open_pixels = multi.pixels();
+    assert_eq!(
+        single.pixels(),
+        open_pixels,
+        "settled open modal pixel parity"
+    );
+    let mid = enter.mid_pixels.expect("captured mid-fade pixels");
+    assert_ne!(
+        mid, base_pixels,
+        "mid-fade frame must show translucent modal"
+    );
+    assert_ne!(
+        mid, open_pixels,
+        "mid-fade frame must differ from opaque modal"
+    );
+
+    // Close modal: fades + slides out with 0 cells converted on every frame.
+    single.hosted.dispatch(key(KeyCode::Esc));
+    multi.hosted.dispatch(key(KeyCode::Esc));
+    single.step_frame();
+    multi.step_frame();
+
+    let exit = step_overlay_motion(&mut single, &mut multi, false, None);
+    assert!(exit.frames >= 3);
+    assert!(exit.single_cells > 0);
+    assert_eq!(
+        exit.multi_cells, 0,
+        "exit fade + slide should convert 0 cells/frame (single converted {})",
+        exit.single_cells
+    );
+
+    // Settled closed: exact base pixels restored.
+    single.hosted.advance_clock(Duration::from_millis(250));
+    multi.hosted.advance_clock(Duration::from_millis(250));
+    single.step_frame();
+    multi.step_frame();
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "settled closed pixel parity"
+    );
+    assert_eq!(multi.pixels(), base_pixels);
 }

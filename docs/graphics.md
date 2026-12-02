@@ -8,8 +8,9 @@ opacity, and images.
 
 Eligible overlays (command palettes, opaque modals, popovers, and solid-background toasts) are
 composited as separate surfaces above the base window up to the host's surface limit (16). Opening,
-updating, moving, or closing a separate overlay leaves the cells underneath untouched and converts
-only the overlay's changed rows. Overlays that read cells beneath them (backdrop dim/tint effects,
+updating, moving, fading, or closing a separate overlay leaves the cells underneath untouched;
+sliding or restacking overlays move at physical-pixel granularity and opacity fades composite on the
+GPU without re-converting cells. Overlays that read cells beneath them (backdrop dim/tint effects,
 translucent backgrounds, or custom backdrop-reading effects) merge with what is below so they draw
 identically to a single-surface frame.
 

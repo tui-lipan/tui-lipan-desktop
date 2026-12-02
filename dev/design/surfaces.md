@@ -26,7 +26,6 @@ Splitting obeys two rules:
    - A non-empty `backdrop` (`Style` dim, tint, or fill over the viewport).
    - A translucent surface background (`Paint::Alpha` with `alpha < 255`).
    - A custom visual effect whose `uses_backdrop()` returns `true` (e.g. `PortalReveal`).
-   - A partial `content_opacity < 1.0` (until host-composited opacity lands in the motion step).
    - `OverlayClearRestoreMode::PreserveBackgroundOnly` when any painted cell in the overlay's rect
      leaves `bg == Color::Reset` (which inherits the underlying cell's `bg` in one-surface mode).
    - `OverlayClearRestoreMode::PreserveForeground` when any non-clear cell leaves `fg` or `bg` as
@@ -61,11 +60,18 @@ always merges because an arbitrary callback can inspect any cell beneath it.
 Each split overlay paints into its own local grid sized to the overlay's layout rectangle `(w, h)`
 in surface-local coordinates `(0..w, 0..h)`:
 
-- `origin` is the overlay's painted top-left cell in frame pixels (`overlay_rect.x * cell.width`,
-  `overlay_rect.y * cell.height`). Sliding or restacking changes `origin` without moving local
-  cells.
-- `clip` is the intersection of the overlay's pixel rectangle with the viewport pixel rectangle.
-- `opacity` is `1.0` in part 1 (host-composited fades follow in the motion step).
+- `origin` is the overlay's painted top-left corner in physical frame pixels:
+  `(base_rect.x - content_rect.x) * cell.width + round(fractional_offset.x * cell.width)` (and
+  similarly for `y`). Sliding (`VisibilityAnimation::slide`) and restacking (`Animated` position
+  transitions) move `origin` at 1-pixel sub-cell granularity without changing local cells, snapping
+  back to exact cell alignment at rest.
+- `clip` is the pixel-level intersection of the overlay's pixel rectangle with the viewport pixel
+  rectangle, so entering and leaving edges clip smoothly by pixels.
+- `opacity` carries the overlay's `VisibilityAnimation` content opacity (`0.0..=1.0`). When
+  `0.0 < opacity < 1.0`, the desktop renderer draws the surface into an offscreen layer and
+  composites it at `opacity` on the GPU without re-converting cells. Invisible zero-opacity
+  overlays (`opacity <= EPSILON` with no custom effect) emit no surface and do not force overlays
+  below them to merge.
 
 **Transparency is separate from `Color::Reset`.** Default `Modal` and `CommandPalette` frames paint
 `frame_style.bg = Color::Reset` (`OverlayClearRestoreMode::Opaque`), which means the opaque frame
