@@ -37,6 +37,7 @@ pub const CAPTURE_DELAY_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS";
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(16);
 const LOSS_RECOVERY_DELAY: Duration = Duration::from_millis(50);
 const MAX_LOSS_RECOVERIES: u8 = 5;
+const DEFAULT_MAX_SURFACES: usize = 16;
 
 /// Errors returned by [`run`], [`run_with_props`], [`render_offscreen`], and
 /// [`render_offscreen_with_props`].
@@ -375,6 +376,7 @@ where
     );
     profile.color_scheme = options.color_scheme.map(to_host_color_scheme);
     profile.palette = Some(options.palette.to_host_colors());
+    profile.max_surfaces = DEFAULT_MAX_SURFACES;
 
     let mut hosted = HostedApp::new(app, component, props, profile, ())?;
     let size = PixelSize {
@@ -962,6 +964,7 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
             );
             profile.color_scheme = effective_scheme.map(to_host_color_scheme);
             profile.palette = Some(self.scene.palette().to_host_colors());
+            profile.max_surfaces = DEFAULT_MAX_SURFACES;
 
             let mut hosted = HostedApp::new(
                 init.app,

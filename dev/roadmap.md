@@ -26,7 +26,7 @@ milestone.
 | 7. rozi desktop | rozi | Not started | rozi docs |
 | 8. Accessibility | both | Done, waits for a tui-lipan release | `docs/accessibility.md` |
 | 9. Platforms and packaging | here, rozi | Not started | `docs/platforms.md` |
-| 10. Native motion | both | Not started | `docs/graphics.md` |
+| 10. Native motion | both | In progress | `docs/graphics.md` |
 
 2 and 3 may proceed in parallel after gate A. 5, 6 and 8 are independent of each other after gate B.
 7 needs 5 and 6.
@@ -147,8 +147,10 @@ run on X11, macOS or Windows.
 
 ## 10. Native motion
 
-- Surface splitting in tui-lipan, overlays first, then animated panes.
-- Pane motion and resize as surface motion; pixel scrolling in scroll views and panes.
+- Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces` and multi-surface
+  composition in desktop (`dev/design/surfaces.md`): done, unreleased.
+- Next: sub-cell surface motion and host-composited opacity fades; then animated panes, pane motion
+  and resize as surface motion, and pixel scrolling in scroll views and panes.
 - Multiple windows; translucency; rounded clips and shadows where they carry meaning.
 
 ## Not planned

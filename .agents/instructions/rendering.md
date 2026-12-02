@@ -28,6 +28,9 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 
 - Paint order within a surface: background, images below text, glyphs and decorations, images
   above text, cursor.
+- Transparency is carried by `CellRef::is_transparent()`, separate from `Color::Reset`. On surfaces
+  above surface `0`, transparent cells are skipped; painted `Color::Reset` cells resolve to
+  `frame_bg` on any surface. Design: [dev/design/surfaces.md](../../dev/design/surfaces.md).
 - Pixel content obeys clips and occlusion from the frame. Nothing drawn in pixels may cover a
   surface above it.
 - Blend in one documented color space. Match Ghostty's default unless a comparison says otherwise.

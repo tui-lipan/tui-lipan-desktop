@@ -48,8 +48,8 @@ pub struct FrameScene {
     images: Images,
     retained: Option<RetainedFrame>,
     focused: bool,
-    #[cfg(test)]
     last_converted_rows: usize,
+    last_converted_cells: usize,
 }
 
 impl FrameScene {
@@ -62,9 +62,19 @@ impl FrameScene {
             images: Images::default(),
             retained: None,
             focused: true,
-            #[cfg(test)]
             last_converted_rows: 0,
+            last_converted_cells: 0,
         }
+    }
+
+    /// Number of surface rows converted during the most recent [`Self::update`].
+    pub fn last_converted_rows(&self) -> usize {
+        self.last_converted_rows
+    }
+
+    /// Number of cells converted during the most recent [`Self::update`].
+    pub fn last_converted_cells(&self) -> usize {
+        self.last_converted_cells
     }
 
     pub fn metrics(&self) -> CellMetrics {
@@ -116,10 +126,8 @@ impl FrameScene {
     /// Converts `frame` into the retained [`Scene`] at `size`, updating only damaged rows where
     /// possible.
     pub fn update(&mut self, frame: &PresentationFrame<'_>, size: PixelSize) {
-        #[cfg(test)]
-        {
-            self.last_converted_rows = 0;
-        }
+        self.last_converted_rows = 0;
+        self.last_converted_cells = 0;
 
         let frame_bg = frame.background.map_or(self.palette.background, |color| {
             self.palette.resolve(color, self.palette.background, false)
@@ -156,10 +164,10 @@ impl FrameScene {
         for (index, host_surface) in frame.surfaces.iter().enumerate() {
             live_ids.insert(host_surface.id);
             let render_id = self.render_surface_id(host_surface.id);
-            let paint_reset_bg = index == 0;
+            let allow_transparency = index > 0;
             let prev = previous.remove(&render_id);
             let (mut surface, links) =
-                self.convert_surface(host_surface, render_id, frame_bg, paint_reset_bg, prev);
+                self.convert_surface(host_surface, render_id, frame_bg, allow_transparency, prev);
             if host_surface.images_changed || surface.damage == RenderDamage::Full {
                 surface.images = self.images.convert(host_surface.images);
             } else {
@@ -248,7 +256,7 @@ impl FrameScene {
         host: &HostSurface<'_>,
         id: RenderSurfaceId,
         frame_bg: [u8; 3],
-        paint_reset_bg: bool,
+        allow_transparency: bool,
         previous: Option<(RenderSurface, Vec<Vec<HyperlinkRun>>)>,
     ) -> (RenderSurface, Vec<Vec<HyperlinkRun>>) {
         let columns = host.cells.width();
@@ -292,13 +300,11 @@ impl FrameScene {
                     host.cells.row(y),
                     &self.palette,
                     frame_bg,
-                    paint_reset_bg,
+                    allow_transparency,
                     &mut self.fonts,
                 );
-                #[cfg(test)]
-                {
-                    self.last_converted_rows += 1;
-                }
+                self.last_converted_rows += 1;
+                self.last_converted_cells += usize::from(columns);
                 prev_surface.rows[usize::from(y)] = row;
                 prev_links[usize::from(y)] = links;
             }
@@ -321,13 +327,11 @@ impl FrameScene {
                 host.cells.row(y),
                 &self.palette,
                 frame_bg,
-                paint_reset_bg,
+                allow_transparency,
                 &mut self.fonts,
             );
-            #[cfg(test)]
-            {
-                self.last_converted_rows += 1;
-            }
+            self.last_converted_rows += 1;
+            self.last_converted_cells += usize::from(columns);
             rows.push(row);
             links.push(row_links);
         }
@@ -550,7 +554,7 @@ fn convert_row(
     cells: CellRow<'_>,
     palette: &Palette,
     frame_bg: [u8; 3],
-    paint_reset_bg: bool,
+    allow_transparency: bool,
     fonts: &mut Fonts,
 ) -> (Row, Vec<HyperlinkRun>) {
     let mut row = Row::default();
@@ -566,15 +570,18 @@ fn convert_row(
         if cell.is_continuation() {
             continue;
         }
+        if allow_transparency && cell.is_transparent() {
+            run.flush(fonts, &mut placed, &mut row);
+            run.style = None;
+            continue;
+        }
         let width_u16 = cell.width().max(1);
         let width = u8::try_from(width_u16).unwrap_or(u8::MAX);
         let columns = current_col..current_col.saturating_add(width_u16);
         let mods = cell.modifiers();
         let colors = palette.cell_ref(cell, frame_bg);
 
-        if paint_reset_bg || mods.reverse || cell.bg() != Color::Reset {
-            add_background(&mut row, columns.clone(), Rgba(colors.bg));
-        }
+        add_background(&mut row, columns.clone(), Rgba(colors.bg));
         if let Some(link) = cell.hyperlink() {
             add_hyperlink(&mut hyperlinks, columns.clone(), link);
         }
