@@ -24,7 +24,7 @@ milestone.
 | 5. Images | both | In progress | `docs/graphics.md` |
 | 6. Keyboard and IME | both | In progress | `docs/input.md` |
 | 7. rozi desktop | rozi | Not started | rozi docs |
-| 8. Accessibility | both | In progress | `docs/accessibility.md` |
+| 8. Accessibility | both | Done, waits for a tui-lipan release | `docs/accessibility.md` |
 | 9. Platforms and packaging | here, rozi | Not started | `docs/platforms.md` |
 | 10. Native motion | both | Not started | `docs/graphics.md` |
 
@@ -116,9 +116,24 @@ Open:
 
 ## 8. Accessibility
 
-AccessKit from `SemanticTree`: roles, names, values, focus, actions, live regions. Panes expose text,
-cursor and selection. Gaps in semantics are fixed in tui-lipan. AccessKit's Linux adapter brings
-zbus crates that carry unmaintained advisories; re-check them before adding it.
+- AccessKit (`accesskit 0.25.2` / `accesskit_winit 0.34.2`) built incrementally from tui-lipan's
+  `SemanticTree` (`HostedApp::semantics()`), with zero per-frame or idle work while inactive.
+- Roles, names, descriptions, values, numeric ranges, checked/selected/expanded/disabled/read-only/
+  invalid/busy/modal states, focus, live regions (`SemanticLive`), and multi-line text with caret
+  and selection for `Input` (masked/sensitive-safe), `TextArea`, and `Terminal` panes.
+- Semantic gaps fixed upstream in tui-lipan (`Hyperlink`, `Spinner`, `ProgressBar`, `Slider`,
+  `TextArea`, `BigText`, `Table` headers, `Tabs` / `DraggableTabBar` bounds, `Terminal` viewport
+  text/cursor/selection); assistive actions route back as `HostEvent::SemanticAction`.
+- Verified with `accesskit_consumer` snapshot/action tests across gallery archetypes (`forms`,
+  `list`, `table`, `tabs`, `terminal`) and live isolated Linux AT-SPI (`at-spi-bus-launcher`,
+  `at-spi2-registryd`, `gi.repository.Atspi`).
+
+Open:
+
+- A release of `tui-lipan` with the enriched `SemanticTree`, `HostedApp::semantics()`, and
+  `HostEvent::SemanticAction`.
+- Live screen reader testing with Orca (not installed on the dev machine), macOS VoiceOver, and
+  Windows Narrator/NVDA (milestone 9).
 
 ## 9. Platforms and packaging
 

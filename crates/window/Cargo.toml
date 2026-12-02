@@ -8,11 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+accesskit.workspace = true
+accesskit_winit.workspace = true
 arboard.workspace = true
 png.workspace = true
 tui-lipan.workspace = true
 winit.workspace = true
 thiserror.workspace = true
+unicode-width.workspace = true
 
 serde = { workspace = true, optional = true }
 
@@ -21,6 +24,7 @@ serde = { workspace = true, optional = true }
 key-fixtures = ["dep:serde", "winit/serde"]
 
 [dev-dependencies]
+accesskit_consumer.workspace = true
 serde_json.workspace = true
 # The key recorder shows a plain frame, which a Wayland compositor needs to map and focus it.
 softbuffer = { version = "0.4.6", default-features = false, features = ["wayland", "x11"] }
@@ -46,6 +50,7 @@ objc2-user-notifications.workspace = true
 [target.'cfg(windows)'.dependencies]
 open.workspace = true
 windows.workspace = true
+
 
 [lints]
 workspace = true
