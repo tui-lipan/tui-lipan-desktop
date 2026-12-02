@@ -1,11 +1,12 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use thiserror::Error;
 use tui_lipan::PointerShape;
 use tui_lipan::automation::SemanticTree;
-use tui_lipan::host::{ActivationOutcome, ActivationToken, Reply};
+use tui_lipan::host::{ActivationOutcome, ActivationToken, HostWindowId, Reply};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
@@ -14,7 +15,7 @@ use crate::accessibility::AccessibilityAdapter;
 use crate::activation::Activation;
 use crate::clipboard::ClipboardService;
 use crate::drag_drop::{DragDropSupport, detect_support};
-use crate::host::Viewport;
+use crate::host::{Viewport, WindowOptions};
 use crate::notification::NotificationService;
 use crate::url::UrlOpener;
 
@@ -201,7 +202,43 @@ impl WindowServiceState {
     }
 }
 
-/// Event-loop-thread services tied to the active native window.
+#[derive(Debug)]
+pub(crate) enum WindowCommand {
+    Open {
+        id: HostWindowId,
+        options: WindowOptions,
+    },
+    Focus(HostWindowId),
+    Close(HostWindowId),
+}
+
+pub(crate) struct WindowCommands {
+    next_id: AtomicU64,
+    pending: Vec<WindowCommand>,
+}
+
+impl WindowCommands {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn alloc_id(&self) -> HostWindowId {
+        HostWindowId(self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn drain(&mut self) -> Vec<WindowCommand> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// Event-loop-thread services tied to an active native window.
 pub struct WindowServices<'a> {
     window: &'a Arc<Window>,
     state: &'a mut WindowServiceState,
@@ -209,6 +246,7 @@ pub struct WindowServices<'a> {
     clipboard: &'a Arc<ClipboardService>,
     urls: &'a UrlOpener,
     notifications: &'a NotificationService,
+    commands: &'a mut WindowCommands,
     viewport: Viewport,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -222,6 +260,7 @@ impl<'a> WindowServices<'a> {
         clipboard: &'a Arc<ClipboardService>,
         urls: &'a UrlOpener,
         notifications: &'a NotificationService,
+        commands: &'a mut WindowCommands,
         viewport: Viewport,
     ) -> Self {
         Self {
@@ -231,9 +270,29 @@ impl<'a> WindowServices<'a> {
             clipboard,
             urls,
             notifications,
+            commands,
             viewport,
             _not_send_sync: PhantomData,
         }
+    }
+
+    /// Queues creation of a new native OS window and returns its assigned [`HostWindowId`].
+    pub fn open_window(&mut self, options: WindowOptions) -> HostWindowId {
+        let id = self.commands.alloc_id();
+        self.commands
+            .pending
+            .push(WindowCommand::Open { id, options });
+        id
+    }
+
+    /// Requests that the compositor focus an existing window.
+    pub fn focus_window(&mut self, id: HostWindowId) {
+        self.commands.pending.push(WindowCommand::Focus(id));
+    }
+
+    /// Requests that an existing window be closed.
+    pub fn close_window(&mut self, id: HostWindowId) {
+        self.commands.pending.push(WindowCommand::Close(id));
     }
 
     /// Whether an assistive technology has activated accessibility for this window.

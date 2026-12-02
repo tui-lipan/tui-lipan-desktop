@@ -1,7 +1,10 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,10 +12,13 @@ use thiserror::Error;
 use tui_lipan::App;
 use tui_lipan::core::component::Component;
 use tui_lipan::host::{
-    HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
+    BoxedHostedApp, HostEvent, HostProfile, HostServices, HostWindowId, HostedApp,
+    PixelSize as HostPixelSize, PresentOutcome, Reply, ServiceError as HostServiceError, Wait,
+    WindowRequest, WindowSizeHint,
 };
 use tui_lipan_desktop_render::{
-    AdapterChoice, Outcome, RenderError, Renderer, Scene, Skip, Warmup, WarmupStatus,
+    AdapterChoice, GpuContext, Outcome, RenderError, Renderer, Scene, Skip, Warmup, WarmupStatus,
+    WindowTarget,
 };
 use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
 use tui_lipan_desktop_window::{
@@ -23,7 +29,7 @@ use tui_lipan_desktop_window::{
 use crate::input::{InputAdapter, grid_for_pixels, host_resize};
 use crate::palette::Palette;
 use crate::scene::FrameScene;
-use crate::services::{ServiceBridge, to_host_color_scheme};
+use crate::services::{ServiceBridge, WindowOp, to_host_color_scheme};
 
 /// Environment variable read by [`CaptureOptions::from_env`] for the output PNG path.
 pub const CAPTURE_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE";
@@ -328,24 +334,10 @@ where
     // with font loading and window setup and never stalls the native event loop.
     let gpu_warmup = Warmup::start();
     let initial_scale = ScaleFactor(1.0);
-    let fonts = build_fonts(&options.font, initial_scale, options.strict_fonts)?;
-    let (logical_size, cell_size_target) = match options.size {
-        WindowSize::Logical { width, height } => ([width.max(1.0), height.max(1.0)], None),
-        WindowSize::Cells { columns, rows } => {
-            let cols = columns.max(1);
-            let rows = rows.max(1);
-            let cell = fonts.metrics().cell;
-            (
-                [
-                    f64::from(u32::from(cols).saturating_mul(cell.width)),
-                    f64::from(u32::from(rows).saturating_mul(cell.height)),
-                ],
-                Some([cols, rows]),
-            )
-        }
-    };
+    let mut fonts = FontPool::new(options.font.clone(), options.strict_fonts);
+    let initial_cell = fonts.get_mut(initial_scale)?.metrics().cell;
+    let (logical_size, cell_size_target) = resolve_window_size(options.size, initial_cell);
 
-    let initial_palette = options.palette.resolve(options.theme);
     let metrics = MetricsLog::new(options.metrics.clone(), started_at);
     let background_opacity = if options.background_opacity.is_finite() {
         options.background_opacity.clamp(0.0, 1.0)
@@ -360,34 +352,30 @@ where
         theme: options.theme,
         transparent: background_opacity < 1.0,
     };
-    let mut scene = FrameScene::new(fonts, initial_palette);
-    scene.set_background_opacity(background_opacity);
-    let desktop_app = DesktopApp {
-        pending_init: Some(PendingInit {
-            app,
-            component,
-            props,
+
+    let initial_mount = InitialMount {
+        build: Box::new(move |profile, services| {
+            HostedApp::new(app, component, props, profile, services).map(BoxedHostedApp::from)
         }),
-        hosted: None,
-        bridge: None,
-        scene,
-        scale: initial_scale,
-        grid: [0, 0],
-        cell_pixels: [0, 0],
         initial_logical_size: logical_size,
         cell_size_target,
-        last_requested_size: None,
-        surface: SurfaceState::Suspended,
+    };
+
+    let desktop_app = DesktopApp {
+        initial_mount: Some(initial_mount),
+        pending_mounts: HashMap::new(),
+        windows: HashMap::new(),
+        live_windows: Rc::new(RefCell::new(HashSet::new())),
+        fonts,
+        shared_gpu: SharedGpuState::default(),
         gpu_warmup,
-        presentation: PresentationDriver::default(),
-        input: InputAdapter::default(),
         options,
+        background_opacity,
         system_color_scheme: None,
         capture_done: false,
         capture_deadline: None,
         capture_exit_pending: false,
         metrics,
-        pending_key_at: None,
     };
 
     window::run(window_options, desktop_app).map_err(|err| match err {
@@ -423,7 +411,7 @@ where
     C::Properties: 'static,
 {
     let _gpu_warmup = Warmup::start();
-    let fonts = build_fonts(&options.font, options.scale, options.strict_fonts)?;
+    let mut fonts = build_fonts(&options.font, options.scale, options.strict_fonts)?;
     let cell = fonts.metrics().cell;
     let columns = options.columns.max(1);
     let rows = options.rows.max(1);
@@ -444,7 +432,7 @@ where
         width: u32::from(columns).saturating_mul(cell.width),
         height: u32::from(rows).saturating_mul(cell.height),
     };
-    let mut frame_scene = FrameScene::new(fonts, options.palette);
+    let mut frame_scene = FrameScene::new(options.palette);
     frame_scene.set_background_opacity(options.background_opacity);
 
     for _ in 0..8 {
@@ -452,7 +440,7 @@ where
             Wait::Now => {
                 if let Some(frame) = hosted.frame()? {
                     let generation = frame.generation;
-                    frame_scene.update(&frame, size);
+                    frame_scene.update(&mut fonts, &frame, size);
                     drop(frame);
                     hosted.presented(generation, PresentOutcome::Presented);
                     break;
@@ -462,9 +450,9 @@ where
         }
     }
 
-    let (scene, fonts) = frame_scene.rendering().ok_or(RenderError::NothingDrawn)?;
+    let scene = frame_scene.scene().ok_or(RenderError::NothingDrawn)?;
     let mut renderer = Renderer::offscreen(AdapterChoice::System)?;
-    renderer.render(scene, fonts, || {})?;
+    renderer.render(scene, &mut fonts, || {})?;
     let pixels = renderer.pixels()?;
     pixels
         .to_png()
@@ -481,6 +469,51 @@ fn build_fonts(
         return Err(DesktopError::MissingFontFamily(family.clone()));
     }
     Ok(fonts)
+}
+
+fn resolve_window_size(size: WindowSize, cell: PixelSize) -> ([f64; 2], Option<[u16; 2]>) {
+    match size {
+        WindowSize::Logical { width, height } => ([width.max(1.0), height.max(1.0)], None),
+        WindowSize::Cells { columns, rows } => {
+            let cols = columns.max(1);
+            let rows = rows.max(1);
+            (
+                [
+                    f64::from(u32::from(cols).saturating_mul(cell.width)),
+                    f64::from(u32::from(rows).saturating_mul(cell.height)),
+                ],
+                Some([cols, rows]),
+            )
+        }
+    }
+}
+
+/// Shares one [`Fonts`] instance per display scale across all open windows so windows at the same
+/// scale produce identical glyph keys and hit the single shared GPU glyph atlas.
+struct FontPool {
+    config: FontConfig,
+    strict: bool,
+    by_scale: HashMap<u64, Fonts>,
+}
+
+impl FontPool {
+    fn new(config: FontConfig, strict: bool) -> Self {
+        Self {
+            config,
+            strict,
+            by_scale: HashMap::new(),
+        }
+    }
+
+    fn get_mut(&mut self, scale: ScaleFactor) -> Result<&mut Fonts, DesktopError> {
+        let key = scale.0.to_bits();
+        match self.by_scale.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                Ok(entry.insert(build_fonts(&self.config, scale, self.strict)?))
+            }
+        }
+    }
 }
 
 /// Abstract GPU presentation target so the presentation state machine can be unit-tested without
@@ -505,7 +538,7 @@ enum PresentationStep {
 }
 
 /// Manages frame pulling, truthful `PresentOutcome` reporting, occlusion recovery, and GPU loss
-/// recovery between [`HostedApp`], [`FrameScene`], and a [`RenderTarget`].
+/// recovery between [`BoxedHostedApp`], [`FrameScene`], and a [`RenderTarget`].
 #[derive(Debug, Default)]
 struct PresentationDriver {
     /// `HostedApp::advance` returned `Wait::Now`.
@@ -527,24 +560,21 @@ impl PresentationDriver {
         self.frame_ready = ready;
     }
 
-    fn on_suspend<C: Component>(
-        &mut self,
-        hosted: Option<&mut HostedApp<C>>,
-        scene: &mut FrameScene,
-    ) {
+    fn on_suspend(&mut self, hosted: &mut BoxedHostedApp, scene: &mut FrameScene) {
         scene.mark_full_damage();
         self.frame_ready = false;
         self.lost_repaint_pending = true;
-        if let (Some(hosted), Some(gen_id)) = (hosted, self.last_handed_gen) {
+        if let Some(gen_id) = self.last_handed_gen {
             hosted.presented(gen_id, PresentOutcome::Lost);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw<C: Component, T: RenderTarget>(
+    fn draw<T: RenderTarget>(
         &mut self,
-        hosted: &mut HostedApp<C>,
+        hosted: &mut BoxedHostedApp,
         scene: &mut FrameScene,
+        fonts: &mut Fonts,
         target: &mut T,
         size: PixelSize,
         exposed: bool,
@@ -560,7 +590,7 @@ impl PresentationDriver {
             let generation = if let Some(frame) = frame_opt {
                 let gen_id = frame.generation;
                 self.last_handed_gen = Some(gen_id);
-                scene.update(&frame, size);
+                scene.update(fonts, &frame, size);
                 Some(gen_id)
             } else {
                 None
@@ -571,6 +601,7 @@ impl PresentationDriver {
                 return self.present_fresh(
                     hosted,
                     scene,
+                    fonts,
                     target,
                     gen_id,
                     force_repaint,
@@ -584,19 +615,21 @@ impl PresentationDriver {
             if !force_repaint {
                 return Ok(PresentationStep::NoPresent(DrawStatus::Continue));
             }
-            return self.present_retained(hosted, scene, target, true, before_present);
+            return self.present_retained(hosted, scene, fonts, target, true, before_present);
         }
 
         if !force_repaint {
             return Ok(PresentationStep::NoPresent(DrawStatus::Complete));
         }
-        self.present_retained(hosted, scene, target, false, before_present)
+        self.present_retained(hosted, scene, fonts, target, false, before_present)
     }
 
-    fn present_fresh<C: Component, T: RenderTarget>(
+    #[allow(clippy::too_many_arguments)]
+    fn present_fresh<T: RenderTarget>(
         &mut self,
-        hosted: &mut HostedApp<C>,
+        hosted: &mut BoxedHostedApp,
         scene: &mut FrameScene,
+        fonts: &mut Fonts,
         target: &mut T,
         gen_id: u64,
         force_repaint: bool,
@@ -606,7 +639,7 @@ impl PresentationDriver {
             target.expose()?;
         }
         let render_result = {
-            let (rendered_scene, fonts) = scene.rendering().ok_or(RenderError::NothingDrawn)?;
+            let rendered_scene = scene.scene().ok_or(RenderError::NothingDrawn)?;
             target.render(rendered_scene, fonts, before_present)
         };
         match render_result {
@@ -652,10 +685,11 @@ impl PresentationDriver {
         }
     }
 
-    fn present_retained<C: Component, T: RenderTarget>(
+    fn present_retained<T: RenderTarget>(
         &mut self,
-        hosted: &mut HostedApp<C>,
+        hosted: &mut BoxedHostedApp,
         scene: &mut FrameScene,
+        fonts: &mut Fonts,
         target: &mut T,
         continue_after: bool,
         before_present: impl FnOnce(),
@@ -677,7 +711,7 @@ impl PresentationDriver {
             };
         }
         let render_result = {
-            let (rendered_scene, fonts) = scene.rendering().ok_or(RenderError::NothingDrawn)?;
+            let rendered_scene = scene.scene().ok_or(RenderError::NothingDrawn)?;
             target.render(rendered_scene, fonts, before_present)
         };
         match render_result {
@@ -709,9 +743,9 @@ impl PresentationDriver {
         }
     }
 
-    fn handle_loss<C: Component, T: RenderTarget>(
+    fn handle_loss<T: RenderTarget>(
         &mut self,
-        hosted: &mut HostedApp<C>,
+        hosted: &mut BoxedHostedApp,
         scene: &mut FrameScene,
         target: &mut T,
         err: RenderError,
@@ -732,53 +766,81 @@ impl PresentationDriver {
     }
 }
 
-struct PendingInit<C: Component> {
-    app: App,
-    component: C,
-    props: C::Properties,
+#[derive(Default)]
+struct SharedGpuState {
+    context: Option<GpuContext>,
+    logged_adapter: bool,
 }
 
-enum SurfaceState {
-    Suspended,
-    Unconfigured(SurfaceTarget),
-    Configured {
-        target: SurfaceTarget,
-        renderer: Box<Renderer>,
-    },
-}
-
-impl SurfaceState {
-    fn renderer(&mut self) -> Result<&mut Renderer, DesktopError> {
-        if let Self::Unconfigured(target) = self {
-            let renderer = Box::new(Renderer::for_window(target.clone(), AdapterChoice::System)?);
-            if let Some(adapter) = renderer.adapter() {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "tui-lipan-desktop: {} adapter {:?} (driver {:?}, software {})",
-                    adapter.backend,
-                    adapter.name,
-                    adapter.driver,
-                    adapter.software
-                );
-            }
-            *self = Self::Configured {
-                target: target.clone(),
-                renderer,
+impl SharedGpuState {
+    fn ensure_target(&mut self, surface: &mut WindowSurfaceState) -> Result<(), DesktopError> {
+        if let WindowSurfaceState::Unconfigured(handle) = surface {
+            let window_target = if let Some(context) = &mut self.context {
+                context.create_window_target(handle.clone())?
+            } else {
+                let (context, target) =
+                    GpuContext::for_window(handle.clone(), AdapterChoice::System)?;
+                if !self.logged_adapter
+                    && let Some(adapter) = context.adapter()
+                {
+                    self.logged_adapter = true;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "tui-lipan-desktop: {} adapter {:?} (driver {:?}, software {})",
+                        adapter.backend,
+                        adapter.name,
+                        adapter.driver,
+                        adapter.software
+                    );
+                }
+                self.context = Some(context);
+                target
+            };
+            *surface = WindowSurfaceState::Configured {
+                handle: handle.clone(),
+                target: Box::new(window_target),
             };
         }
-        match self {
-            Self::Configured { renderer, .. } => Ok(renderer),
-            Self::Suspended | Self::Unconfigured(_) => Err(DesktopError::Render(
-                RenderError::Surface(String::from("window surface is unavailable")),
-            )),
+        Ok(())
+    }
+
+    fn release_surface(&mut self, surface: WindowSurfaceState) {
+        if let WindowSurfaceState::Configured { target, .. } = surface
+            && let Some(context) = &mut self.context
+        {
+            context.release_target(*target);
         }
     }
 }
 
-impl RenderTarget for SurfaceState {
+enum WindowSurfaceState {
+    Suspended,
+    Unconfigured(SurfaceTarget),
+    Configured {
+        handle: SurfaceTarget,
+        target: Box<WindowTarget>,
+    },
+}
+
+struct SharedWindowTarget<'a> {
+    shared: &'a mut SharedGpuState,
+    surface: &'a mut WindowSurfaceState,
+}
+
+impl RenderTarget for SharedWindowTarget<'_> {
     fn expose(&mut self) -> Result<(), DesktopError> {
-        self.renderer()?.expose();
-        Ok(())
+        self.shared.ensure_target(self.surface)?;
+        match self.surface {
+            WindowSurfaceState::Configured { target, .. } => {
+                target.expose();
+                Ok(())
+            }
+            WindowSurfaceState::Suspended | WindowSurfaceState::Unconfigured(_) => {
+                Err(DesktopError::Render(RenderError::Surface(String::from(
+                    "window surface is unavailable",
+                ))))
+            }
+        }
     }
 
     fn render(
@@ -787,26 +849,57 @@ impl RenderTarget for SurfaceState {
         fonts: &mut Fonts,
         before_present: impl FnOnce(),
     ) -> Result<Outcome, RenderError> {
-        let renderer = match self.renderer() {
-            Ok(renderer) => renderer,
-            Err(DesktopError::Render(err)) => return Err(err),
-            Err(err) => return Err(RenderError::Surface(err.to_string())),
+        if let Err(err) = self.shared.ensure_target(self.surface) {
+            return match err {
+                DesktopError::Render(err) => Err(err),
+                other => Err(RenderError::Surface(other.to_string())),
+            };
+        }
+        let Some(context) = &mut self.shared.context else {
+            return Err(RenderError::Surface(String::from(
+                "shared GPU context is unavailable",
+            )));
         };
-        renderer.render(scene, fonts, before_present)
+        let WindowSurfaceState::Configured { target, .. } = self.surface else {
+            return Err(RenderError::Surface(String::from(
+                "window surface is unavailable",
+            )));
+        };
+        target.render(context, scene, fonts, before_present)
     }
 
     fn reset_after_loss(&mut self) {
-        if let Self::Configured { target, .. } = self {
-            let target = target.clone();
-            *self = Self::Unconfigured(target);
+        let prev = std::mem::replace(self.surface, WindowSurfaceState::Suspended);
+        if let WindowSurfaceState::Configured { handle, target } = prev {
+            if let Some(context) = &mut self.shared.context {
+                context.release_target(*target);
+            }
+            *self.surface = WindowSurfaceState::Unconfigured(handle);
+        } else {
+            *self.surface = prev;
         }
     }
 }
 
-struct DesktopApp<C: Component> {
-    pending_init: Option<PendingInit<C>>,
-    hosted: Option<HostedApp<C>>,
-    bridge: Option<ServiceBridge>,
+type InitialBuilder =
+    Box<dyn FnOnce(HostProfile, Box<dyn HostServices>) -> Result<BoxedHostedApp, tui_lipan::Error>>;
+
+struct InitialMount {
+    build: InitialBuilder,
+    initial_logical_size: [f64; 2],
+    cell_size_target: Option<[u16; 2]>,
+}
+
+struct PendingMount {
+    request: WindowRequest,
+    reply: Reply<HostWindowId>,
+    initial_logical_size: [f64; 2],
+    cell_size_target: Option<[u16; 2]>,
+}
+
+struct WindowEntry {
+    hosted: BoxedHostedApp,
+    bridge: ServiceBridge,
     scene: FrameScene,
     scale: ScaleFactor,
     grid: [u16; 2],
@@ -816,47 +909,24 @@ struct DesktopApp<C: Component> {
     /// resizes the window.
     cell_size_target: Option<[u16; 2]>,
     last_requested_size: Option<[u32; 2]>,
-    surface: SurfaceState,
-    gpu_warmup: Warmup,
+    surface: WindowSurfaceState,
     presentation: PresentationDriver,
     input: InputAdapter,
-    options: DesktopOptions,
-    system_color_scheme: Option<ColorScheme>,
-    capture_done: bool,
-    capture_deadline: Option<Instant>,
-    capture_exit_pending: bool,
-    metrics: MetricsLog,
     pending_key_at: Option<Instant>,
+    is_primary: bool,
 }
 
-impl<C: Component + 'static> DesktopApp<C> {
-    fn sync_accessibility(
-        hosted: &HostedApp<C>,
-        window: &mut WindowServices<'_>,
-        cell_pixels: [u32; 2],
-        frame_pulled: bool,
-    ) {
-        if window.accessibility_active()
-            && (frame_pulled || window.accessibility_needs_initial_tree())
-        {
-            window.update_accessibility(&hosted.semantics(), cell_pixels);
-        }
-    }
-
-    fn effective_color_scheme(&self) -> Option<ColorScheme> {
-        self.options.theme.or(self.system_color_scheme)
-    }
-
+impl WindowEntry {
     fn maybe_request_initial_cell_size(
         &mut self,
         viewport: Viewport,
+        cell: PixelSize,
         scale_changed: bool,
         window: &mut WindowServices<'_>,
     ) {
         let Some([cols, rows]) = self.cell_size_target else {
             return;
         };
-        let cell = self.scene.metrics().cell;
         let desired = [
             u32::from(cols).saturating_mul(cell.width),
             u32::from(rows).saturating_mul(cell.height),
@@ -884,65 +954,158 @@ impl<C: Component + 'static> DesktopApp<C> {
         }
     }
 
+    fn sync_accessibility(
+        hosted: &BoxedHostedApp,
+        window: &mut WindowServices<'_>,
+        cell_pixels: [u32; 2],
+        frame_pulled: bool,
+    ) {
+        if window.accessibility_active()
+            && (frame_pulled || window.accessibility_needs_initial_tree())
+        {
+            window.update_accessibility(&hosted.semantics(), cell_pixels);
+        }
+    }
+}
+
+struct DesktopApp {
+    initial_mount: Option<InitialMount>,
+    pending_mounts: HashMap<HostWindowId, PendingMount>,
+    windows: HashMap<HostWindowId, WindowEntry>,
+    live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
+    fonts: FontPool,
+    shared_gpu: SharedGpuState,
+    gpu_warmup: Warmup,
+    options: DesktopOptions,
+    background_opacity: f32,
+    system_color_scheme: Option<ColorScheme>,
+    capture_done: bool,
+    capture_deadline: Option<Instant>,
+    capture_exit_pending: bool,
+    metrics: MetricsLog,
+}
+
+impl DesktopApp {
+    fn effective_color_scheme(&self) -> Option<ColorScheme> {
+        self.options.theme.or(self.system_color_scheme)
+    }
+
+    fn execute_window_ops(
+        &mut self,
+        ops: Vec<WindowOp>,
+        window: &mut WindowServices<'_>,
+    ) -> Result<(), DesktopError> {
+        for op in ops {
+            match op {
+                WindowOp::Open { request, reply } => {
+                    let cell = self.fonts.get_mut(ScaleFactor(1.0))?.metrics().cell;
+                    let size_spec = match request.size {
+                        Some(WindowSizeHint::Cells { columns, rows }) => {
+                            WindowSize::Cells { columns, rows }
+                        }
+                        Some(WindowSizeHint::Logical { width, height }) => {
+                            WindowSize::Logical { width, height }
+                        }
+                        None => self.options.size,
+                    };
+                    let (logical_size, cell_size_target) = resolve_window_size(size_spec, cell);
+                    let win_opts = WindowOptions {
+                        activation_token: None,
+                        app_id: self.options.app_id.clone(),
+                        title: request
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| self.options.title.clone()),
+                        logical_size,
+                        theme: self.options.theme,
+                        transparent: self.background_opacity < 1.0,
+                    };
+                    let new_id = window.open_window(win_opts);
+                    self.pending_mounts.insert(
+                        new_id,
+                        PendingMount {
+                            request,
+                            reply,
+                            initial_logical_size: logical_size,
+                            cell_size_target,
+                        },
+                    );
+                }
+                WindowOp::Focus(id) => window.focus_window(id),
+                WindowOp::Close(id) => window.close_window(id),
+            }
+        }
+        Ok(())
+    }
+
     fn sync_viewport(
         &mut self,
+        id: HostWindowId,
         viewport: Viewport,
         window: &mut WindowServices<'_>,
     ) -> Result<(), DesktopError> {
         let scale = ScaleFactor(viewport.scale);
-        let scale_changed = self.scale != scale;
+        let cell = self.fonts.get_mut(scale)?.metrics().cell;
+        let Some(entry) = self.windows.get_mut(&id) else {
+            return Ok(());
+        };
+        let scale_changed = entry.scale != scale;
         if scale_changed {
-            self.scene.set_scale(scale)?;
-            self.scale = scale;
+            entry.scale = scale;
+            entry.scene.invalidate();
         }
-        self.maybe_request_initial_cell_size(viewport, scale_changed, window);
-        let cell = self.scene.metrics().cell;
+        entry.maybe_request_initial_cell_size(viewport, cell, scale_changed, window);
         let cell_pixels = [cell.width, cell.height];
         let grid = grid_for_pixels(viewport.physical_size, cell_pixels);
-        if grid != self.grid || cell_pixels != self.cell_pixels {
-            self.grid = grid;
-            self.cell_pixels = cell_pixels;
-            if let Some(capture) = &self.options.capture
+        if grid != entry.grid || cell_pixels != entry.cell_pixels {
+            entry.grid = grid;
+            entry.cell_pixels = cell_pixels;
+            if entry.is_primary
+                && let Some(capture) = &self.options.capture
                 && !self.capture_done
                 && !capture.delay.is_zero()
                 && self.capture_deadline.is_some()
             {
                 self.capture_deadline = Some(Instant::now() + capture.delay);
             }
-            if let Some(hosted) = &mut self.hosted {
-                hosted.dispatch(HostEvent::Resize(host_resize(grid, cell_pixels)));
-            }
+            entry
+                .hosted
+                .dispatch(HostEvent::Resize(host_resize(grid, cell_pixels)));
         }
         Ok(())
     }
 
-    fn handle_color_scheme_change(&mut self, system_scheme: Option<ColorScheme>) {
+    fn handle_color_scheme_change(&mut self, id: HostWindowId, system_scheme: Option<ColorScheme>) {
         self.system_color_scheme = system_scheme;
         let effective = self.effective_color_scheme();
-        if let Some(bridge) = &self.bridge {
-            bridge.set_color_scheme(effective);
-        }
-        if let (Some(hosted), Some(scheme)) = (&mut self.hosted, effective) {
-            hosted.dispatch(HostEvent::ColorScheme(to_host_color_scheme(scheme)));
-        }
         let next_palette = self.options.palette.resolve(effective);
-        if self.scene.set_palette(next_palette) {
-            if let Some(bridge) = &self.bridge {
-                bridge.set_palette(self.scene.palette());
-            }
-            if let Some(hosted) = &mut self.hosted {
-                hosted.dispatch(HostEvent::Palette(self.scene.palette().to_host_colors()));
-            }
+        let Some(entry) = self.windows.get_mut(&id) else {
+            return;
+        };
+        entry.bridge.set_color_scheme(effective);
+        if let Some(scheme) = effective {
+            entry
+                .hosted
+                .dispatch(HostEvent::ColorScheme(to_host_color_scheme(scheme)));
+        }
+        if entry.scene.set_palette(next_palette) {
+            entry.bridge.set_palette(entry.scene.palette());
+            entry
+                .hosted
+                .dispatch(HostEvent::Palette(entry.scene.palette().to_host_colors()));
         }
     }
 
-    fn capture_if_armed(&mut self) -> Result<(), DesktopError> {
+    fn capture_if_armed(&mut self, id: HostWindowId) -> Result<(), DesktopError> {
         if self.capture_done {
             return Ok(());
         }
         let Some(capture) = &self.options.capture else {
             return Ok(());
         };
+        if !self.windows.get(&id).is_some_and(|e| e.is_primary) {
+            return Ok(());
+        }
         if !capture.delay.is_zero() {
             let now = Instant::now();
             match self.capture_deadline {
@@ -954,21 +1117,27 @@ impl<C: Component + 'static> DesktopApp<C> {
                 Some(_) => {}
             }
         }
-        self.write_capture_now()
+        self.write_capture_now(id)
     }
 
-    fn write_capture_now(&mut self) -> Result<(), DesktopError> {
+    fn write_capture_now(&mut self, id: HostWindowId) -> Result<(), DesktopError> {
         if self.capture_done {
             return Ok(());
         }
         let Some(capture) = &self.options.capture else {
             return Ok(());
         };
-        let SurfaceState::Configured { renderer, .. } = &self.surface else {
+        let Some(context) = &self.shared_gpu.context else {
             return Ok(());
         };
-        let png = renderer
-            .pixels()?
+        let Some(entry) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        let WindowSurfaceState::Configured { target, .. } = &entry.surface else {
+            return Ok(());
+        };
+        let png = target
+            .pixels(context)?
             .to_png()
             .map_err(|err| DesktopError::Capture(io::Error::other(err)))?;
         if let Some(parent) = capture.path.parent()
@@ -984,178 +1153,28 @@ impl<C: Component + 'static> DesktopApp<C> {
         }
         Ok(())
     }
-}
-
-impl<C: Component + 'static> WindowApp for DesktopApp<C> {
-    type Error = DesktopError;
-
-    fn resume(
+    fn schedule_from_wait(
         &mut self,
-        target: SurfaceTarget,
-        window: &mut WindowServices<'_>,
-        waker: Waker,
-    ) -> Result<(), DesktopError> {
-        let viewport = window.viewport();
-        self.surface = SurfaceState::Unconfigured(target);
-        self.system_color_scheme = window.color_scheme();
-
-        let scale = ScaleFactor(viewport.scale);
-        let scale_changed = self.scale != scale;
-        if scale_changed {
-            self.scene.set_scale(scale)?;
-            self.scale = scale;
-        }
-        self.maybe_request_initial_cell_size(viewport, scale_changed, window);
-
-        let effective_scheme = self.effective_color_scheme();
-        let palette = self.options.palette.resolve(effective_scheme);
-        self.scene.set_palette(palette);
-
-        let cell = self.scene.metrics().cell;
-        self.cell_pixels = [cell.width, cell.height];
-        self.grid = grid_for_pixels(viewport.physical_size, self.cell_pixels);
-
-        let wake_gpu = waker.clone();
-        self.gpu_warmup.on_ready(move || {
-            let _ = wake_gpu.wake();
-        });
-
-        if let Some(init) = self.pending_init.take() {
-            let bridge = ServiceBridge::new(
-                Some(window.clipboard_handle()),
-                effective_scheme,
-                self.scene.palette(),
-            );
-            let mut profile = HostProfile::new(
-                self.grid[0],
-                self.grid[1],
-                HostPixelSize {
-                    width: cell.width,
-                    height: cell.height,
-                },
-            );
-            profile.color_scheme = effective_scheme.map(to_host_color_scheme);
-            profile.palette = Some(self.scene.palette().to_host_colors());
-            profile.max_surfaces = DEFAULT_MAX_SURFACES;
-
-            let mut hosted = HostedApp::new(
-                init.app,
-                init.component,
-                init.props,
-                profile,
-                bridge.host_services(),
-            )?;
-            let wake_handle = waker;
-            hosted.set_waker(Arc::new(move || {
-                let _ = wake_handle.wake();
-            }));
-            bridge.flush(window, self.cell_pixels);
-            self.hosted = Some(hosted);
-            self.bridge = Some(bridge);
-        } else {
-            self.scene.mark_full_damage();
-            if let Some(hosted) = &mut self.hosted {
-                let wake_handle = waker;
-                hosted.set_waker(Arc::new(move || {
-                    let _ = wake_handle.wake();
-                }));
-                hosted.dispatch(HostEvent::Resize(host_resize(self.grid, self.cell_pixels)));
-            }
-        }
-        Ok(())
-    }
-
-    fn suspend(&mut self) {
-        self.surface = SurfaceState::Suspended;
-        self.presentation
-            .on_suspend(self.hosted.as_mut(), &mut self.scene);
-    }
-
-    fn update(&mut self, mut update: Update<'_>) -> Result<Schedule, DesktopError> {
-        if self.capture_exit_pending {
-            return Ok(Schedule::Exit);
-        }
-        self.sync_viewport(update.viewport, &mut update.window)?;
-
-        if let Some(key_at) = update.first_key_at
-            && self.pending_key_at.is_none()
-        {
-            self.pending_key_at = Some(key_at);
-        }
-
-        let mut host_events = Vec::with_capacity(update.input.len());
-        let mut color_scheme_update = None;
-        for event in update.input {
-            match event {
-                Input::ColorSchemeChanged(scheme) => {
-                    color_scheme_update = Some(*scheme);
-                }
-                Input::Focused(focused) => {
-                    self.scene.set_focused(*focused);
-                }
-                Input::Clipboard(clip_event) => {
-                    if let Some(bridge) = &self.bridge {
-                        bridge.handle_clipboard_event(clip_event);
-                    }
-                }
-                Input::UrlOpened(url_event) => {
-                    if let Some(bridge) = &self.bridge {
-                        bridge.handle_url_event(url_event);
-                    }
-                }
-                Input::Notification(notif_event) => {
-                    if let Some(bridge) = &self.bridge {
-                        bridge.handle_notification_event(notif_event);
-                    }
-                }
-                _ => {}
-            }
-            self.input
-                .translate(event, self.cell_pixels, self.grid, &mut host_events);
-        }
-
-        if let Some(scheme) = color_scheme_update {
-            self.handle_color_scheme_change(scheme);
-        }
-
-        let Some(hosted) = &mut self.hosted else {
-            return Ok(Schedule::Wait);
-        };
-        for event in host_events {
-            hosted.dispatch(event);
-        }
-
-        let wait = hosted.advance()?;
-        if let Some(bridge) = &self.bridge {
-            bridge.flush(&mut update.window, self.cell_pixels);
-        }
-        Self::sync_accessibility(hosted, &mut update.window, self.cell_pixels, false);
-
-        if let Some(deadline) = self.capture_deadline
-            && !self.capture_done
-            && update.now >= deadline
-        {
-            self.write_capture_now()?;
-            if self.capture_exit_pending {
-                return Ok(Schedule::Exit);
-            }
-        }
-
+        id: HostWindowId,
+        wait: Wait,
+        is_primary: bool,
+    ) -> Result<Schedule, DesktopError> {
         if let WarmupStatus::Failed(detail) = self.gpu_warmup.status() {
             return Err(DesktopError::Render(RenderError::Internal(detail)));
         }
-
-        let capture_deadline = (!self.capture_done)
+        let capture_deadline = (is_primary && !self.capture_done)
             .then_some(self.capture_deadline)
             .flatten();
-
+        let Some(entry) = self.windows.get_mut(&id) else {
+            return Ok(Schedule::Wait);
+        };
         Ok(match wait {
             Wait::Exit => {
-                self.presentation.set_frame_ready(false);
-                Schedule::Exit
+                entry.presentation.set_frame_ready(false);
+                Schedule::Close
             }
             Wait::Now => {
-                self.presentation.set_frame_ready(true);
+                entry.presentation.set_frame_ready(true);
                 match self.gpu_warmup.status() {
                     WarmupStatus::Ready => Schedule::Redraw {
                         deadline: capture_deadline,
@@ -1169,20 +1188,290 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
                 }
             }
             Wait::Until(deadline) => {
-                self.presentation.set_frame_ready(false);
+                entry.presentation.set_frame_ready(false);
                 let next = capture_deadline.map_or(deadline, |cap| cap.min(deadline));
                 Schedule::UpdateAt(next)
             }
             Wait::Idle => {
-                self.presentation.set_frame_ready(false);
-                self.pending_key_at = None;
+                entry.presentation.set_frame_ready(false);
+                entry.pending_key_at = None;
                 capture_deadline.map_or(Schedule::Wait, Schedule::UpdateAt)
             }
         })
     }
 
+    fn mount_window_app(
+        &mut self,
+        id: HostWindowId,
+        profile: HostProfile,
+        bridge: &ServiceBridge,
+        window: &mut WindowServices<'_>,
+    ) -> Result<Option<MountedWindow>, DesktopError> {
+        if let Some(pending) = self.pending_mounts.remove(&id) {
+            match pending
+                .request
+                .mount(profile, Box::new(bridge.host_services()))
+            {
+                Some(Ok(hosted)) => Ok(Some(MountedWindow {
+                    hosted,
+                    initial_logical_size: pending.initial_logical_size,
+                    cell_size_target: pending.cell_size_target,
+                    is_primary: false,
+                    reply: Some(pending.reply),
+                })),
+                Some(Err(err)) => {
+                    pending
+                        .reply
+                        .answer(Err(HostServiceError::Failed(err.to_string())));
+                    window.close_window(id);
+                    Ok(None)
+                }
+                None => {
+                    pending.reply.answer(Err(HostServiceError::Unsupported));
+                    window.close_window(id);
+                    Ok(None)
+                }
+            }
+        } else if let Some(initial) = self.initial_mount.take() {
+            let hosted = (initial.build)(profile, Box::new(bridge.host_services()))?;
+            Ok(Some(MountedWindow {
+                hosted,
+                initial_logical_size: initial.initial_logical_size,
+                cell_size_target: initial.cell_size_target,
+                is_primary: true,
+                reply: None,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct MountedWindow {
+    hosted: BoxedHostedApp,
+    initial_logical_size: [f64; 2],
+    cell_size_target: Option<[u16; 2]>,
+    is_primary: bool,
+    reply: Option<Reply<HostWindowId>>,
+}
+
+impl WindowApp for DesktopApp {
+    type Error = DesktopError;
+
+    fn window_opened(
+        &mut self,
+        id: HostWindowId,
+        target: SurfaceTarget,
+        window: &mut WindowServices<'_>,
+        waker: Waker,
+    ) -> Result<(), DesktopError> {
+        let viewport = window.viewport();
+        if let Some(scheme) = window.color_scheme() {
+            self.system_color_scheme = Some(scheme);
+        }
+
+        let scale = ScaleFactor(viewport.scale);
+        let cell = self.fonts.get_mut(scale)?.metrics().cell;
+        let effective_scheme = self.effective_color_scheme();
+        let palette = self.options.palette.resolve(effective_scheme);
+        let mut scene = FrameScene::new(palette);
+        scene.set_background_opacity(self.background_opacity);
+
+        let cell_pixels = [cell.width, cell.height];
+        let grid = grid_for_pixels(viewport.physical_size, cell_pixels);
+
+        if matches!(self.gpu_warmup.status(), WarmupStatus::Pending) {
+            let wake_gpu = waker.clone();
+            self.gpu_warmup.on_ready(move || {
+                let _ = wake_gpu.wake();
+            });
+        }
+
+        let bridge = ServiceBridge::new(
+            Some(window.clipboard_handle()),
+            Rc::clone(&self.live_windows),
+            effective_scheme,
+            scene.palette(),
+        );
+        let mut profile = HostProfile::new(
+            grid[0],
+            grid[1],
+            HostPixelSize {
+                width: cell.width,
+                height: cell.height,
+            },
+        );
+        profile.color_scheme = effective_scheme.map(to_host_color_scheme);
+        profile.palette = Some(scene.palette().to_host_colors());
+        profile.max_surfaces = DEFAULT_MAX_SURFACES;
+
+        let Some(mut mounted) = self.mount_window_app(id, profile, &bridge, window)? else {
+            if let Some(entry) = self.windows.get_mut(&id) {
+                entry.surface = WindowSurfaceState::Unconfigured(target);
+                entry.scene.mark_full_damage();
+                let wake_handle = waker;
+                entry.hosted.set_waker(Arc::new(move || {
+                    let _ = wake_handle.wake();
+                }));
+                entry
+                    .hosted
+                    .dispatch(HostEvent::Resize(host_resize(grid, cell_pixels)));
+            }
+            return Ok(());
+        };
+
+        let wake_handle = waker;
+        mounted.hosted.set_waker(Arc::new(move || {
+            let _ = wake_handle.wake();
+        }));
+
+        self.live_windows.borrow_mut().insert(id);
+        let ops = bridge.flush(window, cell_pixels);
+
+        let mut entry = WindowEntry {
+            hosted: mounted.hosted,
+            bridge,
+            scene,
+            scale,
+            grid,
+            cell_pixels,
+            initial_logical_size: mounted.initial_logical_size,
+            cell_size_target: mounted.cell_size_target,
+            last_requested_size: None,
+            surface: WindowSurfaceState::Unconfigured(target),
+            presentation: PresentationDriver::default(),
+            input: InputAdapter::default(),
+            pending_key_at: None,
+            is_primary: mounted.is_primary,
+        };
+        entry.maybe_request_initial_cell_size(viewport, cell, scale != ScaleFactor(1.0), window);
+        self.windows.insert(id, entry);
+
+        if let Some(reply) = mounted.reply {
+            reply.answer(Ok(id));
+        }
+        self.execute_window_ops(ops, window)?;
+        Ok(())
+    }
+
+    fn window_open_failed(&mut self, id: HostWindowId, error: String) {
+        if let Some(pending) = self.pending_mounts.remove(&id) {
+            pending.reply.answer(Err(HostServiceError::Failed(error)));
+        }
+    }
+
+    fn window_closed(&mut self, id: HostWindowId) {
+        self.live_windows.borrow_mut().remove(&id);
+        if let Some(pending) = self.pending_mounts.remove(&id) {
+            pending
+                .reply
+                .answer(Err(HostServiceError::Failed(String::from(
+                    "window closed before mounting",
+                ))));
+        }
+        if let Some(entry) = self.windows.remove(&id) {
+            self.shared_gpu.release_surface(entry.surface);
+        }
+    }
+
+    fn suspend(&mut self) {
+        for entry in self.windows.values_mut() {
+            let surface = std::mem::replace(&mut entry.surface, WindowSurfaceState::Suspended);
+            self.shared_gpu.release_surface(surface);
+            entry
+                .presentation
+                .on_suspend(&mut entry.hosted, &mut entry.scene);
+        }
+        self.shared_gpu.context = None;
+    }
+
+    fn update(
+        &mut self,
+        id: HostWindowId,
+        mut update: Update<'_>,
+    ) -> Result<Schedule, DesktopError> {
+        if self.capture_exit_pending {
+            return Ok(Schedule::Exit);
+        }
+        self.sync_viewport(id, update.viewport, &mut update.window)?;
+
+        let mut color_scheme_update = None;
+        let mut host_events = Vec::with_capacity(update.input.len());
+        {
+            let Some(entry) = self.windows.get_mut(&id) else {
+                return Ok(Schedule::Wait);
+            };
+            if let Some(key_at) = update.first_key_at
+                && entry.pending_key_at.is_none()
+            {
+                entry.pending_key_at = Some(key_at);
+            }
+            for event in update.input {
+                match event {
+                    Input::ColorSchemeChanged(scheme) => {
+                        color_scheme_update = Some(*scheme);
+                    }
+                    Input::Focused(focused) => {
+                        entry.scene.set_focused(*focused);
+                    }
+                    Input::Clipboard(clip_event) => {
+                        entry.bridge.handle_clipboard_event(clip_event);
+                    }
+                    Input::UrlOpened(url_event) => {
+                        entry.bridge.handle_url_event(url_event);
+                    }
+                    Input::Notification(notif_event) => {
+                        entry.bridge.handle_notification_event(notif_event);
+                    }
+                    _ => {}
+                }
+                entry
+                    .input
+                    .translate(event, entry.cell_pixels, entry.grid, &mut host_events);
+            }
+        }
+
+        if let Some(scheme) = color_scheme_update {
+            self.handle_color_scheme_change(id, scheme);
+        }
+
+        let (wait, ops, is_primary) = {
+            let Some(entry) = self.windows.get_mut(&id) else {
+                return Ok(Schedule::Wait);
+            };
+            for event in host_events {
+                entry.hosted.dispatch(event);
+            }
+            let wait = entry.hosted.advance()?;
+            let ops = entry.bridge.flush(&mut update.window, entry.cell_pixels);
+            WindowEntry::sync_accessibility(
+                &entry.hosted,
+                &mut update.window,
+                entry.cell_pixels,
+                false,
+            );
+            (wait, ops, entry.is_primary)
+        };
+
+        self.execute_window_ops(ops, &mut update.window)?;
+
+        if is_primary
+            && let Some(deadline) = self.capture_deadline
+            && !self.capture_done
+            && update.now >= deadline
+        {
+            self.write_capture_now(id)?;
+            if self.capture_exit_pending {
+                return Ok(Schedule::Exit);
+            }
+        }
+
+        self.schedule_from_wait(id, wait, is_primary)
+    }
+
     fn draw(
         &mut self,
+        id: HostWindowId,
         viewport: Viewport,
         exposed: bool,
         window: &mut WindowServices<'_>,
@@ -1195,49 +1484,69 @@ impl<C: Component + 'static> WindowApp for DesktopApp<C> {
                 return Err(DesktopError::Render(RenderError::Internal(detail)));
             }
         }
-        let Some(hosted) = &mut self.hosted else {
-            return Ok(DrawStatus::Complete);
+
+        let scale = match self.windows.get(&id) {
+            Some(entry) => entry.scale,
+            None => return Ok(DrawStatus::Complete),
         };
         let size = PixelSize {
             width: viewport.physical_size[0],
             height: viewport.physical_size[1],
         };
-        let bridge = self.bridge.as_ref();
-        let cell_pixels = self.cell_pixels;
-        let mut pulled_frame = false;
-        let step = self.presentation.draw(
-            hosted,
-            &mut self.scene,
-            &mut self.surface,
-            size,
-            exposed,
-            before_present,
-            || {
-                pulled_frame = true;
-                if let Some(bridge) = bridge {
-                    bridge.flush(window, cell_pixels);
+
+        let mut flushed_ops = Vec::new();
+        let (step, grid, key_at) = {
+            let fonts = self.fonts.get_mut(scale)?;
+            let Some(entry) = self.windows.get_mut(&id) else {
+                return Ok(DrawStatus::Complete);
+            };
+            let bridge = &entry.bridge;
+            let cell_pixels = entry.cell_pixels;
+            let mut pulled_frame = false;
+            let mut render_target = SharedWindowTarget {
+                shared: &mut self.shared_gpu,
+                surface: &mut entry.surface,
+            };
+            let step = entry.presentation.draw(
+                &mut entry.hosted,
+                &mut entry.scene,
+                fonts,
+                &mut render_target,
+                size,
+                exposed,
+                before_present,
+                || {
+                    pulled_frame = true;
+                    flushed_ops.extend(bridge.flush(window, cell_pixels));
+                },
+            )?;
+            WindowEntry::sync_accessibility(&entry.hosted, window, cell_pixels, pulled_frame);
+            let key_at = match step {
+                PresentationStep::Presented { .. } => entry.pending_key_at.take(),
+                PresentationStep::NoPresent(DrawStatus::Continue) => {
+                    entry.pending_key_at = None;
+                    None
                 }
-            },
-        )?;
-        Self::sync_accessibility(hosted, window, cell_pixels, pulled_frame);
+                PresentationStep::NoPresent(_) => None,
+            };
+            (step, entry.grid, key_at)
+        };
+
+        if !flushed_ops.is_empty() {
+            self.execute_window_ops(flushed_ops, window)?;
+        }
 
         match step {
             PresentationStep::Presented { continue_update } => {
-                self.metrics
-                    .record_present(viewport, self.grid, self.pending_key_at.take());
-                self.capture_if_armed()?;
+                self.metrics.record_present(id, viewport, grid, key_at);
+                self.capture_if_armed(id)?;
                 Ok(if continue_update || self.capture_exit_pending {
                     DrawStatus::Continue
                 } else {
                     DrawStatus::Complete
                 })
             }
-            PresentationStep::NoPresent(status) => {
-                if matches!(status, DrawStatus::Continue) {
-                    self.pending_key_at = None;
-                }
-                Ok(status)
-            }
+            PresentationStep::NoPresent(status) => Ok(status),
         }
     }
 }
@@ -1270,7 +1579,13 @@ impl MetricsLog {
         }
     }
 
-    fn record_present(&mut self, viewport: Viewport, grid: [u16; 2], key_at: Option<Instant>) {
+    fn record_present(
+        &mut self,
+        id: HostWindowId,
+        viewport: Viewport,
+        grid: [u16; 2],
+        key_at: Option<Instant>,
+    ) {
         let Some(path) = &self.path else {
             return;
         };
@@ -1281,7 +1596,8 @@ impl MetricsLog {
         if self.first_frame_logged {
             let _ = writeln!(
                 file,
-                "frame scale={} width={} height={} cols={} rows={}",
+                "frame window={} scale={} width={} height={} cols={} rows={}",
+                id.0,
                 viewport.scale,
                 viewport.physical_size[0],
                 viewport.physical_size[1],
@@ -1293,7 +1609,8 @@ impl MetricsLog {
             let cold_us = now.saturating_duration_since(self.started_at).as_micros();
             let _ = writeln!(
                 file,
-                "first_frame cold_start_us={cold_us} scale={} width={} height={} cols={} rows={}",
+                "first_frame cold_start_us={cold_us} window={} scale={} width={} height={} cols={} rows={}",
+                id.0,
                 viewport.scale,
                 viewport.physical_size[0],
                 viewport.physical_size[1],
@@ -1426,7 +1743,7 @@ mod tests {
         .expect("embedded font")
     }
 
-    fn make_hosted() -> (HostedApp<CounterApp>, FrameScene, PixelSize) {
+    fn make_hosted() -> (BoxedHostedApp, FrameScene, Fonts, PixelSize) {
         let fonts = test_fonts();
         let cell = fonts.metrics().cell;
         let mut profile = HostProfile::new(
@@ -1438,15 +1755,17 @@ mod tests {
             },
         );
         profile.clock = ClockMode::Controlled;
-        let hosted = HostedApp::new(App::new(), CounterApp, (), profile, ()).expect("hosted");
+        let hosted = BoxedHostedApp::from(
+            HostedApp::new(App::new(), CounterApp, (), profile, ()).expect("hosted"),
+        );
         let size = PixelSize {
             width: 20 * cell.width,
             height: 4 * cell.height,
         };
-        (hosted, FrameScene::new(fonts, Palette::default()), size)
+        (hosted, FrameScene::new(Palette::default()), fonts, size)
     }
 
-    fn send_plus(hosted: &mut HostedApp<CounterApp>) {
+    fn send_plus(hosted: &mut BoxedHostedApp) {
         hosted.advance_clock(Duration::from_millis(50));
         hosted.dispatch(HostEvent::Key(KeyEvent::new(
             KeyCode::Char('+'),
@@ -1477,8 +1796,9 @@ mod tests {
     }
 
     struct TestHarness {
-        hosted: HostedApp<CounterApp>,
+        hosted: BoxedHostedApp,
         scene: FrameScene,
+        fonts: Fonts,
         driver: PresentationDriver,
         target: FakeTarget,
         size: PixelSize,
@@ -1488,10 +1808,11 @@ mod tests {
         fn new(
             outcomes: impl IntoIterator<Item = std::result::Result<Outcome, RenderError>>,
         ) -> Self {
-            let (hosted, scene, size) = make_hosted();
+            let (hosted, scene, fonts, size) = make_hosted();
             Self {
                 hosted,
                 scene,
+                fonts,
                 driver: PresentationDriver::default(),
                 target: FakeTarget::new(outcomes),
                 size,
@@ -1503,6 +1824,7 @@ mod tests {
                 .draw(
                     &mut self.hosted,
                     &mut self.scene,
+                    &mut self.fonts,
                     &mut self.target,
                     self.size,
                     exposed,
@@ -1662,5 +1984,271 @@ mod tests {
         )
         .expect("offscreen render");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[derive(Default)]
+    struct SharedCounter {
+        value: u32,
+        main_link: Option<Link<MainMsg>>,
+    }
+
+    #[derive(Clone, Debug)]
+    enum MainMsg {
+        Opened(tui_lipan::host::ServiceResult<HostWindowId>),
+        Sync,
+    }
+
+    struct MainWindow {
+        shared: Rc<RefCell<SharedCounter>>,
+        detached: Option<HostWindowId>,
+    }
+
+    struct ChildWindow {
+        shared: Rc<RefCell<SharedCounter>>,
+    }
+
+    impl Component for ChildWindow {
+        type Message = ();
+        type Properties = ();
+        type State = ();
+
+        fn create_state(&self, (): &()) {}
+
+        fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> tui_lipan::Update {
+            tui_lipan::Update::none()
+        }
+
+        fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+            if key.code == KeyCode::Char('+') {
+                let mut shared = self.shared.borrow_mut();
+                shared.value += 1;
+                if let Some(link) = &shared.main_link {
+                    link.send(MainMsg::Sync);
+                }
+                return KeyUpdate::handled(tui_lipan::Update::render());
+            }
+            if key.code == KeyCode::Char('q') {
+                ctx.quit();
+                return KeyUpdate::handled(tui_lipan::Update::none());
+            }
+            KeyUpdate::unhandled(tui_lipan::Update::none())
+        }
+
+        fn view(&self, _ctx: &Context<Self>) -> Element {
+            Text::new(format!("Child value={}", self.shared.borrow().value)).into()
+        }
+    }
+
+    impl Component for MainWindow {
+        type Message = MainMsg;
+        type Properties = ();
+        type State = ();
+
+        fn create_state(&self, (): &()) {}
+
+        fn init(&mut self, ctx: &mut Context<Self>) -> tui_lipan::Update {
+            self.shared.borrow_mut().main_link = Some(ctx.link().clone());
+            tui_lipan::Update::none()
+        }
+
+        fn update(&mut self, msg: MainMsg, _ctx: &mut Context<Self>) -> tui_lipan::Update {
+            match msg {
+                MainMsg::Opened(Ok(id)) => {
+                    self.detached = Some(id);
+                    tui_lipan::Update::render()
+                }
+                MainMsg::Opened(Err(_)) | MainMsg::Sync => tui_lipan::Update::render(),
+            }
+        }
+
+        fn on_key(&mut self, key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+            if key.code == KeyCode::Char('d') && self.detached.is_none() {
+                let shared = Rc::clone(&self.shared);
+                let request = WindowRequest::component(App::new(), ChildWindow { shared }, ())
+                    .title("Detached")
+                    .cells(24, 4);
+                let _ = ctx
+                    .host()
+                    .open_window(request, ctx.link().callback(MainMsg::Opened));
+                return KeyUpdate::handled(tui_lipan::Update::none());
+            }
+            KeyUpdate::unhandled(tui_lipan::Update::none())
+        }
+
+        fn view(&self, _ctx: &Context<Self>) -> Element {
+            Text::new(format!(
+                "Main value={} child={:?}",
+                self.shared.borrow().value,
+                self.detached
+            ))
+            .into()
+        }
+    }
+
+    fn present_window(
+        hosted: &mut BoxedHostedApp,
+        scene: &mut FrameScene,
+        target: &mut WindowTarget,
+        gpu: &mut GpuContext,
+        fonts: &mut Fonts,
+        size: PixelSize,
+    ) {
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+        let frame = hosted.frame().expect("frame").expect("frame");
+        let gen_id = frame.generation;
+        scene.update(fonts, &frame, size);
+        drop(frame);
+        assert_eq!(
+            target
+                .render(gpu, scene.scene().expect("scene"), fonts, || {})
+                .expect("render"),
+            Outcome::Presented
+        );
+        scene.submitted();
+        hosted.presented(gen_id, PresentOutcome::Presented);
+        assert_eq!(hosted.advance().expect("idle"), Wait::Idle);
+    }
+
+    fn send_char(hosted: &mut BoxedHostedApp, ch: char) {
+        hosted.advance_clock(Duration::from_millis(50));
+        hosted.dispatch(HostEvent::Key(KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyMods::NONE,
+        )));
+    }
+
+    fn controlled_profile(cell: PixelSize) -> HostProfile {
+        let mut p = HostProfile::new(
+            24,
+            4,
+            HostPixelSize {
+                width: cell.width,
+                height: cell.height,
+            },
+        );
+        p.clock = ClockMode::Controlled;
+        p
+    }
+
+    fn test_bridge(live: &Rc<RefCell<HashSet<HostWindowId>>>) -> ServiceBridge {
+        ServiceBridge::new(
+            None,
+            Rc::clone(live),
+            Some(ColorScheme::Dark),
+            &Palette::dark(),
+        )
+    }
+
+    #[test]
+    fn multi_window_shared_state_and_shared_gpu_context_stay_idle_independently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut fonts = test_fonts();
+        let cell = fonts.metrics().cell;
+        let size = PixelSize {
+            width: 24 * cell.width,
+            height: 4 * cell.height,
+        };
+        let shared = Rc::new(RefCell::new(SharedCounter::default()));
+        let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
+        let bridge1 = test_bridge(&live);
+        let mut win1 = BoxedHostedApp::from(
+            HostedApp::new(
+                App::new(),
+                MainWindow {
+                    shared: Rc::clone(&shared),
+                    detached: None,
+                },
+                (),
+                controlled_profile(cell),
+                bridge1.host_services(),
+            )
+            .expect("win1"),
+        );
+        let wakes1 = Arc::new(AtomicUsize::new(0));
+        let wakes1_cb = Arc::clone(&wakes1);
+        win1.set_waker(Arc::new(move || {
+            wakes1_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let mut gpu = GpuContext::offscreen(AdapterChoice::Software)
+            .or_else(|_| GpuContext::offscreen(AdapterChoice::System))
+            .expect("GPU");
+        let (mut target1, mut scene1) = (
+            gpu.create_offscreen_target(),
+            FrameScene::new(Palette::default()),
+        );
+        present_window(
+            &mut win1,
+            &mut scene1,
+            &mut target1,
+            &mut gpu,
+            &mut fonts,
+            size,
+        );
+
+        // Press 'd' in window 1 to open window 2.
+        send_char(&mut win1, 'd');
+        let _ = win1.advance().expect("win1 open");
+        let WindowOp::Open { request, reply } = bridge1
+            .drain_window_ops_for_test()
+            .into_iter()
+            .next()
+            .expect("open op")
+        else {
+            panic!("expected Open op");
+        };
+
+        let bridge2 = test_bridge(&live);
+        let mut win2 = request
+            .mount(controlled_profile(cell), Box::new(bridge2.host_services()))
+            .expect("component factory")
+            .expect("mount win2");
+        live.borrow_mut().insert(HostWindowId(2));
+        reply.answer(Ok(HostWindowId(2)));
+
+        let (mut target2, mut scene2) = (
+            gpu.create_offscreen_target(),
+            FrameScene::new(Palette::default()),
+        );
+        present_window(
+            &mut win1,
+            &mut scene1,
+            &mut target1,
+            &mut gpu,
+            &mut fonts,
+            size,
+        );
+        present_window(
+            &mut win2,
+            &mut scene2,
+            &mut target2,
+            &mut gpu,
+            &mut fonts,
+            size,
+        );
+
+        // Press '+' in window 2 -> updates shared state and wakes window 1 via its Link.
+        let wakes_before = wakes1.load(Ordering::Relaxed);
+        send_char(&mut win2, '+');
+        assert_eq!(win2.advance().expect("win2 +"), Wait::Now);
+        assert_eq!(shared.borrow().value, 1);
+        assert!(wakes1.load(Ordering::Relaxed) > wakes_before);
+        assert_eq!(win1.advance().expect("win1 synced"), Wait::Now);
+
+        // Press 'q' in window 2 -> window 2 exits while window 1 remains alive and renders.
+        send_char(&mut win2, 'q');
+        assert_eq!(win2.advance().expect("win2 quit"), Wait::Exit);
+        gpu.release_target(target2);
+        live.borrow_mut().remove(&HostWindowId(2));
+
+        let f1_final = win1.frame().expect("f1 final").expect("f1 final");
+        let row0: String = f1_final.surfaces[0]
+            .cells
+            .row(0)
+            .filter(|c| !c.is_continuation())
+            .map(|c| c.symbol())
+            .collect();
+        assert!(row0.contains("Main value=1"), "got: {row0:?}");
     }
 }

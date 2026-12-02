@@ -754,6 +754,12 @@ pub struct App {
     title: Option<String>,
 }
 
+impl From<App> for tui_lipan_real::App {
+    fn from(app: App) -> Self {
+        app.inner
+    }
+}
+
 impl Default for App {
     fn default() -> Self {
         Self::new()

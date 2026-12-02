@@ -17,10 +17,7 @@ use tui_lipan_desktop_render::{
     PixelPoint, Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene,
     Surface as RenderSurface, SurfaceId as RenderSurfaceId, SurfaceShadow,
 };
-use tui_lipan_desktop_text::{
-    CellMetrics, FaceStyle, FontError, Fonts, PixelOffset, PixelRect, PixelSize, ScaleFactor,
-    ShapeCell,
-};
+use tui_lipan_desktop_text::{FaceStyle, Fonts, PixelOffset, PixelRect, PixelSize, ShapeCell};
 
 use crate::palette::{Palette, with_alpha};
 
@@ -44,7 +41,6 @@ struct RetainedFrame {
 /// hyperlink runs are tracked incrementally per surface. A surface's images are converted only
 /// when the frame says they changed.
 pub struct FrameScene {
-    fonts: Fonts,
     palette: Palette,
     surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
     next_surface_id: u64,
@@ -57,9 +53,8 @@ pub struct FrameScene {
 }
 
 impl FrameScene {
-    pub fn new(fonts: Fonts, palette: Palette) -> Self {
+    pub fn new(palette: Palette) -> Self {
         Self {
-            fonts,
             palette,
             surface_ids: HashMap::new(),
             next_surface_id: 1,
@@ -97,10 +92,6 @@ impl FrameScene {
         self.last_converted_cells
     }
 
-    pub fn metrics(&self) -> CellMetrics {
-        self.fonts.metrics()
-    }
-
     pub fn palette(&self) -> &Palette {
         &self.palette
     }
@@ -112,12 +103,6 @@ impl FrameScene {
         self.palette = palette;
         self.invalidate();
         true
-    }
-
-    pub fn set_scale(&mut self, scale: ScaleFactor) -> Result<(), FontError> {
-        self.fonts.set_scale(scale)?;
-        self.invalidate();
-        Ok(())
     }
 
     pub fn set_focused(&mut self, focused: bool) {
@@ -145,7 +130,7 @@ impl FrameScene {
 
     /// Converts `frame` into the retained [`Scene`] at `size`, updating only damaged rows where
     /// possible.
-    pub fn update(&mut self, frame: &PresentationFrame<'_>, size: PixelSize) {
+    pub fn update(&mut self, fonts: &mut Fonts, frame: &PresentationFrame<'_>, size: PixelSize) {
         self.last_converted_rows = 0;
         self.last_converted_cells = 0;
 
@@ -159,7 +144,7 @@ impl FrameScene {
         )]
         let background_alpha = (self.background_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let background = Rgba(with_alpha(frame_bg, background_alpha));
-        let metrics = self.fonts.metrics();
+        let metrics = fonts.metrics();
 
         let mut previous = self
             .retained
@@ -193,6 +178,7 @@ impl FrameScene {
             let allow_transparency = index > 0;
             let prev = previous.remove(&render_id);
             let (mut surface, links) = self.convert_surface(
+                fonts,
                 host_surface,
                 render_id,
                 frame_bg,
@@ -227,12 +213,6 @@ impl FrameScene {
             hyperlinks,
             generation: frame.generation,
         });
-    }
-
-    pub fn rendering(&mut self) -> Option<(&Scene, &mut Fonts)> {
-        self.retained
-            .as_ref()
-            .map(|retained| (&retained.scene, &mut self.fonts))
     }
 
     pub fn scene(&self) -> Option<&Scene> {
@@ -315,8 +295,10 @@ impl FrameScene {
     }
 
     #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::too_many_arguments)]
     fn convert_surface(
         &mut self,
+        fonts: &mut Fonts,
         host: &HostSurface<'_>,
         id: RenderSurfaceId,
         frame_bg: [u8; 3],
@@ -368,7 +350,7 @@ impl FrameScene {
                     frame_bg,
                     background_alpha,
                     allow_transparency,
-                    &mut self.fonts,
+                    fonts,
                 );
                 self.last_converted_rows += 1;
                 self.last_converted_cells += usize::from(columns);
@@ -399,7 +381,7 @@ impl FrameScene {
                 frame_bg,
                 background_alpha,
                 allow_transparency,
-                &mut self.fonts,
+                fonts,
             );
             self.last_converted_rows += 1;
             self.last_converted_cells += usize::from(columns);
@@ -873,7 +855,7 @@ mod tests {
         HostEvent, HostProfile, HostedApp, PixelSize as HostPixelSize, PresentOutcome, Wait,
     };
     use tui_lipan::prelude::*;
-    use tui_lipan_desktop_text::FontConfig;
+    use tui_lipan_desktop_text::{FontConfig, ScaleFactor};
 
     use super::*;
 
@@ -926,7 +908,7 @@ mod tests {
 
     #[test]
     fn partial_row_damage_converts_only_changed_rows_and_matches_full_render() {
-        let fonts = test_fonts();
+        let mut fonts = test_fonts();
         let metrics = fonts.metrics();
         let host_cell = HostPixelSize {
             width: metrics.cell.width,
@@ -945,12 +927,12 @@ mod tests {
             width: 20 * metrics.cell.width,
             height: 4 * metrics.cell.height,
         };
-        let mut scene = FrameScene::new(fonts, Palette::default());
+        let mut scene = FrameScene::new(Palette::default());
 
         assert_eq!(hosted.advance().expect("advance"), Wait::Now);
         let gen1 = {
             let frame = hosted.frame().expect("frame").expect("first frame");
-            scene.update(&frame, size);
+            scene.update(&mut fonts, &frame, size);
             assert_eq!(scene.last_converted_rows, 4);
             assert_eq!(
                 scene.scene().expect("scene").surfaces[0].damage,
@@ -970,7 +952,7 @@ mod tests {
 
         let gen2 = {
             let frame = hosted.frame().expect("frame").expect("second frame");
-            scene.update(&frame, size);
+            scene.update(&mut fonts, &frame, size);
             assert_eq!(scene.last_converted_rows, 1);
             assert_eq!(
                 scene.scene().expect("scene").surfaces[0].damage,
@@ -978,7 +960,7 @@ mod tests {
             );
             let incremental_rows = scene.scene().expect("scene").surfaces[0].rows.clone();
             scene.invalidate();
-            scene.update(&frame, size);
+            scene.update(&mut fonts, &frame, size);
             assert_eq!(scene.last_converted_rows, 4);
             assert_eq!(
                 incremental_rows,
@@ -1017,7 +999,7 @@ mod tests {
 
     #[test]
     fn cursor_reflects_focus_and_frame_background_is_resolved() {
-        let fonts = test_fonts();
+        let mut fonts = test_fonts();
         let metrics = fonts.metrics();
         let host_cell = HostPixelSize {
             width: metrics.cell.width,
@@ -1036,13 +1018,13 @@ mod tests {
             width: 20 * metrics.cell.width,
             height: 3 * metrics.cell.height,
         };
-        let mut scene = FrameScene::new(fonts, Palette::default());
+        let mut scene = FrameScene::new(Palette::default());
 
         assert_eq!(hosted.advance().expect("advance"), Wait::Now);
         let gen1 = {
             let frame = hosted.frame().expect("frame").expect("initial frame");
             scene.set_focused(true);
-            scene.update(&frame, size);
+            scene.update(&mut fonts, &frame, size);
             let rendered = scene.scene().expect("scene");
             assert_eq!(rendered.background, Rgba([16, 24, 32, 255]));
             assert!(rendered.cursor.is_some());
@@ -1055,7 +1037,7 @@ mod tests {
         assert_eq!(hosted.advance().expect("advance"), Wait::Now);
         if let Some(frame) = hosted.frame().expect("frame") {
             scene.set_focused(false);
-            scene.update(&frame, size);
+            scene.update(&mut fonts, &frame, size);
             if let Some(cursor) = &scene.scene().expect("scene").cursor {
                 assert!(matches!(
                     cursor.shape,
@@ -1098,7 +1080,7 @@ mod tests {
             }
         }
 
-        let fonts = test_fonts();
+        let mut fonts = test_fonts();
         let metrics = fonts.metrics();
         let host_cell = HostPixelSize {
             width: metrics.cell.width,
@@ -1116,7 +1098,7 @@ mod tests {
             width: 20 * metrics.cell.width,
             height: 3 * metrics.cell.height,
         };
-        let mut scene = FrameScene::new(fonts, Palette::default());
+        let mut scene = FrameScene::new(Palette::default());
         scene.set_focused(true);
         let mut cursor = None;
         for key in std::iter::once(None).chain(keys.iter().map(Some)) {
@@ -1127,7 +1109,7 @@ mod tests {
                 let Some(frame) = hosted.frame().expect("frame") else {
                     continue;
                 };
-                scene.update(&frame, size);
+                scene.update(&mut fonts, &frame, size);
                 cursor.clone_from(&scene.scene().expect("scene").cursor);
                 let generation = frame.generation;
                 drop(frame);
@@ -1179,7 +1161,7 @@ mod tests {
 
     #[test]
     fn underline_shape_color_and_strikethrough_convert_to_decorations() {
-        let fonts = test_fonts();
+        let mut fonts = test_fonts();
         let metrics = fonts.metrics();
         let host_cell = HostPixelSize {
             width: metrics.cell.width,
@@ -1197,10 +1179,10 @@ mod tests {
             width: 16 * metrics.cell.width,
             height: 3 * metrics.cell.height,
         };
-        let mut scene = FrameScene::new(fonts, Palette::default());
+        let mut scene = FrameScene::new(Palette::default());
         assert_eq!(hosted.advance().expect("advance"), Wait::Now);
         let frame = hosted.frame().expect("frame").expect("frame");
-        scene.update(&frame, size);
+        scene.update(&mut fonts, &frame, size);
         let rows = &scene.scene().expect("scene").surfaces[0].rows;
         assert_eq!(
             rows[0].decorations,
@@ -1269,7 +1251,7 @@ mod tests {
     /// A frame whose images did not change keeps those of the scene, pixels, recolors and all.
     #[test]
     fn images_stay_while_only_cells_change() {
-        let fonts = test_fonts();
+        let mut fonts = test_fonts();
         let metrics = fonts.metrics();
         let cell = HostPixelSize {
             width: metrics.cell.width,
@@ -1282,11 +1264,11 @@ mod tests {
             width: 12 * metrics.cell.width,
             height: 4 * metrics.cell.height,
         };
-        let mut scene = FrameScene::new(fonts, Palette::default());
+        let mut scene = FrameScene::new(Palette::default());
         let mut show = |hosted: &mut HostedApp<PictureApp>| {
             assert_eq!(hosted.advance().expect("advance"), Wait::Now);
             let frame = hosted.frame().expect("frame").expect("a frame");
-            scene.update(&frame, size);
+            scene.update(&mut fonts, &frame, size);
             let generation = frame.generation;
             let changed = frame.surfaces[0].images_changed;
             hosted.presented(generation, PresentOutcome::Presented);

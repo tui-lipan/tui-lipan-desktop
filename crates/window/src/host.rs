@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
 use accesskit_winit::{Event as AccessKitEvent, WindowEvent as AccessKitWindowEvent};
 use thiserror::Error;
+use tui_lipan::host::HostWindowId;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::error::{EventLoopError, OsError};
@@ -22,7 +24,9 @@ use crate::color_scheme::ColorSchemeWatcher;
 use crate::drag_drop::DragDropBatcher;
 use crate::input::{Input, InputTranslator, KeyReport};
 use crate::notification::NotificationService;
-use crate::services::{ColorScheme, WindowServiceState, WindowServices};
+use crate::services::{
+    ColorScheme, WindowCommand, WindowCommands, WindowServiceState, WindowServices,
+};
 use crate::url::UrlOpener;
 
 /// A window renderer can own this handle for as long as it uses the surface.
@@ -43,7 +47,10 @@ impl HasDisplayHandle for SurfaceTarget {
 
 #[derive(Debug)]
 pub(crate) enum LoopEvent {
-    Wake,
+    /// Wake one specific window (`Some(id)`), or all open windows (`None`).
+    Wake(Option<HostWindowId>),
+    /// Shared process services (color scheme, clipboard, URLs, notifications) have pending events.
+    ServiceReady,
     AccessKit(AccessKitEvent),
     #[cfg(all(unix, not(target_os = "macos")))]
     EnableAccessibility,
@@ -57,18 +64,53 @@ impl From<AccessKitEvent> for LoopEvent {
 
 /// Wakes the host from any thread. Calls can be batched in one application update.
 #[derive(Clone, Debug)]
-pub struct Waker(EventLoopProxy<LoopEvent>);
+pub struct Waker {
+    proxy: EventLoopProxy<LoopEvent>,
+    target: Option<HostWindowId>,
+    service: bool,
+}
 
 impl Waker {
+    fn all(proxy: EventLoopProxy<LoopEvent>) -> Self {
+        Self {
+            proxy,
+            target: None,
+            service: false,
+        }
+    }
+
+    fn service(proxy: EventLoopProxy<LoopEvent>) -> Self {
+        Self {
+            proxy,
+            target: None,
+            service: true,
+        }
+    }
+
+    /// Returns a waker targeted at one specific window so idle sibling windows stay asleep.
+    #[must_use]
+    pub fn for_window(&self, id: HostWindowId) -> Self {
+        Self {
+            proxy: self.proxy.clone(),
+            target: Some(id),
+            service: false,
+        }
+    }
+
     /// Returns false once the event loop has closed.
     pub fn wake(&self) -> bool {
-        self.0.send_event(LoopEvent::Wake).is_ok()
+        let event = if self.service {
+            LoopEvent::ServiceReady
+        } else {
+            LoopEvent::Wake(self.target)
+        };
+        self.proxy.send_event(event).is_ok()
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
-    /// A compositor token to use when creating the first window.
+    /// A compositor token to use when creating the window.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
     /// Application ID used by Wayland and as the X11 window class.
     pub app_id: Option<String>,
@@ -107,6 +149,9 @@ pub enum Schedule {
     Redraw {
         deadline: Option<Instant>,
     },
+    /// Close this window. Exits the event loop when it is the last open window.
+    Close,
+    /// Close all windows and exit the event loop.
     Exit,
 }
 
@@ -122,29 +167,38 @@ pub enum DrawStatus {
     RetryAt(Instant),
 }
 
-/// Callbacks for a one-window host. All callbacks run on the event-loop thread.
+/// Callbacks for a multi-window host. All callbacks run on the event-loop thread.
 pub trait WindowApp {
     type Error: Error + 'static;
 
-    fn resume(
+    /// Called when a window has been created and its native surface is ready.
+    fn window_opened(
         &mut self,
+        id: HostWindowId,
         target: SurfaceTarget,
         window: &mut WindowServices<'_>,
         waker: Waker,
     ) -> Result<(), Self::Error>;
 
-    /// Release any surface tied to the old window.
+    /// Called when a [`WindowServices::open_window`] request fails to create a native window.
+    fn window_open_failed(&mut self, _id: HostWindowId, _error: String) {}
+
+    /// Called when a window has been closed and its native surface is gone.
+    fn window_closed(&mut self, id: HostWindowId);
+
+    /// Release all surfaces tied to open windows when the platform suspends the app.
     fn suspend(&mut self);
 
-    /// Advance application state and request drawing only when there is damage.
-    fn update(&mut self, update: Update<'_>) -> Result<Schedule, Self::Error>;
+    /// Advance application state for `id` and request drawing only when there is damage.
+    fn update(&mut self, id: HostWindowId, update: Update<'_>) -> Result<Schedule, Self::Error>;
 
-    /// Draw the current state. Call `before_present` immediately before presenting it.
+    /// Draw the current state for `id`. Call `before_present` immediately before presenting it.
     ///
     /// `exposed` is true when the window surface itself needs repainting (for example after an OS
     /// expose, un-occlusion, resize, or scale change), even if the application has no new damage.
     fn draw(
         &mut self,
+        id: HostWindowId,
         viewport: Viewport,
         exposed: bool,
         window: &mut WindowServices<'_>,
@@ -166,28 +220,33 @@ pub enum WindowError<E: Error + 'static> {
 pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowError<A::Error>> {
     let events = EventLoop::<LoopEvent>::with_user_event().build()?;
     let proxy = events.create_proxy();
-    let waker = Waker(proxy.clone());
-    let shared = SharedServices::new(&options.title, waker.clone());
+    let waker = Waker::all(proxy.clone());
+    let shared = SharedServices::new(&options.title, Waker::service(proxy.clone()));
     let mut host = Host {
-        options,
+        initial_options: Some(options),
         app,
         proxy,
         waker,
         shared,
-        window: None,
+        commands: WindowCommands::new(),
+        windows: HashMap::new(),
+        by_winit_id: HashMap::new(),
+        order: Vec::new(),
         error: None,
     };
     events.run_app(&mut host)?;
     host.error.map_or(Ok(()), Err)
 }
 
-/// Process-lifetime host services that survive window suspend/resume cycles.
+/// Process-lifetime host services shared across all open windows.
 ///
 /// All workers inside start lazily on first use, so opening a window spawns none of them.
 struct SharedServices {
     clipboard: Arc<ClipboardService>,
     urls: UrlOpener,
     notifications: NotificationService,
+    color_scheme_watcher: ColorSchemeWatcher,
+    system_color_scheme: Option<ColorScheme>,
 }
 
 impl SharedServices {
@@ -195,18 +254,23 @@ impl SharedServices {
         Self {
             clipboard: Arc::new(ClipboardService::new(waker.clone())),
             urls: UrlOpener::new(waker.clone()),
-            notifications: NotificationService::new(app_name, waker),
+            notifications: NotificationService::new(app_name, waker.clone()),
+            color_scheme_watcher: ColorSchemeWatcher::start(waker),
+            system_color_scheme: None,
         }
     }
 }
 
 struct Host<A: WindowApp> {
-    options: WindowOptions,
+    initial_options: Option<WindowOptions>,
     app: A,
     proxy: EventLoopProxy<LoopEvent>,
     waker: Waker,
     shared: SharedServices,
-    window: Option<OpenWindow>,
+    commands: WindowCommands,
+    windows: HashMap<HostWindowId, OpenWindow>,
+    by_winit_id: HashMap<WindowId, HostWindowId>,
+    order: Vec<HostWindowId>,
     error: Option<WindowError<A::Error>>,
 }
 
@@ -240,11 +304,11 @@ impl RedrawState {
 }
 
 struct OpenWindow {
+    id: HostWindowId,
     window: Arc<Window>,
     viewport: Viewport,
     services: WindowServiceState,
     accessibility: AccessibilityAdapter,
-    color_scheme_watcher: ColorSchemeWatcher,
     drag_drop: DragDropBatcher,
     translator: InputTranslator,
     input: Vec<Input>,
@@ -259,15 +323,17 @@ struct OpenWindow {
 
 impl OpenWindow {
     fn new(
+        id: HostWindowId,
         window: Arc<Window>,
         accessibility: AccessibilityAdapter,
         options: &WindowOptions,
-        waker: Waker,
+        known_system_scheme: Option<ColorScheme>,
         display: OwnedDisplayHandle,
     ) -> Self {
         let size = window.inner_size();
         let scale = valid_scale(window.scale_factor()).unwrap_or(1.0);
-        let initial_color_scheme = initial_system_color_scheme(&window, options.theme);
+        let initial_color_scheme =
+            known_system_scheme.or_else(|| initial_system_color_scheme(&window, options.theme));
         let services = WindowServiceState::new(
             options.title.clone(),
             options.theme,
@@ -276,11 +342,11 @@ impl OpenWindow {
             display,
         );
         Self {
+            id,
             viewport: Viewport {
                 physical_size: [size.width, size.height],
                 scale,
             },
-            color_scheme_watcher: ColorSchemeWatcher::start(waker),
             drag_drop: DragDropBatcher::default(),
             window,
             services,
@@ -297,7 +363,11 @@ impl OpenWindow {
         }
     }
 
-    fn services<'a>(&'a mut self, shared: &'a SharedServices) -> WindowServices<'a> {
+    fn services<'a>(
+        &'a mut self,
+        shared: &'a SharedServices,
+        commands: &'a mut WindowCommands,
+    ) -> WindowServices<'a> {
         WindowServices::new(
             &self.window,
             &mut self.services,
@@ -305,6 +375,7 @@ impl OpenWindow {
             &shared.clipboard,
             &shared.urls,
             &shared.notifications,
+            commands,
             self.viewport,
         )
     }
@@ -321,23 +392,6 @@ impl OpenWindow {
         }
         self.update_pending = true;
         self.redraw.mark_exposed();
-    }
-
-    fn drain_async_updates(&mut self, shared: &SharedServices) {
-        if let Some(update) = self.color_scheme_watcher.poll_latest()
-            && self.services.set_system_color_scheme(update.0)
-        {
-            self.enqueue(Input::ColorSchemeChanged(update.0));
-        }
-        for event in shared.clipboard.drain_events() {
-            self.enqueue(Input::Clipboard(event));
-        }
-        for event in shared.urls.drain_events() {
-            self.enqueue(Input::UrlOpened(event));
-        }
-        for event in shared.notifications.drain_events() {
-            self.enqueue(Input::Notification(event));
-        }
     }
 
     fn flush_coalesced(&mut self) {
@@ -439,48 +493,68 @@ impl OpenWindow {
         &mut self,
         app: &mut A,
         shared: &SharedServices,
-        event_loop: &ActiveEventLoop,
-    ) -> Result<(), A::Error> {
+        commands: &mut WindowCommands,
+    ) -> Result<PrepareOutcome, A::Error> {
         self.sync_viewport_from_window();
-        self.drain_async_updates(shared);
         self.flush_coalesced();
         let now = Instant::now();
         self.services.finish_activation(&self.window, now);
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
         if !self.update_pending && !due && self.input.is_empty() {
-            return Ok(());
+            return Ok(PrepareOutcome::KeepOpen);
         }
-        let schedule = app.update(Update {
-            viewport: self.viewport,
-            now,
-            first_key_at: self.first_key_at.take(),
-            input: &self.input,
-            window: WindowServices::new(
-                &self.window,
-                &mut self.services,
-                &mut self.accessibility,
-                &shared.clipboard,
-                &shared.urls,
-                &shared.notifications,
-                self.viewport,
-            ),
-        })?;
+        let schedule = app.update(
+            self.id,
+            Update {
+                viewport: self.viewport,
+                now,
+                first_key_at: self.first_key_at.take(),
+                input: &self.input,
+                window: WindowServices::new(
+                    &self.window,
+                    &mut self.services,
+                    &mut self.accessibility,
+                    &shared.clipboard,
+                    &shared.urls,
+                    &shared.notifications,
+                    commands,
+                    self.viewport,
+                ),
+            },
+        )?;
         self.input.clear();
         self.update_pending = false;
-        self.deadline = match schedule {
-            Schedule::Wait => None,
-            Schedule::UpdateAt(deadline) => Some(deadline),
+        match schedule {
+            Schedule::Wait => {
+                self.deadline = None;
+                Ok(PrepareOutcome::KeepOpen)
+            }
+            Schedule::UpdateAt(deadline) => {
+                self.deadline = Some(deadline);
+                Ok(PrepareOutcome::KeepOpen)
+            }
             Schedule::Redraw { deadline } => {
                 self.redraw.request_app();
-                deadline
+                self.deadline = deadline;
+                Ok(PrepareOutcome::KeepOpen)
+            }
+            Schedule::Close => {
+                self.deadline = None;
+                Ok(PrepareOutcome::CloseWindow)
             }
             Schedule::Exit => {
-                event_loop.exit();
-                None
+                self.deadline = None;
+                Ok(PrepareOutcome::ExitApp)
             }
-        };
-        Ok(())
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareOutcome {
+    KeepOpen,
+    CloseWindow,
+    ExitApp,
 }
 
 impl<A: WindowApp> Host<A> {
@@ -489,67 +563,181 @@ impl<A: WindowApp> Host<A> {
         event_loop.exit();
     }
 
-    fn open_window(
+    fn drain_shared_async_updates(&mut self) {
+        if let Some(update) = self.shared.color_scheme_watcher.poll_latest() {
+            self.shared.system_color_scheme = update.0;
+            for window in self.windows.values_mut() {
+                if window.services.set_system_color_scheme(update.0) {
+                    window.enqueue(Input::ColorSchemeChanged(update.0));
+                    window.update_pending = true;
+                }
+            }
+        }
+        let clipboard = self.shared.clipboard.drain_events();
+        let urls = self.shared.urls.drain_events();
+        let notifications = self.shared.notifications.drain_events();
+        if clipboard.is_empty() && urls.is_empty() && notifications.is_empty() {
+            return;
+        }
+        for window in self.windows.values_mut() {
+            for event in &clipboard {
+                window.enqueue(Input::Clipboard(event.clone()));
+            }
+            for event in &urls {
+                window.enqueue(Input::UrlOpened(event.clone()));
+            }
+            for event in &notifications {
+                window.enqueue(Input::Notification(event.clone()));
+            }
+            window.update_pending = true;
+        }
+    }
+
+    fn create_window(
         &mut self,
         event_loop: &ActiveEventLoop,
-    ) -> Result<OpenWindow, WindowError<A::Error>> {
-        let [width, height] = self.options.logical_size;
+        id: HostWindowId,
+        mut options: WindowOptions,
+    ) -> Result<(), WindowError<A::Error>> {
+        let [width, height] = options.logical_size;
         let attributes = Window::default_attributes()
             .with_visible(false)
-            .with_transparent(self.options.transparent)
-            .with_title(&self.options.title)
+            .with_transparent(options.transparent)
+            .with_title(&options.title)
             .with_inner_size(LogicalSize::new(width, height))
-            .with_theme(self.options.theme.map(Into::into));
+            .with_theme(options.theme.map(Into::into));
         #[cfg(all(unix, not(target_os = "macos")))]
         let attributes = {
             use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
             use winit::window::ActivationToken;
-            let attributes = if let Some(id) = &self.options.app_id {
-                let attributes = WindowAttributesExtWayland::with_name(attributes, id, id);
-                WindowAttributesExtX11::with_name(attributes, id, id)
+            let attributes = if let Some(app_id) = &options.app_id {
+                let attributes = WindowAttributesExtWayland::with_name(attributes, app_id, app_id);
+                WindowAttributesExtX11::with_name(attributes, app_id, app_id)
             } else {
                 attributes
             };
-            if let Some(token) = self.options.activation_token.take() {
+            if let Some(token) = options.activation_token.take() {
                 attributes.with_activation_token(ActivationToken::from_raw(token.into_string()))
             } else {
                 attributes
             }
         };
         let window = Arc::new(event_loop.create_window(attributes)?);
+        let winit_id = window.id();
         let accessibility = AccessibilityAdapter::new(event_loop, &window, self.proxy.clone());
         window.set_visible(true);
         let target = SurfaceTarget(Arc::clone(&window));
         let mut open = OpenWindow::new(
+            id,
             window,
             accessibility,
-            &self.options,
-            self.waker.clone(),
+            &options,
+            self.shared.system_color_scheme,
             event_loop.owned_display_handle(),
         );
+        let waker = self.waker.for_window(id);
+        let mut services = open.services(&self.shared, &mut self.commands);
         self.app
-            .resume(target, &mut open.services(&self.shared), self.waker.clone())
+            .window_opened(id, target, &mut services, waker)
             .map_err(WindowError::App)?;
-        Ok(open)
+        self.by_winit_id.insert(winit_id, id);
+        self.windows.insert(id, open);
+        self.order.push(id);
+        Ok(())
+    }
+
+    fn close_window(&mut self, id: HostWindowId, event_loop: &ActiveEventLoop) {
+        let Some(open) = self.windows.remove(&id) else {
+            return;
+        };
+        self.by_winit_id.remove(&open.window.id());
+        self.order.retain(|existing| *existing != id);
+        self.app.window_closed(id);
+        drop(open);
+        if self.windows.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn process_commands(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let mut opened_any = false;
+        while !self.commands.is_empty() && !event_loop.exiting() {
+            for command in self.commands.drain() {
+                match command {
+                    WindowCommand::Open { id, options } => {
+                        match self.create_window(event_loop, id, options) {
+                            Ok(()) => opened_any = true,
+                            Err(WindowError::Create(err)) => {
+                                self.app.window_open_failed(id, err.to_string());
+                            }
+                            Err(err) => {
+                                self.fail(event_loop, err);
+                                return opened_any;
+                            }
+                        }
+                    }
+                    WindowCommand::Focus(id) => {
+                        if let Some(open) = self.windows.get(&id) {
+                            open.window.set_minimized(false);
+                            open.window.focus_window();
+                        }
+                    }
+                    WindowCommand::Close(id) => {
+                        self.close_window(id, event_loop);
+                    }
+                }
+            }
+        }
+        opened_any
+    }
+
+    fn prepare_window(&mut self, id: HostWindowId, event_loop: &ActiveEventLoop) -> bool {
+        let outcome = {
+            let Some(window) = self.windows.get_mut(&id) else {
+                return false;
+            };
+            window.prepare(&mut self.app, &self.shared, &mut self.commands)
+        };
+        match outcome {
+            Ok(PrepareOutcome::KeepOpen) => false,
+            Ok(PrepareOutcome::CloseWindow) => {
+                self.close_window(id, event_loop);
+                true
+            }
+            Ok(PrepareOutcome::ExitApp) => {
+                event_loop.exit();
+                true
+            }
+            Err(error) => {
+                self.fail(event_loop, WindowError::App(error));
+                true
+            }
+        }
     }
 }
 
 impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_none() {
-            match self.open_window(event_loop) {
-                Ok(window) => self.window = Some(window),
-                Err(error) => self.fail(event_loop, error),
+        if self.windows.is_empty()
+            && let Some(options) = self.initial_options.take()
+        {
+            let id = self.commands.alloc_id();
+            if let Err(error) = self.create_window(event_loop, id, options) {
+                self.fail(event_loop, error);
+                return;
             }
+            let _ = self.process_commands(event_loop);
         }
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if !self.windows.is_empty() {
             self.app.suspend();
-            self.window = None;
+            self.windows.clear();
+            self.by_winit_id.clear();
+            self.order.clear();
         }
         event_loop.set_control_flow(ControlFlow::Wait);
     }
@@ -560,23 +748,37 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         event_loop: &ActiveEventLoop,
         event: LoopEvent,
     ) {
-        let Some(window) = &mut self.window else {
-            return;
-        };
         match event {
-            LoopEvent::Wake => {
-                window.drain_async_updates(&self.shared);
-                window.update_pending = true;
+            LoopEvent::Wake(Some(id)) => {
+                if let Some(window) = self.windows.get_mut(&id) {
+                    window.update_pending = true;
+                }
+            }
+            LoopEvent::Wake(None) => {
+                for window in self.windows.values_mut() {
+                    window.update_pending = true;
+                }
+            }
+            LoopEvent::ServiceReady => {
+                self.drain_shared_async_updates();
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             LoopEvent::EnableAccessibility => {
-                window.accessibility.activate_platform_adapter(
-                    event_loop,
-                    &window.window,
-                    self.proxy.clone(),
-                );
+                for window in self.windows.values_mut() {
+                    window.accessibility.activate_platform_adapter(
+                        event_loop,
+                        &window.window,
+                        self.proxy.clone(),
+                    );
+                }
             }
-            LoopEvent::AccessKit(ak_event) if ak_event.window_id == window.window.id() => {
+            LoopEvent::AccessKit(ak_event) => {
+                let Some(&host_id) = self.by_winit_id.get(&ak_event.window_id) else {
+                    return;
+                };
+                let Some(window) = self.windows.get_mut(&host_id) else {
+                    return;
+                };
                 match ak_event.window_event {
                     AccessKitWindowEvent::InitialTreeRequested => {
                         window.accessibility.on_initial_tree_requested();
@@ -593,32 +795,35 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                     }
                 }
             }
-            LoopEvent::AccessKit(_) => {}
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(window) = self
-            .window
-            .as_mut()
-            .filter(|window| window.window.id() == id)
-        else {
+        let Some(&host_id) = self.by_winit_id.get(&id) else {
             return;
         };
-        window
-            .accessibility
-            .process_window_event(&window.window, &event);
+        if let Some(window) = self.windows.get_mut(&host_id) {
+            window
+                .accessibility
+                .process_window_event(&window.window, &event);
+        } else {
+            return;
+        }
         match event {
             WindowEvent::Resized(size) => {
-                let scale =
-                    valid_scale(window.window.scale_factor()).unwrap_or(window.viewport.scale);
-                window.set_viewport(Viewport {
-                    physical_size: [size.width, size.height],
-                    scale,
-                });
+                if let Some(window) = self.windows.get_mut(&host_id) {
+                    let scale =
+                        valid_scale(window.window.scale_factor()).unwrap_or(window.viewport.scale);
+                    window.set_viewport(Viewport {
+                        physical_size: [size.width, size.height],
+                        scale,
+                    });
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(scale) = valid_scale(scale_factor) {
+                if let Some(scale) = valid_scale(scale_factor)
+                    && let Some(window) = self.windows.get_mut(&host_id)
+                {
                     let size = window.window.inner_size();
                     window.set_viewport(Viewport {
                         physical_size: [size.width, size.height],
@@ -627,79 +832,125 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                 }
             }
             WindowEvent::Occluded(value) => {
-                window.occluded = value;
-                if !value {
-                    window.redraw.mark_exposed();
+                if let Some(window) = self.windows.get_mut(&host_id) {
+                    window.occluded = value;
+                    if !value {
+                        window.redraw.mark_exposed();
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = draw(&mut self.app, window, &self.shared, event_loop) {
-                    self.fail(event_loop, WindowError::App(error));
+                self.drain_shared_async_updates();
+                if self.prepare_window(host_id, event_loop) || event_loop.exiting() {
+                    let _ = self.process_commands(event_loop);
+                    return;
+                }
+                let draw_result = if let Some(window) = self.windows.get_mut(&host_id)
+                    && window.can_draw()
+                {
+                    let exposed = window.redraw.take_exposed();
+                    let viewport = window.viewport;
+                    let win_handle = Arc::clone(&window.window);
+                    let mut services = window.services(&self.shared, &mut self.commands);
+                    let status = self
+                        .app
+                        .draw(host_id, viewport, exposed, &mut services, || {
+                            win_handle.pre_present_notify();
+                        });
+                    Some(status)
+                } else {
+                    None
+                };
+                if let Some(result) = draw_result {
+                    match result {
+                        Ok(status) => {
+                            if let Some(window) = self.windows.get_mut(&host_id) {
+                                match status {
+                                    DrawStatus::Complete => window.retry = None,
+                                    DrawStatus::Continue => {
+                                        window.retry = None;
+                                        window.update_pending = true;
+                                    }
+                                    DrawStatus::RetryAt(deadline) => window.retry = Some(deadline),
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.fail(event_loop, WindowError::App(error));
+                            return;
+                        }
+                    }
+                }
+                let _ = self.process_commands(event_loop);
+            }
+            WindowEvent::Destroyed => {
+                self.close_window(host_id, event_loop);
+            }
+            input => {
+                if let Some(window) = self.windows.get_mut(&host_id) {
+                    window.queue_event(input);
                 }
             }
-            WindowEvent::Destroyed => event_loop.exit(),
-            input => window.queue_event(input),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(window) = &mut self.window else {
-            return;
-        };
-        if let Err(error) = window.prepare(&mut self.app, &self.shared, event_loop) {
-            self.fail(event_loop, WindowError::App(error));
+        if self.windows.is_empty() || event_loop.exiting() {
             return;
         }
-        if event_loop.exiting() {
-            return;
-        }
-        let retry = window
-            .retry
-            .filter(|retry| window.can_draw() && *retry > Instant::now());
-        if window.retry.is_some() && retry.is_none() {
-            window.redraw.request_app();
-        }
-        window.retry = retry;
-        if window.redraw.is_pending() && window.can_draw() {
-            window.window.request_redraw();
-        }
-        let deadline = window
-            .deadline
-            .into_iter()
-            .chain(window.retry)
-            .chain(window.services.activation.deadline())
-            .min();
-        event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-    }
-}
+        self.drain_shared_async_updates();
 
-fn draw<A: WindowApp>(
-    app: &mut A,
-    window: &mut OpenWindow,
-    shared: &SharedServices,
-    event_loop: &ActiveEventLoop,
-) -> Result<(), A::Error> {
-    window.prepare(app, shared, event_loop)?;
-    if window.can_draw() && !event_loop.exiting() {
-        let exposed = window.redraw.take_exposed();
-        let viewport = window.viewport;
-        let win_handle = Arc::clone(&window.window);
-        let status = {
-            let mut services = window.services(shared);
-            app.draw(viewport, exposed, &mut services, || {
-                win_handle.pre_present_notify();
-            })?
-        };
-        match status {
-            DrawStatus::Complete => window.retry = None,
-            DrawStatus::Continue => {
-                window.retry = None;
-                window.update_pending = true;
+        // Loop once more if a command opened a new window so it gets its initial prepare & redraw
+        // right away in this pass.
+        loop {
+            let ids = self.order.clone();
+            for id in ids {
+                if event_loop.exiting() {
+                    return;
+                }
+                let _ = self.prepare_window(id, event_loop);
             }
-            DrawStatus::RetryAt(deadline) => window.retry = Some(deadline),
+            if event_loop.exiting() {
+                return;
+            }
+            if !self.process_commands(event_loop) {
+                break;
+            }
         }
+
+        if self.windows.is_empty() || event_loop.exiting() {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut min_deadline: Option<Instant> = None;
+        for id in &self.order {
+            let Some(window) = self.windows.get_mut(id) else {
+                continue;
+            };
+            let retry = window
+                .retry
+                .filter(|retry| window.can_draw() && *retry > now);
+            if window.retry.is_some() && retry.is_none() {
+                window.redraw.request_app();
+            }
+            window.retry = retry;
+            if window.redraw.is_pending() && window.can_draw() {
+                window.window.request_redraw();
+            }
+            let window_deadline = window
+                .deadline
+                .into_iter()
+                .chain(window.retry)
+                .chain(window.services.activation.deadline())
+                .min();
+            min_deadline = match (min_deadline, window_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        event_loop.set_control_flow(min_deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
-    Ok(())
 }
 
 fn valid_scale(scale: f64) -> Option<f64> {

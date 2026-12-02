@@ -303,79 +303,33 @@ palettes, toasts, and popovers) are strictly opt-in from `tui-lipan` and off by 
     full cell box (so overlays sliding across a viewport edge do not acquire fake corners at the
     window border).
 
-## Multiple windows (design note — ask before building)
+## Multiple windows
 
-### Model: one `HostedApp` per window vs. one app with two frames
+Implemented under Model 1 (one `HostedApp` per OS window) with host-neutral window requests in
+`tui-lipan` and a shared GPU/font context in `tui-lipan-desktop`:
 
-There are two possible models for a second OS window:
-
-1. **One `HostedApp` per window (recommended)**: Each OS window owns its own `HostedApp`,
-   `NodeTree`, `FocusManager`, `OverlayManager`, `Presentation`, `FrameScene`, and swapchain
-   surface. Domain state shared across windows (for `rozi`: the session/workspace/pane controller
-   or daemon client, theme updates, font zoom) lives outside `HostedApp` behind `Arc`/channels and
-   wakes whichever windows changed via per-window `Waker`s.
-2. **One `HostedApp` producing multiple frames**: One `HostedApp` manages multiple `WindowId`
-   viewports inside `tui-lipan`, routing `WindowId` through `HostEvent`, `HostServices`,
-   `PresentationFrame`, `Presented`, `FocusManager`, `OverlayManager`, and accessibility.
-
-**Why Model 1 fits `tui-lipan` and `rozi` better**:
-- `tui-lipan` stays strictly single-viewport with zero `WindowId` complexity leaked onto terminal
-  hosts, `TestBackend`, or `PresentationFrame`.
-- Per-window `scale_factor`, `cell_size`, resize coalescing, damage tracking, and `PresentOutcome`
-  stay isolated; a busy window never forces damage or layout on an idle sibling window.
-- Overlays (`Modal`, `Popover`, `Toast`) naturally belong to and clip within the window that opened
-  them.
-- `rozi` already decouples its multiplexer state (sessions, workspaces, PTYs) from the UI root, so
-  a detached window mounts cleanly as another `HostedApp` attached to the same workspace state.
-
-### Focus, input, and idle scheduling
-
-- Each window owns its own `FocusManager`, `InputTranslator`, `AccessibilityAdapter`, and IME
-  state. OS window focus/blur maps to `HostEvent::Focus(true/false)` on that window's `HostedApp`,
-  so only the OS-focused window owns active IME preedit and shows an active focus/caret state,
-  while unfocused windows retain their remembered focused widget across alt-tab.
-- `crates/window` evolves `Host` from `window: Option<ActiveWindow>` to
-  `windows: HashMap<WindowId, ActiveWindow>` on the single `winit` event loop. `LoopEvent::Wake`
-  carries a `WindowId` (or wakes all), `ControlFlow::WaitUntil` picks the earliest deadline across
-  all windows, and only damaged windows request a redraw — preserving the zero-idle-cost invariant
-  per window.
-- Closing a window dispatches `HostEvent::CloseRequested` to that window's `HostedApp`; the event
-  loop exits only when the last window closes (or on an explicit app-wide quit).
-
-### Shared vs. per-window services and GPU resources
-
-- **Process-shared** (allocated once in the host, surviving individual window close):
-  - `SharedServices` in `crates/window` (already split out!): `ClipboardService`, `UrlOpener`,
-    `NotificationService`, and system `ColorSchemeWatcher`.
-  - GPU `wgpu::Instance`, `Adapter`, `Device`, `Queue`, pipelines, and glyph atlas (splitting
-    `crates/render::Renderer` into a shared `GpuContext` + lightweight per-window `WindowTarget`
-    so N windows do not allocate N Vulkan devices or duplicate font atlases).
-- **Per-window**: `winit::Window`, `wgpu::Surface` swapchain, `DamageTracker`, `FrameScene`,
-  `WindowServiceState` (title, pointer shape, caret rect / IME cursor area), `HostedApp`, and
-  `Waker(WindowId)`.
-
-### `rozi` use case: detach a workspace into its own window
-
-1. The user runs "Detach workspace to new window" from window 1.
-2. `rozi` removes that workspace from window 1's tab strip without touching its running PTYs or
-   `TerminalScreen` state, and sends a host request `open_window(WindowOptions, factory)` via a
-   host-provided `DesktopHandle`.
-3. `tui-lipan-desktop` creates the new `winit::Window` on the active event loop, attaches a
-   `WindowTarget` sharing the existing `GpuContext`, and mounts the new `HostedApp` bound to that
-   detached workspace.
-4. Closing the detached window either re-attaches the workspace into window 1 or closes it (after
-   any confirmation modal inside the detached window); command-based "Move workspace/pane to window"
-   works immediately through shared controller state, while cross-window drag-and-drop can layer on
-   later using host window hit-testing or a custom MIME drag payload.
-
-### Questions to confirm before building
-
-1. Confirm **Model 1** (one `HostedApp` per window + multi-window host in `tui-lipan-desktop`) vs.
-   Model 2 (multi-frame `HostedApp` inside `tui-lipan`)?
-2. Should window-lifecycle requests (`open_window` / `focus_window` / `close_window`) live on a
-   desktop-only `DesktopHandle` (no `tui-lipan` API change) or as an optional `HostServices`
-   extension in `tui-lipan`?
-3. Confirm splitting `crates/render::Renderer` into a shared `GpuContext` + per-window swapchain
-   target so multiple windows share one GPU device and glyph atlas?
-4. Should cross-window drag-and-drop be part of the first multi-window pass, or start with
-   command-based detach/re-attach?
+- **Host-neutral `HostServices` requests (`tui-lipan`)**: `HostServices::{supports_windows,
+  open_window, focus_window, close_window}` (and pane-gated `HostHandle` equivalents that always
+  refuse `Origin::Pane` and sanitize titles) let applications ask for additional OS windows without
+  depending on `tui-lipan-desktop`. `WindowRequest` carries app-owned data via either
+  `WindowRequest::component(app, component, props)` (mounting a `BoxedHostedApp`) or
+  `WindowRequest::opaque(payload)`. Terminal hosts keep the default `false` / `Unsupported`.
+- **Cross-window `Link::send` wakeups (`tui-lipan`)**: `HostedApp` enables `wake_on_dispatch`
+  outside `advance()` (suppressed during `advance()` via an RAII guard) so a sibling window calling
+  `link.send(...)` wakes an idle window's `HostedApp` waker immediately without spurious self-wakes
+  or changes to terminal/headless behavior.
+- **Shared GPU and glyph atlas (`crates/render`, `crates/desktop`)**: `Renderer` is split into a
+  shared `GpuContext` (one `wgpu::Instance`, `Adapter`, `Device`, `Queue`, pipelines, single glyph
+  atlas, and shared 320 MiB image cache keyed by `(target_id, ImageId)`) and per-window
+  `WindowTarget`s. `DesktopApp` shares one `FontPool` keyed by display scale across all windows so
+  windows at the same scale share identical `GlyphKey` epochs and hit the single GPU glyph atlas.
+  Device loss increments `GpuContext`'s generation so every `WindowTarget` rebuilds its swapchain
+  and repaints cleanly; closing a window calls `GpuContext::release_target` to free its textures.
+- **Multi-window event loop (`crates/window`)**: `Host` manages `HashMap<HostWindowId, OpenWindow>`
+  with per-window `Waker::for_window(id)` (`LoopEvent::Wake(Some(id))`), one shared
+  `ColorSchemeWatcher` / clipboard / URL / notification service (`LoopEvent::ServiceReady`),
+  `WindowServices::{open_window, focus_window, close_window}`, and `Schedule::Close` (closing that
+  window and exiting the event loop only when the last window closes). Idle windows do zero updates,
+  zero redraws, and zero wakeups.
+- **Command-based detach / re-attach**: Demonstrated by `examples/multi_window.rs` (`gallery
+  multi_window`). Cross-window drag-and-drop is deferred to a later pass.

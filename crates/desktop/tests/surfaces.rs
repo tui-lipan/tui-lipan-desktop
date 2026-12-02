@@ -44,6 +44,7 @@ fn key(code: KeyCode) -> HostEvent {
 
 struct DrivenHost<C: Component> {
     hosted: HostedApp<C>,
+    fonts: Fonts,
     scene: FrameScene,
     size: PixelSize,
     renderer: Option<Renderer>,
@@ -66,11 +67,12 @@ impl<C: Component<Properties = ()>> DrivenHost<C> {
             (),
         )
         .expect("hosted app");
-        let scene = FrameScene::new(fonts, Palette::dark());
+        let scene = FrameScene::new(Palette::dark());
         let renderer =
             render_gpu.then(|| Renderer::offscreen(AdapterChoice::System).expect("offscreen GPU"));
         Self {
             hosted,
+            fonts,
             scene,
             size,
             renderer,
@@ -85,12 +87,14 @@ impl<C: Component<Properties = ()>> DrivenHost<C> {
                     if let Some(frame) = self.hosted.frame().expect("frame") {
                         let gen_id = frame.generation;
                         let surface_count = frame.surfaces.len();
-                        self.scene.update(&frame, self.size);
+                        self.scene.update(&mut self.fonts, &frame, self.size);
                         let converted = self.scene.last_converted_cells();
                         drop(frame);
                         if let Some(renderer) = &mut self.renderer {
-                            let (scene, fonts) = self.scene.rendering().expect("scene");
-                            renderer.render(scene, fonts, || {}).expect("render");
+                            let scene = self.scene.scene().expect("scene");
+                            renderer
+                                .render(scene, &mut self.fonts, || {})
+                                .expect("render");
                         }
                         self.scene.submitted();
                         self.hosted.presented(gen_id, PresentOutcome::Presented);
@@ -369,7 +373,7 @@ fn restacking_toasts_glide_with_zero_cells_converted_and_match_pixels() {
     single.step_frame();
     multi.step_frame();
 
-    let cell_h = i32::try_from(multi.scene.metrics().cell.height).expect("cell height");
+    let cell_h = i32::try_from(multi.fonts.metrics().cell.height).expect("cell height");
     let mut single_glide_cells = 0usize;
     let mut multi_glide_cells = 0usize;
     let mut glide_frames = 0usize;
@@ -718,7 +722,7 @@ fn step_overlay_motion<C: Component<Properties = ()>>(
     skip_first: bool,
     capture_frame: Option<usize>,
 ) -> MotionSummary {
-    let cell_h = i32::try_from(multi.scene.metrics().cell.height).expect("cell height");
+    let cell_h = i32::try_from(multi.fonts.metrics().cell.height).expect("cell height");
     let mut summary = MotionSummary {
         frames: 0,
         single_cells: 0,
@@ -1411,7 +1415,7 @@ fn pixel_scroll_moves_clipped_surface_by_pixels_with_zero_motion_cells_and_settl
     ] {
         let mut single = DrivenHost::new(PixelScrollScenario { kind }, 64, 16, 1, true);
         let mut multi = DrivenHost::new(PixelScrollScenario { kind }, 64, 16, 16, true);
-        let cell_h_u32 = multi.scene.metrics().cell.height;
+        let cell_h_u32 = multi.fonts.metrics().cell.height;
         let cell_h = f64::from(cell_h_u32);
         let quarter = (cell_h_u32 / 4).max(1);
         let step_px = f64::from(quarter);
@@ -1716,7 +1720,7 @@ fn animated_panes_move_and_resize_on_surfaces_with_zero_motion_cells_and_deferre
     single.step_frame();
     assert_eq!(multi.step_frame().expect("swap start").0, 3);
 
-    let cell_w = i32::try_from(multi.scene.metrics().cell.width).expect("cell width");
+    let cell_w = i32::try_from(multi.fonts.metrics().cell.width).expect("cell width");
     let (mut swap_frames, mut swap_cells, mut saw_subcell) = (0usize, 0usize, false);
     for _ in 0..8 {
         single.hosted.advance_clock(Duration::from_millis(24));
@@ -1850,7 +1854,7 @@ fn terminal_pane_pixel_scrolls_with_zero_motion_cells_live_output_and_pixel_pari
     );
     single.step_frame();
     multi.step_frame();
-    let cell_h_u32 = multi.scene.metrics().cell.height;
+    let cell_h_u32 = multi.fonts.metrics().cell.height;
     let cell_h = i32::try_from(cell_h_u32).expect("cell height");
 
     // Step 1: +5 px scrolls up into terminal scrollback and splits a clipped scroll surface.

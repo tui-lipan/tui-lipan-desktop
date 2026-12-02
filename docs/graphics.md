@@ -49,6 +49,17 @@ graphics protocol.
   monochrome or palette effects mix are looked up at 64 levels a channel, at most two values off.
 - An animation or a video in a pane redraws only the image. A window with still images draws nothing.
 
+## Multiple windows
+
+Applications can open, focus, and close additional OS windows through tui-lipan's optional
+`HostServices` window requests (`open_window`, `focus_window`, `close_window`; terminals answer
+`Unsupported`). Each OS window runs its own `HostedApp` on the shared event loop while sharing one
+GPU device (`GpuContext`), pipelines, image budget, and per-scale font/glyph atlas (`FontPool`).
+Wakers target individual windows so idle windows perform zero wakeups and zero redraws while a
+sibling updates. Closing a non-last window frees its GPU surface and cached textures while keeping
+the remaining windows open; closing the last window ends the event loop. Try the `multi_window`
+example (`gallery multi_window`) for command-based detach and re-attach with live shared state.
+
 ## Memory
 
 | Limit | Value |

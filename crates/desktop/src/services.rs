@@ -1,12 +1,13 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use tui_lipan::host::{
     ActivationOutcome, ActivationToken, ClipboardFormat as HostClipboardFormat,
-    ClipboardSelection as HostClipboardSelection, HostServices, Notification as HostNotification,
-    Reply, ServiceError as HostServiceError, ServiceResult,
+    ClipboardSelection as HostClipboardSelection, HostServices, HostWindowId,
+    Notification as HostNotification, Reply, ServiceError as HostServiceError, ServiceResult,
+    WindowRequest,
 };
 use tui_lipan::style::{
     ColorScheme as HostColorScheme, HostTerminalColors, PointerShape, Rect as CellRect,
@@ -21,6 +22,16 @@ use tui_lipan_desktop_window::{
 };
 
 use crate::palette::Palette;
+
+/// Multi-window operations queued by a `HostedApp` and executed by `DesktopApp`.
+pub(crate) enum WindowOp {
+    Open {
+        request: WindowRequest,
+        reply: Reply<HostWindowId>,
+    },
+    Focus(HostWindowId),
+    Close(HostWindowId),
+}
 
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
 enum WindowAction {
@@ -37,10 +48,12 @@ enum WindowAction {
         reply: Reply,
     },
     RingBell,
+    WindowOp(WindowOp),
 }
 
 struct BridgeState {
     clipboard: Option<Arc<ClipboardService>>,
+    live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
     color_scheme: Option<ColorScheme>,
     palette: HostTerminalColors,
     actions: Vec<WindowAction>,
@@ -60,12 +73,14 @@ pub(crate) struct ServiceBridge {
 impl ServiceBridge {
     pub(crate) fn new(
         clipboard: Option<Arc<ClipboardService>>,
+        live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
         color_scheme: Option<ColorScheme>,
         palette: &Palette,
     ) -> Self {
         Self {
             state: Rc::new(RefCell::new(BridgeState {
                 clipboard,
+                live_windows,
                 color_scheme,
                 palette: palette.to_host_colors(),
                 actions: Vec::new(),
@@ -91,9 +106,15 @@ impl ServiceBridge {
         self.state.borrow_mut().palette = palette.to_host_colors();
     }
 
-    /// Applies queued host service actions onto the active native window.
-    pub(crate) fn flush(&self, window: &mut WindowServices<'_>, cell_pixels: [u32; 2]) {
+    /// Applies queued host service actions onto the active native window, returning any
+    /// multi-window lifecycle operations for `DesktopApp` to execute.
+    pub(crate) fn flush(
+        &self,
+        window: &mut WindowServices<'_>,
+        cell_pixels: [u32; 2],
+    ) -> Vec<WindowOp> {
         let actions = std::mem::take(&mut self.state.borrow_mut().actions);
+        let mut window_ops = Vec::new();
         for action in actions {
             match action {
                 WindowAction::SetTitle(title) => window.set_title(&title),
@@ -127,8 +148,10 @@ impl ServiceBridge {
                 WindowAction::RingBell => {
                     window.request_attention(Some(Attention::Informational));
                 }
+                WindowAction::WindowOp(op) => window_ops.push(op),
             }
         }
+        window_ops
     }
 
     pub(crate) fn handle_clipboard_event(&self, event: &ClipboardEvent) {
@@ -179,6 +202,18 @@ impl ServiceBridge {
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_window_ops_for_test(&self) -> Vec<WindowOp> {
+        let actions = std::mem::take(&mut self.state.borrow_mut().actions);
+        actions
+            .into_iter()
+            .filter_map(|action| match action {
+                WindowAction::WindowOp(op) => Some(op),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -300,6 +335,45 @@ impl HostServices for DesktopHostServices {
 
     fn palette(&mut self) -> ServiceResult<HostTerminalColors> {
         Ok(self.state.borrow().palette)
+    }
+
+    fn supports_windows(&self) -> bool {
+        true
+    }
+
+    fn open_window(&mut self, request: WindowRequest, reply: Reply<HostWindowId>) {
+        self.state
+            .borrow_mut()
+            .actions
+            .push(WindowAction::WindowOp(WindowOp::Open { request, reply }));
+    }
+
+    fn focus_window(&mut self, id: HostWindowId) -> ServiceResult {
+        let mut state = self.state.borrow_mut();
+        if !state.live_windows.borrow().contains(&id) {
+            return Err(HostServiceError::Failed(format!(
+                "window {} is not open",
+                id.0
+            )));
+        }
+        state
+            .actions
+            .push(WindowAction::WindowOp(WindowOp::Focus(id)));
+        Ok(())
+    }
+
+    fn close_window(&mut self, id: HostWindowId) -> ServiceResult {
+        let mut state = self.state.borrow_mut();
+        if !state.live_windows.borrow().contains(&id) {
+            return Err(HostServiceError::Failed(format!(
+                "window {} is not open",
+                id.0
+            )));
+        }
+        state
+            .actions
+            .push(WindowAction::WindowOp(WindowOp::Close(id)));
+        Ok(())
     }
 }
 
@@ -455,12 +529,18 @@ mod tests {
     #[test]
     fn host_services_bridge_reports_palette_scheme_and_immediate_actions() {
         let palette = Palette::dark();
-        let bridge = ServiceBridge::new(None, Some(ColorScheme::Dark), &palette);
+        let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
+        let bridge = ServiceBridge::new(None, live, Some(ColorScheme::Dark), &palette);
         let mut host = bridge.host_services();
 
         assert_eq!(host.color_scheme(), Ok(HostColorScheme::Dark));
         assert_eq!(host.palette(), Ok(palette.to_host_colors()));
         assert!(!host.supports_drag_and_drop());
+        assert!(host.supports_windows());
+        assert!(host.focus_window(HostWindowId(1)).is_ok());
+        assert!(host.focus_window(HostWindowId(99)).is_err());
+        assert!(host.close_window(HostWindowId(1)).is_ok());
+        assert!(host.close_window(HostWindowId(99)).is_err());
         assert!(host.set_title("Editor").is_ok());
         assert!(host.set_pointer(Some(PointerShape::Text)).is_ok());
         assert!(
@@ -478,7 +558,8 @@ mod tests {
     #[test]
     fn async_replies_round_trip_through_service_bridge_events() {
         let palette = Palette::dark();
-        let bridge = ServiceBridge::new(None, Some(ColorScheme::Dark), &palette);
+        let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
+        let bridge = ServiceBridge::new(None, live, Some(ColorScheme::Dark), &palette);
         let profile = HostProfile::new(
             40,
             4,

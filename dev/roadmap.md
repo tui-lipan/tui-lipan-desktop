@@ -187,8 +187,10 @@ need live verification, signing and installers.
   linear-corrected text and unchanged idle cost: done, unreleased.
 - Opt-in host-drawn rounded clips and soft drop shadows for overlay surfaces (`OverlayChrome` /
   `Theme::overlay_chrome`, off by default, terminal output unchanged): done, unreleased.
-- Next: multiple windows (design note in `dev/design/surfaces.md`; pending confirmation before
-  building).
+- Multiple native OS windows (Model 1: one `HostedApp` per window) via host-neutral
+  `HostServices::{open_window, focus_window, close_window}`, shared `GpuContext` + per-window
+  `WindowTarget` + shared per-scale glyph atlas, per-window idle zero wakeups, and command-based
+  detach/re-attach (`multi_window` gallery example): done, unreleased.
 
 ## Not planned
 

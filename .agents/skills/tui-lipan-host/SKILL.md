@@ -20,7 +20,8 @@ fails, re-read that area and correct this skill:
 
 | Concern | Where in tui-lipan |
 | --- | --- |
-| Run loop | `AppRunner::run` in `src/app/runner/terminal_loop.rs`; hosts drive `HostedApp` (`runner/hosted.rs`) |
+| Run loop | `AppRunner::run` in `src/app/runner/terminal_loop.rs`; hosts drive `HostedApp` / `BoxedHostedApp` (`runner/hosted.rs`) |
+| Multi-window requests | `HostServices::{supports_windows, open_window, focus_window, close_window}` and `WindowRequest` in `src/host/services.rs`; pane-gated in `src/host/gate.rs` |
 | Loop events | `RunnerEvent` in `runner/mod.rs`; input arrives as `Host(HostEvent)` from every reader |
 | Reading host input | `PlatformInputCoordinator` in `runner/terminal_loop.rs`: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
 | crossterm to tui-lipan events | `src/app/input/convert.rs`; types in `src/core/event.rs` |
@@ -62,6 +63,8 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
 - Image occlusions, backdrops and several style scopes are thread-local guards around `render`.
 - The web backend is `TestBackend` to ANSI to xterm.js. It is not a native renderer.
 - `CommandWake` already runs a hook from whichever thread notifies. It is crate-private.
+  `HostedApp` sets `wake_on_dispatch` outside `advance()` (suppressed inside `advance()`) so
+  cross-window `Link::send` wakes an idle sibling window without spurious self-wakes.
 
 ## TestBackend as a temporary host
 
