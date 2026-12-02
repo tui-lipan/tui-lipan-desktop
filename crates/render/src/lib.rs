@@ -13,6 +13,7 @@ mod layout;
 mod paint;
 mod pixels;
 mod quads;
+mod recolors;
 mod renderer;
 mod scene;
 mod textures;
@@ -27,6 +28,6 @@ pub use pixels::Pixels;
 pub use renderer::{Outcome, Renderer, Skip};
 pub use scene::{
     BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind, Glyph, Image, ImageId,
-    ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Rgba, Row, Scene, Surface,
-    SurfaceId,
+    ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Recolor, RecolorArea,
+    RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface, SurfaceId,
 };

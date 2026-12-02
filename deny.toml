@@ -34,7 +34,9 @@ deny = [
     { crate = "cosmic-text", wrappers = ["tui-lipan-desktop-text"] },
     { crate = "tui-lipan", wrappers = ["tui-lipan-desktop", "tui-lipan-desktop-window"] },
     # tui-lipan keeps its terminal backend private; nothing here may reach around it.
-    { crate = "ratatui", wrappers = ["tui-lipan"] },
+    # ratatui-image is tui-lipan's own image backend, reached only through its `image` feature, as
+    # ratatui-crossterm is for crossterm.
+    { crate = "ratatui", wrappers = ["tui-lipan", "ratatui-image"] },
     { crate = "crossterm", wrappers = ["tui-lipan", "ratatui-crossterm", "crokey", "crokey-proc_macros"] },
 ]
 

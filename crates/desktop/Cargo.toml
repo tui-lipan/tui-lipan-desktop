@@ -15,7 +15,8 @@ tui-lipan-desktop-render.workspace = true
 tui-lipan-desktop-window.workspace = true
 
 [dev-dependencies]
-tui-lipan = { workspace = true, features = ["terminal"] }
+png.workspace = true
+tui-lipan = { workspace = true, features = ["terminal", "image"] }
 tui-lipan-desktop-window = { workspace = true, features = ["key-fixtures"] }
 serde_json.workspace = true
 

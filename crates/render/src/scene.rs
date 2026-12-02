@@ -31,6 +31,8 @@ pub struct Scene {
     pub cursor: Option<Cursor>,
     /// Every image a surface places, each once.
     pub images: Vec<Image>,
+    /// Every recolor a placement applies, each once.
+    pub recolors: Vec<Recolor>,
 }
 
 /// Identifies a surface from one scene to the next. Unique within a scene.
@@ -192,6 +194,61 @@ pub struct ImagePlacement {
     /// The parts of `dest` that show, in surface pixels. They do not overlap.
     pub visible: Vec<PixelRect>,
     pub plane: ImagePlane,
+    /// Parts of `dest` whose pixels are recolored before they are filtered. They do not overlap.
+    pub recolored: Vec<RecolorArea>,
+}
+
+/// Part of a placement that a recolor applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecolorArea {
+    /// In surface pixels.
+    pub area: PixelRect,
+    pub recolor: RecolorId,
+}
+
+/// Names a recolor from one scene to the next: the same id is the same table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RecolorId(pub u64);
+
+/// A recolor some placement applies.
+#[derive(Clone)]
+pub struct Recolor {
+    pub id: RecolorId,
+    /// Read when the renderer does not have the table.
+    pub source: Rc<dyn RecolorSource>,
+}
+
+impl fmt::Debug for Recolor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recolor")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Recolor {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+/// Where a recolor's table comes from.
+pub trait RecolorSource {
+    fn table(&self) -> RecolorTable<'_>;
+}
+
+/// What a recolor makes of an 8-bit sRGB color, not premultiplied. Alpha stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecolorTable<'a> {
+    /// Value `v` of red, green or blue becomes `channels[0][v]`, `channels[1][v]` or
+    /// `channels[2][v]`.
+    Channels(&'a [[u8; 256]; 3]),
+    /// The color whose channels are in levels `r`, `g` and `b` of `levels` (`value * levels /
+    /// 256`) becomes `colors[(r * levels + g) * levels + b]`.
+    Cube {
+        levels: usize,
+        colors: &'a [[u8; 3]],
+    },
 }
 
 /// Both planes are above cell backgrounds.

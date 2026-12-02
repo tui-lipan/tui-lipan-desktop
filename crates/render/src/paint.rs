@@ -15,6 +15,7 @@ use crate::{
     gpu::{Batch, Draw, Gpu, Into, Pass},
     layout,
     quads::{IMAGE_STRIDE, ImageQuad, Paint, Quad, STRIDE},
+    recolors,
     scene::{
         Cursor, CursorShape, Decoration, DecorationKind, Glyph, ImagePlane, Rgba, Row, Scene,
         Surface,
@@ -213,17 +214,35 @@ impl<'a> Painter<'a> {
                 continue;
             };
             let dest = layout::shifted(placement.dest, origin);
-            let quad = |area| ImageQuad {
-                area,
-                dest,
-                source: texture.texels(placement.source),
-            };
-            let quads: Vec<ImageQuad> = (placement.visible.iter())
+            let source = texture.texels(placement.source);
+            let mut plain: Vec<Area> = (placement.visible.iter())
                 .map(|visible| layout::shifted(*visible, origin).intersect(dest))
                 .map(|area| area.intersect(ink.clip))
                 .filter(|area| !area.is_empty())
-                .map(quad)
                 .collect();
+            let mut quads = Vec::new();
+            for recolored in &placement.recolored {
+                let Some(recolor) = self.gpu.recolors.get(recolored.recolor) else {
+                    continue;
+                };
+                let within = layout::shifted(recolored.area, origin);
+                let mut outside = Vec::with_capacity(plain.len());
+                for area in plain {
+                    let inside = area.intersect(within);
+                    if !inside.is_empty() {
+                        quads.push((inside, recolor));
+                    }
+                    outside.extend(area.minus(within));
+                }
+                plain = outside;
+            }
+            quads.extend(plain.into_iter().map(|area| (area, recolors::NONE)));
+            let quads = quads.into_iter().map(|(area, recolor)| ImageQuad {
+                area,
+                dest,
+                source,
+                recolor,
+            });
             for quad in quads {
                 let index = self.batch.images.len() as u64 / IMAGE_STRIDE;
                 quad.encode(&mut self.batch.images);

@@ -83,14 +83,13 @@ confirmation by rozi users. Latency is to queue-present, not to light.
 ## 5. Images
 
 Textures from the frame's scene: terminal images, the image widget, transparency, z order, occlusion,
-animation, video-rate updates, bounded memory. Image effects that today rewrite pixels for the host
-become shader work where they measure better.
+animation, video-rate updates, bounded memory. Image effects that rewrote pixels for the host
+now recolor them on the GPU.
 
 Open:
 
-- Frame cost and CPU of 1080p video at 60 fps in a pane, measured on a quiet machine.
-- Whether backdrop recoloring moves to the shader (measured against the CPU path).
-- An animated `Image` widget's next frame still repaints the tree on a host; a pane's does not.
+- Frame cost and CPU of 1080p video at 60 fps in a pane, and of recoloring on the GPU against
+  the CPU, measured on a quiet machine.
 
 ## 6. Keyboard and IME
 

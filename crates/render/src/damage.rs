@@ -420,6 +420,7 @@ mod tests {
             }],
             cursor: cursor(2),
             images: Vec::new(),
+            recolors: Vec::new(),
         };
         let mut tracker = Tracker::new();
         let full = tracker.advance(&scene, &mut |_| None);
@@ -455,6 +456,7 @@ mod tests {
             dest: rect(10, 10, 40, 40),
             visible: vec![rect(10, 10, 40, 20)],
             plane: ImagePlane::BelowText,
+            recolored: Vec::new(),
         }];
         let shown = [area(10, 10, 50, 30)];
         assert_eq!(tracker.advance(&scene, &mut |_| None).areas(), shown);

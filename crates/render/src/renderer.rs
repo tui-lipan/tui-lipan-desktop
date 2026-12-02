@@ -332,6 +332,7 @@ mod tests {
                     dest: rect(0, 0, 32, 32),
                     visible: vec![rect(0, 0, 32, 32)],
                     plane: ImagePlane::AboveText,
+                    recolored: Vec::new(),
                 })
                 .collect();
             draw(&mut renderer, &mut fonts, &scene);
