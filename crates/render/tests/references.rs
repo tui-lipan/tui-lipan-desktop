@@ -13,10 +13,11 @@ use std::{
 };
 
 use support::{
-    Line, add, add_image, cursor, draw, fonts, picture, place, rect, renderer, rgb, scene,
+    Line, Table, add, add_image, add_recolor, channels, cursor, draw, fonts, picture, place, rect,
+    renderer, rgb, scene,
 };
 use tui_lipan_desktop_render::{
-    Cursor, CursorShape, DecorationKind, ImagePlane, Pixels, Renderer, Rgba,
+    Cursor, CursorShape, DecorationKind, ImagePlane, Pixels, RecolorArea, RecolorId, Renderer, Rgba,
 };
 use tui_lipan_desktop_text::{FaceStyle, PixelOffset, PixelRect, PixelSize};
 
@@ -306,6 +307,70 @@ fn images() {
     let mut renderer = renderer();
     let pixels = draw(&mut renderer, &mut fonts, &scene);
     assert_reference("images", &renderer, &pixels);
+}
+
+/// A recolor maps each texel's color through its table, exactly, in its area alone: a table of
+/// channels, and a cube looked up at the levels the color falls in.
+#[test]
+fn images_recolored() {
+    let mut fonts = fonts(1.0);
+    let mut scene = scene(&fonts, 6, 2, rgb(0x0018_1825));
+    add(
+        &mut scene,
+        1,
+        (0.0, 0.0),
+        6,
+        vec![Line::default(), Line::default()],
+    );
+    let color = |x: u32, y: u32| {
+        let value = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
+        [value(x * 6), value(y * 12), value(255 - x * 3), 255]
+    };
+    add_image(&mut scene, 1, 0, picture(40, 20, color));
+    place(
+        &mut scene,
+        1,
+        rect(0, 0, 40, 20),
+        rect(0, 0, 40, 20),
+        ImagePlane::AboveText,
+    );
+    add_recolor(&mut scene, 1, channels(|_, value| 255 - value));
+    let levels = 4;
+    let cube = |index: usize| {
+        let value = |value: usize| u8::try_from(value).unwrap_or(u8::MAX);
+        [value(index * 4), value(255 - index * 2), value(index)]
+    };
+    let colors = (0..levels * levels * levels).map(cube).collect();
+    add_recolor(&mut scene, 2, Table::Cube { levels, colors });
+    scene.surfaces[0].images[0].recolored = vec![
+        RecolorArea {
+            area: rect(0, 0, 20, 20),
+            recolor: RecolorId(1),
+        },
+        RecolorArea {
+            area: rect(20, 0, 10, 20),
+            recolor: RecolorId(2),
+        },
+    ];
+
+    let mut renderer = renderer();
+    let pixels = draw(&mut renderer, &mut fonts, &scene);
+    let width = scene.size.width as usize;
+    for y in 0..20 {
+        for x in 0..40 {
+            let at = (y as usize * width + x as usize) * 4;
+            let [r, g, b, _] = color(x, y);
+            let expected = match x {
+                0..20 => [255 - r, 255 - g, 255 - b],
+                20..30 => {
+                    let level = |value: u8| usize::from(value) * levels / 256;
+                    cube((level(r) * levels + level(g)) * levels + level(b))
+                }
+                _ => [r, g, b],
+            };
+            assert_eq!(pixels.rgba[at..at + 3], expected, "at {x}, {y}");
+        }
+    }
 }
 
 /// Images scaled up are interpolated between texels; scaled down, they average what they cover.

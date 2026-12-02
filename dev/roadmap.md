@@ -86,8 +86,8 @@ become shader work where they measure better.
 
 Open:
 
-- Frame cost and CPU of 1080p video at 60 fps in a pane, measured on a quiet machine.
-- Whether backdrop recoloring moves to the shader (measured against the CPU path).
+- Frame cost and CPU of 1080p video at 60 fps in a pane, and of recoloring on the GPU against
+  the CPU, measured on a quiet machine.
 - An animated `Image` widget's next frame still repaints the tree on a host; a pane's does not.
 
 ## 6. Keyboard and IME

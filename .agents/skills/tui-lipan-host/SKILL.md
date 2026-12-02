@@ -83,12 +83,16 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 ## Images for a host
 
 - `ImageScene::source(key)` hands out an `ImageSource` (an `Rc` of the recorded pixels) a host may
-  keep; its `pixels()` lends `ImagePixels<'_>` without copying. Recolored pixels are made once.
+  keep; its `pixels()` lends `ImagePixels<'_>` without copying.
+- A backdrop or effect over an image leaves its source alone: `ImagePlacement::recolored` names
+  areas with `RecolorKey`s, and `ImageScene::recolor` lends the `RecolorTable` (channels, or a
+  64-level cube when layers mix channels). Tables are built lazily in `host_scene.rs`
+  (`RecolorLayers`) and kept by key in `HostImages`. The terminal path still recolors pixels.
 - Keys of sources that stop showing are kept for 256 more (`RETIRED_KEYS` in
   `src/app/host_images.rs`), so a GIF loop or an image scrolled back reuses its texture.
 - A pane's new picture at the same place reaches a host without a paint
   (`refresh_host_graphics` in `render_service/host_screen.rs`, counted as `graphics_direct`).
-  Anything recolored, moved or added still paints the pane's top row.
+  Recolored ones too; anything moved or added still paints the pane's top row.
 - Host image tests need tui-lipan's `image` feature, which pulls `ratatui-image` and so `ratatui`.
   `deny.toml` lets `ratatui-image` (tui-lipan's own backend) wrap `ratatui`; nothing here may name
   `ratatui` itself.

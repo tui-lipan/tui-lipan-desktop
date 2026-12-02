@@ -4,10 +4,13 @@
 
 mod support;
 
-use support::{Line, add, add_image, cursor, draw, fonts, picture, rect, renderer, rgb, scene};
+use support::{
+    Line, add, add_image, add_recolor, channels, cursor, draw, fonts, picture, rect, renderer, rgb,
+    scene,
+};
 use tui_lipan_desktop_render::{
     CursorShape, Damage, DecorationKind, ImageId, ImagePlacement, ImagePlane, Outcome, Pixels,
-    Renderer, Rgba, Scene, Skip,
+    RecolorArea, RecolorId, Renderer, Rgba, Scene, Skip,
 };
 use tui_lipan_desktop_text::{Fonts, PixelSize};
 
@@ -98,6 +101,26 @@ const STEPS: &[Step] = &[
     ("an image gets new pixels", |scene, _| {
         add_image(scene, 1, 1, gradient(200));
     }),
+    ("part of an image is recolored", |scene, _| {
+        add_recolor(scene, 1, channels(|_, value| value / 2));
+        scene.surfaces[0].images[0].recolored = vec![RecolorArea {
+            area: rect(10, 20, 30, 20),
+            recolor: RecolorId(1),
+        }];
+    }),
+    ("the recolor changes", |scene, _| {
+        scene.recolors.clear();
+        add_recolor(
+            scene,
+            2,
+            channels(|channel, value| value ^ [0, 60, 120][channel]),
+        );
+        scene.surfaces[0].images[0].recolored[0].recolor = RecolorId(2);
+    }),
+    ("the recolor goes", |scene, _| {
+        scene.recolors.clear();
+        scene.surfaces[0].images[0].recolored.clear();
+    }),
     ("an image moves", |scene, _| {
         scene.surfaces[0].images[0] = placement(1, rect(60, 30, 30, 50), ImagePlane::BelowText);
     }),
@@ -152,6 +175,7 @@ fn placement(
         dest,
         visible: vec![dest],
         plane,
+        recolored: Vec::new(),
     }
 }
 

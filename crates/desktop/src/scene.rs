@@ -4,15 +4,17 @@ use std::rc::Rc;
 
 use tui_lipan::capture::{CellModifiers, CursorShape as HostCursorShape, UnderlineStyle};
 use tui_lipan::host::{
-    CellRow, Damage as HostDamage, Hyperlink, ImagePlane as HostImagePlane, ImageRevision,
-    ImageScene, ImageSource as HostImageSource, ImageSourceKey, PixelRect as HostPixelRect,
-    PresentationFrame, Surface as HostSurface, SurfaceId as HostSurfaceId,
+    CellRow, Damage as HostDamage, Hyperlink, ImagePlane as HostImagePlane, ImageRecolor,
+    ImageRevision, ImageScene, ImageSource as HostImageSource, ImageSourceKey,
+    PixelRect as HostPixelRect, PresentationFrame, RecolorKey, RecolorTable as HostRecolorTable,
+    Surface as HostSurface, SurfaceId as HostSurfaceId,
 };
 use tui_lipan::style::Color;
 use tui_lipan_desktop_render::{
     BackgroundRun, Cursor, CursorShape, Damage as RenderDamage, Decoration, DecorationKind, Glyph,
-    Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Rgba, Row,
-    Scene, Surface as RenderSurface, SurfaceId as RenderSurfaceId,
+    Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint, Recolor,
+    RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene,
+    Surface as RenderSurface, SurfaceId as RenderSurfaceId,
 };
 use tui_lipan_desktop_text::{
     CellMetrics, FaceStyle, FontError, Fonts, PixelOffset, PixelRect, PixelSize, ScaleFactor,
@@ -168,7 +170,7 @@ impl FrameScene {
             surfaces.push(surface);
             hyperlinks.insert(render_id, links);
         }
-        let images = self.images.finish();
+        let (images, recolors) = self.images.finish();
 
         self.surface_ids.retain(|id, _| live_ids.contains(id));
 
@@ -180,6 +182,7 @@ impl FrameScene {
             surfaces,
             cursor,
             images,
+            recolors,
         };
         self.retained = Some(RetainedFrame {
             scene,
@@ -399,7 +402,7 @@ impl FrameScene {
     }
 }
 
-/// The images of the scene, and the ids the renderer knows them by.
+/// The images of the scene and their recolors, and the ids the renderer knows them by.
 #[derive(Default)]
 struct Images {
     /// Every image a frame showed lately. One that comes back keeps its id and, with the same
@@ -412,6 +415,12 @@ struct Images {
     shown: HashMap<ImageId, Image>,
     /// Being collected for the frame being converted.
     next: HashMap<ImageId, Image>,
+    /// Every recolor a frame applied lately, with the last frame that did.
+    recolor_ids: HashMap<RecolorKey, (RecolorId, u64)>,
+    /// Those the scene applies, with their tables.
+    recolors: HashMap<RecolorId, Recolor>,
+    /// Being collected for the frame being converted.
+    next_recolors: HashMap<RecolorId, Recolor>,
 }
 
 /// Ids kept for images no frame shows, past those it shows.
@@ -430,6 +439,7 @@ impl Images {
     fn begin(&mut self) {
         self.frames += 1;
         self.next.clear();
+        self.next_recolors.clear();
     }
 
     /// The placements of `images`, taking the pixels of each image the scene did not have.
@@ -451,6 +461,19 @@ impl Images {
             if let Some(image) = image {
                 self.next.insert(id, image);
             }
+            let recolored = placement
+                .recolored
+                .map_or(&[][..], |id| images.recoloring(id));
+            let recolored = recolored
+                .iter()
+                .filter_map(|area| {
+                    let recolor = self.recolor(area.recolor, images)?;
+                    Some(RecolorArea {
+                        area: pixel_rect(area.rect),
+                        recolor,
+                    })
+                })
+                .collect();
             placements.push(ImagePlacement {
                 image: id,
                 source: pixel_rect(placement.source_rect),
@@ -465,9 +488,30 @@ impl Images {
                     HostImagePlane::BelowText => ImagePlane::BelowText,
                     HostImagePlane::AboveText => ImagePlane::AboveText,
                 },
+                recolored,
             });
         }
         placements
+    }
+
+    /// The id of a recolor `images` names, taking its table when the scene did not have it.
+    fn recolor(&mut self, key: RecolorKey, images: ImageScene<'_>) -> Option<RecolorId> {
+        let given = &mut self.given;
+        let (id, seen) = self.recolor_ids.entry(key).or_insert_with(|| {
+            *given += 1;
+            (RecolorId(*given), 0)
+        });
+        *seen = self.frames;
+        let id = *id;
+        let recolor = match self.recolors.get(&id) {
+            Some(recolor) => recolor.clone(),
+            None => Recolor {
+                id,
+                source: Rc::new(HostRecolor(images.recolor(key)?)),
+            },
+        };
+        self.next_recolors.insert(id, recolor);
+        Some(id)
     }
 
     /// Keeps showing the images of `placements`, as the scene had them.
@@ -476,11 +520,26 @@ impl Images {
             if let Some(image) = self.shown.get(&placement.image) {
                 self.next.insert(placement.image, image.clone());
             }
+            for area in &placement.recolored {
+                if let Some(recolor) = self.recolors.get(&area.recolor) {
+                    self.next_recolors.insert(area.recolor, recolor.clone());
+                }
+            }
         }
     }
 
-    /// The images of the converted frame.
-    fn finish(&mut self) -> Vec<Image> {
+    /// The images and recolors of the converted frame.
+    fn finish(&mut self) -> (Vec<Image>, Vec<Recolor>) {
+        self.recolors = std::mem::take(&mut self.next_recolors);
+        let applied = self.recolors.len();
+        if self.recolor_ids.len() > applied + RETIRED_IMAGE_IDS {
+            let mut seen: Vec<u64> = self.recolor_ids.values().map(|(_, seen)| *seen).collect();
+            seen.sort_unstable();
+            let cut = seen[seen.len() - applied - RETIRED_IMAGE_IDS];
+            self.recolor_ids.retain(|_, (_, seen)| *seen >= cut);
+        }
+        let mut recolors: Vec<Recolor> = self.recolors.values().cloned().collect();
+        recolors.sort_unstable_by_key(|recolor| recolor.id);
         self.shown = std::mem::take(&mut self.next);
         let shown = self.shown.len();
         if self.ids.len() > shown + RETIRED_IMAGE_IDS {
@@ -491,7 +550,7 @@ impl Images {
         }
         let mut images: Vec<Image> = self.shown.values().cloned().collect();
         images.sort_unstable_by_key(|image| image.id);
-        images
+        (images, recolors)
     }
 
     /// The id and revision the renderer knows an image by.
@@ -530,6 +589,21 @@ impl ImageSource for HostPixels {
             stride: pixels.stride(),
             data: pixels.data(),
         })
+    }
+}
+
+/// A frame's recolor, kept while the scene applies it.
+struct HostRecolor(ImageRecolor);
+
+impl RecolorSource for HostRecolor {
+    fn table(&self) -> RecolorTable<'_> {
+        match self.0.table() {
+            HostRecolorTable::Channels(channels) => RecolorTable::Channels(channels),
+            HostRecolorTable::Cube(colors) => RecolorTable::Cube {
+                levels: HostRecolorTable::CUBE_LEVELS,
+                colors,
+            },
+        }
     }
 }
 
@@ -1012,16 +1086,24 @@ mod tests {
         }
 
         fn view(&self, ctx: &Context<Self>) -> Element {
-            VStack::new()
+            let picture = VStack::new()
                 .child(Text::new(format!("Count: {}", ctx.state)))
                 .child(tui_lipan::prelude::Image::from_bytes(
                     std::sync::Arc::clone(&self.0),
-                ))
-                .into()
+                ));
+            // Dims the picture's top row of cells.
+            let dimmed = VStack::new()
+                .child(Spacer::new().height(Length::Px(1)))
+                .child(
+                    Canvas::new()
+                        .style(Style::new().dim_by(0.5))
+                        .height(Length::Px(1)),
+                );
+            ZStack::new().child(picture).child(dimmed).into()
         }
     }
 
-    /// A frame whose images did not change keeps those of the scene, pixels and all.
+    /// A frame whose images did not change keeps those of the scene, pixels, recolors and all.
     #[test]
     fn images_stay_while_only_cells_change() {
         let fonts = test_fonts();
@@ -1049,22 +1131,47 @@ mod tests {
             let shown = scene.scene().expect("scene");
             let image = shown.images.first().expect("an image").clone();
             let placed = shown.surfaces[0].images.clone();
-            (changed, image, placed)
+            let recolors = shown.recolors.clone();
+            (changed, image, placed, recolors)
         };
-        let (changed, first, placed) = show(&mut hosted);
+        let (changed, first, placed, recolors) = show(&mut hosted);
         assert!(changed);
         assert_eq!(placed.len(), 1);
         let pixels = first.source.pixels().expect("pixels");
         assert_eq!(&pixels.data[..4], [200, 100, 50, 255]);
+        let [dimmed] = &placed[0].recolored[..] else {
+            panic!("one row of cells dims it: {:?}", placed[0].recolored);
+        };
+        let row = metrics.cell.height;
+        let top_row = PixelRect {
+            origin: PixelOffset {
+                x: 0,
+                y: i32::try_from(row).expect("a cell's height"),
+            },
+            size: PixelSize {
+                width: 20,
+                height: row,
+            },
+        };
+        assert_eq!(dimmed.area, top_row);
+        let [recolor] = &recolors[..] else {
+            panic!("one recolor: {recolors:?}");
+        };
+        assert_eq!(recolor.id, dimmed.recolor);
+        let RecolorTable::Channels(channels) = recolor.source.table() else {
+            panic!("dimming works channel by channel");
+        };
+        assert_eq!(channels[0][200], 100);
 
         hosted.advance_clock(Duration::from_millis(50));
         hosted.dispatch(HostEvent::Key(KeyEvent::new(
             KeyCode::Char('+'),
             KeyMods::NONE,
         )));
-        let (changed, next, kept) = show(&mut hosted);
+        let (changed, next, kept, kept_recolors) = show(&mut hosted);
         assert!(!changed);
         assert_eq!(kept, placed);
+        assert!(Rc::ptr_eq(&kept_recolors[0].source, &recolor.source));
         assert!(Rc::ptr_eq(&next.source, &first.source));
         assert_eq!((next.id, next.revision), (first.id, first.revision));
     }
