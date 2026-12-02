@@ -977,4 +977,95 @@ mod tests {
         assert_eq!(rows[1].decorations[0].kind, DecorationKind::Strikethrough);
         assert_eq!(rows[1].decorations[0].columns, 0..6);
     }
+
+    /// A PNG of `width` by `height` pixels of one color.
+    fn png(width: u32, height: u32, rgba: [u8; 4]) -> std::sync::Arc<[u8]> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().expect("header");
+        writer
+            .write_image_data(&rgba.repeat((width * height) as usize))
+            .expect("pixels");
+        writer.finish().expect("png");
+        bytes.into()
+    }
+
+    struct PictureApp(std::sync::Arc<[u8]>);
+
+    impl Component for PictureApp {
+        type Message = ();
+        type Properties = ();
+        type State = u32;
+
+        fn create_state(&self, (): &()) -> u32 {
+            0
+        }
+
+        fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+            Update::none()
+        }
+
+        fn on_key(&mut self, _key: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+            ctx.state += 1;
+            KeyUpdate::handled(Update::render())
+        }
+
+        fn view(&self, ctx: &Context<Self>) -> Element {
+            VStack::new()
+                .child(Text::new(format!("Count: {}", ctx.state)))
+                .child(tui_lipan::prelude::Image::from_bytes(
+                    std::sync::Arc::clone(&self.0),
+                ))
+                .into()
+        }
+    }
+
+    /// A frame whose images did not change keeps those of the scene, pixels and all.
+    #[test]
+    fn images_stay_while_only_cells_change() {
+        let fonts = test_fonts();
+        let metrics = fonts.metrics();
+        let cell = HostPixelSize {
+            width: metrics.cell.width,
+            height: metrics.cell.height,
+        };
+        let app = PictureApp(png(20, 30, [200, 100, 50, 255]));
+        let profile = controlled_profile(12, 4, cell);
+        let mut hosted = HostedApp::new(App::new(), app, (), profile, ()).expect("hosted app");
+        let size = PixelSize {
+            width: 12 * metrics.cell.width,
+            height: 4 * metrics.cell.height,
+        };
+        let mut scene = FrameScene::new(fonts, Palette::default());
+        let mut show = |hosted: &mut HostedApp<PictureApp>| {
+            assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+            let frame = hosted.frame().expect("frame").expect("a frame");
+            scene.update(&frame, size);
+            let generation = frame.generation;
+            let changed = frame.surfaces[0].images_changed;
+            hosted.presented(generation, PresentOutcome::Presented);
+            scene.submitted();
+            let shown = scene.scene().expect("scene");
+            let image = shown.images.first().expect("an image").clone();
+            let placed = shown.surfaces[0].images.clone();
+            (changed, image, placed)
+        };
+        let (changed, first, placed) = show(&mut hosted);
+        assert!(changed);
+        assert_eq!(placed.len(), 1);
+        let pixels = first.source.pixels().expect("pixels");
+        assert_eq!(&pixels.data[..4], [200, 100, 50, 255]);
+
+        hosted.advance_clock(Duration::from_millis(50));
+        hosted.dispatch(HostEvent::Key(KeyEvent::new(
+            KeyCode::Char('+'),
+            KeyMods::NONE,
+        )));
+        let (changed, next, kept) = show(&mut hosted);
+        assert!(!changed);
+        assert_eq!(kept, placed);
+        assert!(Rc::ptr_eq(&next.source, &first.source));
+        assert_eq!((next.id, next.revision), (first.id, first.revision));
+    }
 }

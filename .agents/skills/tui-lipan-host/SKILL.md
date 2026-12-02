@@ -89,8 +89,9 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - A pane's new picture at the same place reaches a host without a paint
   (`refresh_host_graphics` in `render_service/host_screen.rs`, counted as `graphics_direct`).
   Anything recolored, moved or added still paints the pane's top row.
-- Host image tests need tui-lipan's `image` feature, which pulls `ratatui-image` and so `ratatui`:
-  `deny.toml` bans that here, so desktop tests cannot place images. Test in tui-lipan.
+- Host image tests need tui-lipan's `image` feature, which pulls `ratatui-image` and so `ratatui`.
+  `deny.toml` lets `ratatui-image` (tui-lipan's own backend) wrap `ratatui`; nothing here may name
+  `ratatui` itself.
 
 ## Dependency facts
 
