@@ -63,4 +63,32 @@
 
 ## Accessibility
 
-- Build the AccessKit tree from tui-lipan's `SemanticTree`. Never infer roles from cells.
+- Build the AccessKit tree incrementally from tui-lipan's `SemanticTree` via `HostedApp::semantics()`.
+  Never infer roles, text, or structure from rendered cells.
+- Crate stack (decided in milestone 8): `accesskit 0.25.2` + `accesskit_winit 0.34.2` (requires
+  `winit 0.30.5+`; workspace uses `winit 0.30.13`), which pulls `accesskit_unix 0.24.1` (AT-SPI
+  over `zbus 5.19` / `atspi 0.29`), `accesskit_macos 0.27.2`, and `accesskit_windows 0.35.2`.
+  - `crates/window` stays on `zbus 6.6` for notifications and portal color scheme rather than
+    downgrading to `zbus 5` to match `accesskit_unix`; once upstream `atspi` / `accesskit_unix`
+    migrate to `zbus 6`, `zbus 5` drops out automatically.
+  - `deny.toml` ignores three `unmaintained` crate-consolidation advisories from `zbus 5.19`
+    (`RUSTSEC-2026-0370` `zvariant`, `RUSTSEC-2026-0371` `zbus_names`, `RUSTSEC-2026-0372`
+    `zvariant_derive`; merged into `zbus 6`). All licenses pass; there are zero security
+    vulnerabilities. Only local session/AT-SPI bus messages are decoded, never pane output.
+- Window creation order: create the `winit` window with `.with_visible(false)`, construct
+  `accesskit_winit::Adapter::with_event_loop_proxy` (routing `accesskit_winit::Event` through
+  `LoopEvent::AccessKit` on `EventLoop<LoopEvent>`), then call `window.set_visible(true)`. Forward
+  every `WindowEvent` to `Adapter::process_event` before host input handling.
+- Zero idle/inactive cost: `accesskit_unix`'s `zbus 5` stack pulls `blocking 1.7.0`, whose pool
+  thread wakes every 500 ms once touched. To preserve 0 idle wakeups across all threads when
+  accessibility is off, Linux watches `org.a11y.Status.IsEnabled` on our own `zbus 6` thread
+  (`a11y-status-watcher`, sleeping on `zruntime` with 0 idle wakeups and exiting immediately if no
+  session bus exists or `NO_AT_BRIDGE=1`) and instantiates `accesskit_winit::Adapter` lazily via
+  `LoopEvent::EnableAccessibility` only when `IsEnabled == true` (replaying current window bounds
+  and focus). On macOS and Windows, the adapter is created immediately while the window is hidden.
+  Until `InitialTreeRequested` arrives, `WindowServices::accessibility_active()` stays `false` and
+  `DesktopApp` never calls `HostedApp::semantics()`. When active, `AccessibilityTree::sync()` diffs
+  against the previous snapshot and emits no `TreeUpdate` when nothing changed.
+- Action requests (`ActionRequested`) translate to `tui_lipan::host::HostSemanticAction` via
+  `Input::SemanticAction` -> `HostEvent::SemanticAction`, routing back into `tui-lipan` as real
+  input (focus, pointer, key, text-editor/slider/terminal-selection updates).

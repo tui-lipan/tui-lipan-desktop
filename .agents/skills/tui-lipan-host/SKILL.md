@@ -33,7 +33,8 @@ fails, re-read that area and correct this skill:
 | Committed host scene | `HostGraphicsScene` in the same file |
 | Presentation reports | `src/widgets/terminal/presentation.rs` |
 | Built-in box drawing and font raster | `src/capture/png/boxdraw.rs`, `font.rs` |
-| Semantic tree | `src/automation/semantic.rs` |
+| Semantic tree | `src/automation/semantic.rs` (`SemanticTree`, `SemanticNodeId`, `SemanticText`, `SemanticRange`, `SemanticLive`) |
+| Semantic actions & host hook | `HostedApp::semantics()` in `src/app/runner/hosted.rs`; `HostEvent::SemanticAction` routed in `src/app/runner/semantic_actions.rs` |
 | Terminal engines | `src/widgets/terminal/screen/engine/mod.rs` |
 | Terminal-only transitions | `terminal_transition.rs`, `terminal_handoff.rs`, `src/app/job_control.rs` |
 
@@ -75,8 +76,13 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 
 ## Dependency facts
 
-- winit 0.31 is in beta; the latest stable is 0.30.13. `accesskit_winit` 0.34.2 requires winit 0.30.
-- `accesskit_unix` depends on zbus crates with unmaintained advisories and no upgrade.
+- winit 0.31 is in beta; the latest stable is 0.30.13. `accesskit_winit` 0.34.2 requires winit 0.30.5+
+  and `accesskit` 0.25.2.
+- `accesskit_unix` 0.24.1 depends on `atspi` 0.29 / `zbus` 5.19, which carry three `unmaintained`
+  crate-consolidation advisories (`RUSTSEC-2026-0370` `zvariant`, `RUSTSEC-2026-0371` `zbus_names`,
+  `RUSTSEC-2026-0372` `zvariant_derive`; merged into `zbus` 6, ignored in `deny.toml`).
+  `crates/window` stays on `zbus` 6.6 for notifications/portal color scheme; sharing `zbus` waits
+  on upstream `atspi`/`accesskit_unix`.
 - cosmic-text 0.19 discovers fonts through fontdb, which parses them with the unmaintained
   ttf-parser (ignored in `deny.toml`).
 - Unchecked: input-to-light measurement on Wayland, wgpu on software adapters in CI for all three
