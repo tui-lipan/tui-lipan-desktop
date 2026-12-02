@@ -87,6 +87,16 @@ A headless sway shows real windows without touching the user's: an own `XDG_RUNT
 your native binary) with that compositor's `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY`. Use the default
 GPU selection there. A headless Sway output using pixman can reject Vulkan window surfaces.
 
+- Keep that runtime directory short: sway's IPC socket (`sway-ipc.<uid>.<pid>.sock`) must fit in
+  108 bytes, or sway logs "Socket path won't fit" and clients cannot connect.
+- `default_border none` and `output HEADLESS-1 mode --custom <grid pixels>` give the window exactly
+  the grid; a tiled window otherwise fills the output and the grid grows.
+- Type keys with `wtype -s 300 <key> -s 700` run in the compositor's environment. Without the
+  trailing sleep the virtual keyboard leaves before the release and the app sees no key.
+- For Ghostty, keys must arrive before `--wait` elapses, and moving content must stop (`Space`
+  pauses the `image` example's GIF): run the program under a small pty wrapper that writes the keys
+  after a delay.
+
 At a fractional scale, place the window at 0,0 on an output whose logical size is an integer
 (2000x1500 at 1.25, 2004x1500 at 1.5), grab the whole output with `grim -o`, and crop. Anywhere else
 the compositor or `grim -g` resamples by a pixel, for Ghostty too, and text looks soft. An aligned
