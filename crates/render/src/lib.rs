@@ -25,7 +25,7 @@ extern crate self as tui_lipan_desktop_render;
 pub use error::RenderError;
 pub use gpu::{AdapterChoice, AdapterInfo, Warmup, WarmupStatus};
 pub use pixels::Pixels;
-pub use renderer::{Outcome, Renderer, Skip};
+pub use renderer::{GpuContext, Outcome, Renderer, Skip, WindowTarget};
 pub use scene::{
     BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind,
     Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint,

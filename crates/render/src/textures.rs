@@ -27,10 +27,14 @@ impl Budget {
     };
 }
 
+/// Identifies an image texture scoped to a specific render target so independent windows never
+/// collide on per-scene [`ImageId`]s.
+pub(crate) type TextureKey = (u64, ImageId);
+
 /// The textures of a device.
 pub(crate) struct Textures {
     budget: Budget,
-    entries: HashMap<ImageId, ImageTexture>,
+    entries: HashMap<TextureKey, ImageTexture>,
     bytes: u64,
     /// Counts scenes, to tell which texture was shown last.
     frame: u64,
@@ -78,14 +82,28 @@ impl Textures {
         }
     }
 
-    pub(crate) fn get(&self, image: ImageId) -> Option<&ImageTexture> {
-        self.entries.get(&image)
+    pub(crate) fn get(&self, target: u64, image: ImageId) -> Option<&ImageTexture> {
+        self.entries.get(&(target, image))
     }
 
     /// Bytes of texture memory taken.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Drops all cached textures belonging to `target` when its window closes.
+    pub(crate) fn remove_target(&mut self, target: u64) {
+        let mut freed = 0u64;
+        self.entries.retain(|&(entry_target, _), texture| {
+            if entry_target == target {
+                freed += texture.bytes;
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
     }
 
     /// Uploads what the scene shows and the textures lack, then drops what it does not show past
@@ -95,6 +113,7 @@ impl Textures {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
+        target: u64,
         scene: &Scene,
     ) {
         self.frame += 1;
@@ -103,43 +122,43 @@ impl Textures {
             let Some(&minified) = shown.get(&image.id) else {
                 continue;
             };
-            let current = self.entries.get(&image.id).is_some_and(|texture| {
+            let key = (target, image.id);
+            let current = self.entries.get(&key).is_some_and(|texture| {
                 let scale = texture.scale[0].max(texture.scale[1]);
                 texture.revision == image.revision
                     && (texture.levels() > 1 || !minified.needs_levels(scale))
             });
             if !current {
                 let pixels = image.source.pixels();
-                let made = pixels.and_then(|pixels| {
-                    self.upload(device, queue, layout, image.id, pixels, minified)
-                });
+                let made = pixels
+                    .and_then(|pixels| self.upload(device, queue, layout, key, pixels, minified));
                 match made {
                     Some(texture) => self.insert(
-                        image.id,
+                        key,
                         ImageTexture {
                             revision: image.revision,
                             ..texture
                         },
                     ),
-                    None => self.remove(image.id),
+                    None => self.remove(key),
                 }
             }
-            if let Some(texture) = self.entries.get_mut(&image.id) {
+            if let Some(texture) = self.entries.get_mut(&key) {
                 texture.shown = self.frame;
             }
         }
         self.evict();
     }
 
-    fn insert(&mut self, image: ImageId, texture: ImageTexture) {
+    fn insert(&mut self, key: TextureKey, texture: ImageTexture) {
         self.bytes += texture.bytes;
-        if let Some(old) = self.entries.insert(image, texture) {
+        if let Some(old) = self.entries.insert(key, texture) {
             self.bytes -= old.bytes;
         }
     }
 
-    fn remove(&mut self, image: ImageId) {
-        if let Some(old) = self.entries.remove(&image) {
+    fn remove(&mut self, key: TextureKey) {
+        if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
         }
     }
@@ -148,7 +167,7 @@ impl Textures {
         if self.bytes <= self.budget.kept {
             return;
         }
-        let mut hidden: Vec<(u64, ImageId)> = (self.entries.iter())
+        let mut hidden: Vec<(u64, TextureKey)> = (self.entries.iter())
             .filter(|(_, texture)| texture.shown != self.frame)
             .map(|(id, texture)| (texture.shown, *id))
             .collect();
@@ -168,7 +187,7 @@ impl Textures {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
-        image: ImageId,
+        key: TextureKey,
         pixels: ImagePixels<'_>,
         minified: Minified,
     ) -> Option<ImageTexture> {
@@ -197,7 +216,7 @@ impl Textures {
         } else {
             1
         };
-        let reusable = self.entries.remove(&image).filter(|old| {
+        let reusable = self.entries.remove(&key).filter(|old| {
             let extent = old.texture.size();
             (extent.width, extent.height, old.levels()) == (size.width, size.height, levels)
         });

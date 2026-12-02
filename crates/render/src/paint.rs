@@ -12,7 +12,7 @@ use crate::{
     area::Area,
     blend,
     damage::{Region, ShownSurface},
-    gpu::{Batch, Draw, Gpu, Into, Pass},
+    gpu::{Batch, Draw, Gpu, Into, Pass, SurfaceBuffers},
     layout,
     quads::{IMAGE_STRIDE, ImageQuad, Paint, Quad, STRIDE},
     scene::{
@@ -23,6 +23,8 @@ use crate::{
 
 pub(crate) fn paint(
     gpu: &mut Gpu,
+    buffers: &mut SurfaceBuffers,
+    target_id: u64,
     fonts: &mut Fonts,
     scene: &Scene,
     shown: &[ShownSurface],
@@ -33,6 +35,8 @@ pub(crate) fn paint(
         .collect();
     let mut painter = Painter {
         gpu,
+        buffers,
+        target_id,
         fonts,
         scene,
         batch: Batch::default(),
@@ -67,7 +71,7 @@ pub(crate) fn paint(
     }
     painter.flush();
     if scene.surfaces.iter().all(|s| !needs_layer(s)) {
-        gpu.drop_layer();
+        buffers.drop_layer();
     }
 }
 
@@ -229,6 +233,8 @@ fn new_pass(into: Into, clear: bool) -> Pass {
 
 struct Painter<'a> {
     gpu: &'a mut Gpu,
+    buffers: &'a mut SurfaceBuffers,
+    target_id: u64,
     fonts: &'a mut Fonts,
     scene: &'a Scene,
     /// Encoded, for the passes of this batch.
@@ -378,7 +384,7 @@ impl<'a> Painter<'a> {
         let origin = layout::origin(ink.surface);
         let placed = ink.surface.images.iter();
         for placement in placed.filter(|placement| placement.plane == plane) {
-            let Some(texture) = self.gpu.textures.get(placement.image) else {
+            let Some(texture) = self.gpu.textures.get(self.target_id, placement.image) else {
                 continue;
             };
             let dest = layout::shifted(placement.dest, origin);
@@ -619,7 +625,7 @@ impl<'a> Painter<'a> {
     fn flush(&mut self) {
         let same = new_pass(self.pass.into, false);
         self.switch(same);
-        self.gpu.submit(&self.batch);
+        self.gpu.submit(self.buffers, self.target_id, &self.batch);
         self.batch.quads.clear();
         self.batch.images.clear();
         self.batch.passes.clear();

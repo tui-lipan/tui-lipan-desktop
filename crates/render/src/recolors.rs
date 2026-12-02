@@ -30,6 +30,7 @@ pub(crate) const NONE: Lookup = [0, 0];
 /// split-surface backdrop transforms applied in back-to-front order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
+    target: u64,
     base: Option<RecolorId>,
     backdrops: Vec<BackdropKey>,
 }
@@ -85,7 +86,13 @@ impl Recolors {
     /// Holds the tables `scene` applies, composing with any split-surface backdrops above each
     /// surface that draws images. Those it already has stay; any it lacks lays out every table the
     /// scene applies again and drops the rest.
-    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) {
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: u64,
+        scene: &Scene,
+    ) {
         let by_id: HashMap<RecolorId, &Recolor> = scene
             .recolors
             .iter()
@@ -96,6 +103,19 @@ impl Recolors {
         let mut seen: HashMap<Key, usize> = HashMap::new();
         let mut plain_keys: Vec<Option<Key>> = vec![None; scene.surfaces.len()];
         let mut recolor_keys: Vec<(usize, RecolorId, Key)> = Vec::new();
+        let mut record =
+            |base: Option<RecolorId>, backdrops: &[BackdropKey], above: &[BackdropTransform]| {
+                let key = Key {
+                    target,
+                    base,
+                    backdrops: backdrops.to_vec(),
+                };
+                if !seen.contains_key(&key) {
+                    seen.insert(key.clone(), needed.len());
+                    needed.push((key.clone(), above.to_vec()));
+                }
+                key
+            };
 
         for (surface_idx, surface) in scene.surfaces.iter().enumerate() {
             if surface.images.is_empty() {
@@ -106,31 +126,15 @@ impl Recolors {
                 above.iter().copied().map(BackdropTransform::key).collect();
 
             if !above_keys.is_empty() {
-                let key = Key {
-                    base: None,
-                    backdrops: above_keys.clone(),
-                };
-                if !seen.contains_key(&key) {
-                    seen.insert(key.clone(), needed.len());
-                    needed.push((key.clone(), above.clone()));
-                }
-                plain_keys[surface_idx] = Some(key);
+                plain_keys[surface_idx] = Some(record(None, &above_keys, &above));
             }
 
             for placement in &surface.images {
                 for area in &placement.recolored {
-                    if !by_id.contains_key(&area.recolor) {
-                        continue;
+                    if by_id.contains_key(&area.recolor) {
+                        let key = record(Some(area.recolor), &above_keys, &above);
+                        recolor_keys.push((surface_idx, area.recolor, key));
                     }
-                    let key = Key {
-                        base: Some(area.recolor),
-                        backdrops: above_keys.clone(),
-                    };
-                    if !seen.contains_key(&key) {
-                        seen.insert(key.clone(), needed.len());
-                        needed.push((key.clone(), above.clone()));
-                    }
-                    recolor_keys.push((surface_idx, area.recolor, key));
                 }
             }
         }

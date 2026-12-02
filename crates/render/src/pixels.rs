@@ -2,7 +2,10 @@
 
 use tui_lipan_desktop_text::PixelSize;
 
-use crate::{error::RenderError, gpu::Gpu};
+use crate::{
+    error::RenderError,
+    gpu::{Gpu, Target},
+};
 
 /// A drawn scene: straight sRGB RGBA, rows tightly packed, top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,9 +29,9 @@ impl Pixels {
     }
 }
 
-/// Reads back the target.
-pub(crate) fn read(gpu: &Gpu) -> Result<Pixels, RenderError> {
-    let target = gpu.target.as_ref().ok_or(RenderError::NothingDrawn)?;
+/// Reads back a target.
+pub(crate) fn read(gpu: &Gpu, target: Option<&Target>) -> Result<Pixels, RenderError> {
+    let target = target.ok_or(RenderError::NothingDrawn)?;
     let size = target.size;
     let row = size.width * 4;
     let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);

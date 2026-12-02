@@ -297,14 +297,26 @@ pub(crate) struct Gpu {
     pub(crate) glyphs: Glyphs,
     pub(crate) textures: Textures,
     pub(crate) recolors: Recolors,
-    pub(crate) target: Option<Target>,
     faults: SharedFaults,
     pipelines: Pipelines,
     frame: wgpu::Buffer,
     frame_bindings: wgpu::BindGroup,
-    layer: Option<Layer>,
     quads: wgpu::Buffer,
     image_quads: wgpu::Buffer,
+}
+
+/// Per-window offscreen scene target and optional translucency layer.
+#[derive(Default)]
+pub(crate) struct SurfaceBuffers {
+    pub(crate) target: Option<Target>,
+    layer: Option<Layer>,
+}
+
+impl SurfaceBuffers {
+    /// Frees the layer target once nothing on screen needs it.
+    pub(crate) fn drop_layer(&mut self) {
+        self.layer = None;
+    }
 }
 
 /// The finished scene, kept between frames.
@@ -423,12 +435,10 @@ impl Gpu {
             glyphs,
             textures,
             recolors,
-            target: None,
             faults,
             pipelines,
             frame,
             frame_bindings,
-            layer: None,
             quads,
             image_quads,
         };
@@ -457,9 +467,13 @@ impl Gpu {
         faults.error.take().map_or(Ok(()), Err)
     }
 
-    /// Makes the target fit the scene. Returns whether it starts over.
-    pub(crate) fn resize(&mut self, size: PixelSize) -> Result<bool, RenderError> {
-        if self
+    /// Makes a window's target fit the scene. Returns whether it starts over.
+    pub(crate) fn resize(
+        &self,
+        buffers: &mut SurfaceBuffers,
+        size: PixelSize,
+    ) -> Result<bool, RenderError> {
+        if buffers
             .target
             .as_ref()
             .is_some_and(|target| target.size == size)
@@ -471,8 +485,8 @@ impl Gpu {
             return Err(RenderError::TooLarge { size, max });
         }
         // Freed first, so a resize never needs room for both.
-        self.target = None;
-        self.layer = None;
+        buffers.target = None;
+        buffers.layer = None;
         let texture = self.device.create_texture(&texture_descriptor(
             "target",
             size,
@@ -480,7 +494,7 @@ impl Gpu {
             wgpu::TextureUsages::COPY_SRC,
         ));
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.target = Some(Target {
+        buffers.target = Some(Target {
             size,
             texture,
             view,
@@ -508,14 +522,19 @@ impl Gpu {
     }
 
     /// Uploads the images and recolor tables a scene shows and lacks.
-    pub(crate) fn prepare_images(&mut self, scene: &crate::scene::Scene) {
+    pub(crate) fn prepare_images(&mut self, target_id: u64, scene: &crate::scene::Scene) {
         let layout = &self.pipelines.texture_layout;
-        (self.textures).prepare(&self.device, &self.queue, layout, scene);
-        (self.recolors).prepare(&self.device, &self.queue, scene);
+        (self.textures).prepare(&self.device, &self.queue, layout, target_id, scene);
+        (self.recolors).prepare(&self.device, &self.queue, target_id, scene);
+    }
+
+    /// Releases cached image textures owned by a closed target.
+    pub(crate) fn remove_target(&mut self, target_id: u64) {
+        self.textures.remove_target(target_id);
     }
 
     /// Draws a batch. Later batches of the same frame draw over it.
-    pub(crate) fn submit(&mut self, batch: &Batch) {
+    pub(crate) fn submit(&mut self, buffers: &mut SurfaceBuffers, target_id: u64, batch: &Batch) {
         if self.glyphs.upload(&self.device, &self.queue) {
             self.bind();
         }
@@ -530,13 +549,13 @@ impl Gpu {
             self.queue.write_buffer(buffer, 0, bytes);
         }
         let passes = &batch.passes;
-        if passes.iter().any(|pass| pass.into == Into::Layer) && self.layer.is_none() {
-            self.layer = self
+        if passes.iter().any(|pass| pass.into == Into::Layer) && buffers.layer.is_none() {
+            buffers.layer = buffers
                 .target
                 .as_ref()
                 .map(|target| self.new_layer(target.size));
         }
-        let Some(target) = &self.target else {
+        let Some(target) = &buffers.target else {
             return;
         };
         let mut encoder = self
@@ -545,7 +564,7 @@ impl Gpu {
                 label: Some("scene"),
             });
         for pass in passes {
-            let (view, cells, images) = match (pass.into, &self.layer) {
+            let (view, cells, images) = match (pass.into, &buffers.layer) {
                 (Into::Target, _) => (
                     &target.view,
                     &self.pipelines.target,
@@ -566,7 +585,7 @@ impl Gpu {
             let mut commands = begin_pass(&mut encoder, view, load);
             commands.set_bind_group(0, &self.frame_bindings, &[]);
             for (draw, range) in &pass.draws {
-                match (draw, &self.layer) {
+                match (draw, &buffers.layer) {
                     (Draw::Cells, _) => {
                         commands.set_pipeline(cells);
                         commands.set_vertex_buffer(0, self.quads.slice(..));
@@ -581,7 +600,7 @@ impl Gpu {
                         commands.set_vertex_buffer(0, self.quads.slice(..));
                     }
                     (Draw::Image(image), _) => {
-                        let Some(texture) = self.textures.get(*image) else {
+                        let Some(texture) = self.textures.get(target_id, *image) else {
                             continue;
                         };
                         commands.set_pipeline(images);
@@ -595,11 +614,6 @@ impl Gpu {
             }
         }
         self.queue.submit([encoder.finish()]);
-    }
-
-    /// Frees the layer target once nothing on screen needs it.
-    pub(crate) fn drop_layer(&mut self) {
-        self.layer = None;
     }
 
     fn bind(&mut self) {

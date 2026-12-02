@@ -46,6 +46,7 @@ pub(crate) struct Full;
 
 pub(crate) struct Glyphs {
     metrics: Option<CellMetrics>,
+    page: u32,
     budget: Budget,
     max_page: u32,
     masks: Pages,
@@ -65,6 +66,7 @@ impl Glyphs {
         let page = budget.min_page.min(max_page);
         Self {
             metrics: None,
+            page,
             budget,
             max_page,
             masks: Pages::new(device, GlyphFormat::Mask, page, budget.mask_pages),
@@ -77,23 +79,26 @@ impl Glyphs {
         [&self.masks.view, &self.colors.view]
     }
 
-    /// Drops everything when cells changed size: no glyph of the old size is drawn again. Returns
-    /// whether the textures were replaced.
+    /// Ensures the atlas pages are large enough for `metrics`.
+    ///
+    /// Keeps existing cached glyphs across windows at the same or different scales (keys carry
+    /// their font+scale epoch), reallocating pages only when a larger page dimension is required.
+    /// Returns whether the textures were replaced.
     pub(crate) fn fit(&mut self, device: &wgpu::Device, metrics: &CellMetrics) -> bool {
-        if self.metrics.as_ref() == Some(metrics) {
-            return false;
-        }
-        // Room for wide and oversized glyphs at any font size.
         let cell = metrics.cell.width.max(metrics.cell.height);
-        let page = cell
+        let needed = cell
             .saturating_mul(4)
             .checked_next_power_of_two()
             .unwrap_or(u32::MAX)
             .clamp(self.budget.min_page.min(self.max_page), self.max_page);
+        if self.metrics.is_some() && needed <= self.page {
+            return false;
+        }
         let budget = self.budget;
         self.metrics = Some(*metrics);
-        self.masks = Pages::new(device, GlyphFormat::Mask, page, budget.mask_pages);
-        self.colors = Pages::new(device, GlyphFormat::Color, page, budget.color_pages);
+        self.page = needed;
+        self.masks = Pages::new(device, GlyphFormat::Mask, needed, budget.mask_pages);
+        self.colors = Pages::new(device, GlyphFormat::Color, needed, budget.color_pages);
         self.measured.clear();
         true
     }
