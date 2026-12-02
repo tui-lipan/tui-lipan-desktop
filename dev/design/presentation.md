@@ -47,11 +47,14 @@ pub struct ImagePlacement {
 
 ## Cells
 
-`CellGrid` reads grapheme, width, foreground, background, underline color and style, without
-allocating per cell. ratatui's cell has one underline flag, so double, curly, dotted and dashed
-underlines are carried in a sparse side table, as is anything else it cannot hold (hyperlink
-identity). The side table follows every operation that moves or overwrites cells: scrolling, partial
-repaint, overlays and effects. A stale entry is a bug of the same severity as a wrong cell.
+`CellGrid` reads grapheme, width, foreground, background, underline color, style and transparency
+(`is_transparent`), without allocating per cell. Transparency is separate from `Color::Reset`: on
+surfaces above surface `0`, unpainted cells are transparent and skipped by the host, whereas
+painted `Color::Reset` cells resolve to the opaque frame background on any surface. ratatui's cell
+has one underline flag, so double, curly, dotted and dashed underlines are carried in a sparse side
+table, as is anything else it cannot hold (hyperlink identity). The side table follows every
+operation that moves or overwrites cells: scrolling, partial repaint, overlays and effects. A stale
+entry is a bug of the same severity as a wrong cell.
 
 Colors stay symbolic (`Reset`, ANSI, indexed, RGB). The host resolves them against the palette it
 reported, so a palette change repaints without a layout.

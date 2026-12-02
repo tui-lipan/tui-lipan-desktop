@@ -1,0 +1,120 @@
+# Overlay surfaces
+
+Design for Milestone 10, part 1: splitting overlay roots into separate presentation surfaces in
+`tui-lipan` and compositing them in `tui-lipan-desktop`. Builds on
+[presentation.md](presentation.md).
+
+## Host surface limit
+
+`HostProfile` gains `pub max_surfaces: usize`, defaulting to `1` in `HostProfile::new`.
+
+- `max_surfaces <= 1` produces the single-surface frame (`SurfaceId::FRAME`), identical to today.
+- `max_surfaces > 1` allows `tui-lipan` to promote up to `max_surfaces - 1` eligible overlay roots
+  into separate surfaces above surface `0`, ordered back to front.
+- The terminal frontend never uses `HostProfile` and always renders one surface; its output bytes
+  are unchanged.
+- `tui-lipan-desktop` sets `max_surfaces` to `16` for both live windows and offscreen renders.
+
+## Which subtrees become surfaces
+
+Only `NodeTree::overlay_roots()` are candidates in part 1 (pane surfaces belong to part 2).
+
+Splitting obeys two rules:
+
+1. **Merge first — nothing painted above a surface may read its cells.** An overlay merges into the
+   layer below whenever anything in its paint depends on cells underneath it:
+   - A non-empty `backdrop` (`Style` dim, tint, or fill over the viewport).
+   - A translucent surface background (`Paint::Alpha` with `alpha < 255`).
+   - A custom visual effect whose `uses_backdrop()` returns `true` (e.g. `PortalReveal`).
+   - A partial `content_opacity < 1.0` (until host-composited opacity lands in the motion step).
+   - `OverlayClearRestoreMode::PreserveBackgroundOnly` when any painted cell in the overlay's rect
+     leaves `bg == Color::Reset` (which inherits the underlying cell's `bg` in one-surface mode).
+   - `OverlayClearRestoreMode::PreserveForeground` when any non-clear cell leaves `fg` or `bg` as
+     `Color::Reset` (or inherits underline color from below).
+   - A descendant whose painted rect extends outside the overlay's `clear_rect`, or an ancestor
+     `EffectScope` whose effect reads the backdrop.
+   - Whole-frame post-overlay chrome active on the frame (DevTools extra root, drag previews,
+     inspector highlight, active IME preedit, or active cursor trail).
+2. **Contiguous top suffix preserves Z-order.** If overlay `k` merges, it reads everything below
+   it, so overlays `0..=k` paint together with the base tree into surface `0`. Only the contiguous
+   suffix `(last_merged + 1)..len` splits into separate surfaces. When more overlays qualify than
+   `max_surfaces - 1`, the bottom-most excess merge into surface `0` so the topmost
+   `max_surfaces - 1` overlays stay separate.
+
+Under these rules:
+
+- `command_palette` (empty backdrop, opaque `Modal` frame), non-backdrop `Modal`s and solid-bg
+  `Popover`s, and solid-bg `Toast`s (including sliding and restacking toasts) split into their own
+  surfaces.
+- `modal_animation` uses both `backdrop_style(transform_bg(dim(0.35)))` and `PortalReveal`
+  (`uses_backdrop() == true`), so it stays merged into surface `0` while either reads below.
+
+### Next compositable property (after part 2)
+
+The first backdrop effect to promote from merged to host-composited is the backdrop's per-cell
+background `ColorTransform` (e.g. `dim` / `tint` on `bg` of the surfaces below), applied by the
+host and pixel-checked against the merged result. `VisualEffect::Custom` with `uses_backdrop()`
+always merges because an arbitrary callback can inspect any cell beneath it.
+
+## Surface cells and transparency
+
+Each split overlay paints into its own local grid sized to the overlay's layout rectangle `(w, h)`
+in surface-local coordinates `(0..w, 0..h)`:
+
+- `origin` is the overlay's painted top-left cell in frame pixels (`overlay_rect.x * cell.width`,
+  `overlay_rect.y * cell.height`). Sliding or restacking changes `origin` without moving local
+  cells.
+- `clip` is the intersection of the overlay's pixel rectangle with the viewport pixel rectangle.
+- `opacity` is `1.0` in part 1 (host-composited fades follow in the motion step).
+
+**Transparency is separate from `Color::Reset`.** Default `Modal` and `CommandPalette` frames paint
+`frame_style.bg = Color::Reset` (`OverlayClearRestoreMode::Opaque`), which means the opaque frame
+background (`frame_bg`), not transparency. `CellRef::is_transparent(&self) -> bool` distinguishes
+the two:
+
+- On surface `0`, `is_transparent()` is always `false`; every cell paints, and `Color::Reset`
+  resolves to `frame_bg`.
+- On any surface `> 0`, unpainted cells outside the overlay's painted shape report
+  `is_transparent() == true` and are skipped by the host (no background, glyph, decoration, or
+  hyperlink). Painted cells — including `Color::Reset` on an opaque modal — report
+  `is_transparent() == false`, so `Color::Reset` resolves to opaque `frame_bg` on every surface.
+
+## Surface identity, damage, images, and cursor
+
+- **Identity**: `SurfaceId::FRAME` (`0`) is always the base surface. Split overlays are keyed by
+  `OverlayId` (managed overlays) or generational `NodeId` (declarative portals and popovers). A
+  monotonic counter allocates ids starting at `1`; once a surface leaves the active split set, its
+  `SurfaceId` is never reused within the host lifetime.
+- **Per-surface damage**: `Presentation` retains one `RetainedSurface` (cells, extras, damage log,
+  images, geometry) per active surface. When an overlay opens, closes, updates, or moves, surface
+  `0` receives `Damage::Rows(&[])` (zero rows converted on the host). When a split overlay only
+  changes `origin` (sliding or restacking with unchanged content), its local grid is unchanged and
+  it also emits `Damage::Rows(&[])`. Unacknowledged (`NotPresented` / `Lost`) damage and surface
+  set changes stay pending across frames until `PresentOutcome::Presented`.
+- **Per-surface images**: Each surface records its own `ImageScene` in surface-local coordinates
+  while sharing a single `ImageSourceKey` namespace across the frame. Images on surface `0` are not
+  occluded by split overlays above them because the renderer draws surfaces back to front.
+- **Cursor**: Painting records which surface placed the caret and its surface-local `(column, row)`,
+  so `Cursor.surface` names the owning surface and the renderer draws it under any surfaces above
+  it. IME `caret_area()` still reports frame-relative cell coordinates.
+
+## Hit-testing and focus
+
+Surfaces are purely a presentation split. `NodeTree`, `overlay_roots()`, pointer hit-testing,
+pointer capture, focus trapping, focus restoration, and the semantic tree remain owned by
+`tui-lipan` in frame cell coordinates, completely unaware of surface boundaries.
+
+## Verification invariant
+
+**At rest, flattening all surfaces back to front equals the one-surface (`max_surfaces = 1`) frame,
+cell for cell** (symbol, width, `fg`, `bg`, underline color, modifiers, hyperlink, and cursor screen
+position):
+
+- Start with surface `0`'s grid.
+- For each surface `> 0`, walk cells whose screen position falls inside `surface.clip` and whose
+  `!cell.is_transparent()`, overwriting the flattened grid cell at `(origin_col + x, origin_row + y)`.
+- Compare cell for cell against the same state rendered with `max_surfaces = 1`.
+
+This invariant is tested across the gallery's overlay archetypes (command palette, opaque and
+backdrop modals, popovers, solid and default toasts, stacked overlays, and surface limits), paired
+with desktop offscreen pixel-equivalence and per-frame cell-conversion counts.
