@@ -157,6 +157,9 @@ impl AccessibilityTree {
         if let Some(expanded) = node.is_expanded() {
             let _ = write!(out, " expanded={expanded}");
         }
+        if let Some(level) = node.level() {
+            let _ = write!(out, " level={level}");
+        }
         if let Some(live) = node.live() {
             let _ = write!(out, " live={live:?}");
         }
@@ -382,7 +385,6 @@ impl AccessibilityTree {
         apply_actions(&mut node, semantic);
 
         let mut children = Vec::with_capacity(semantic.children.len());
-        let mut active_descendant = None;
 
         if let Some(text) = &semantic.text {
             let (run_ids, selection, starts) =
@@ -394,11 +396,7 @@ impl AccessibilityTree {
             line_starts.insert(semantic.id, starts);
         }
 
-        // Track table/list set metadata.
-        let mut row_idx = 0usize;
-        let mut max_cols = 0usize;
-        let mut set_pos = 0usize;
-
+        let semantic_children_start = children.len();
         for child in &semantic.children {
             let child_id = self.build_semantic_node(
                 child,
@@ -409,60 +407,14 @@ impl AccessibilityTree {
                 line_starts,
                 focus_id,
             );
-            if let Some(child_node) = built.get_mut(&child_id) {
-                match semantic.role {
-                    SemanticRole::Table if child.role == SemanticRole::Row => {
-                        child_node.set_row_index(row_idx);
-                        max_cols = max_cols.max(child.children.len());
-                        row_idx += 1;
-                    }
-                    SemanticRole::Row
-                        if matches!(
-                            child.role,
-                            SemanticRole::Cell | SemanticRole::ColumnHeader
-                        ) =>
-                    {
-                        child_node.set_column_index(set_pos);
-                        set_pos += 1;
-                    }
-                    SemanticRole::List | SemanticRole::TabList | SemanticRole::Tree => {
-                        child_node.set_position_in_set(set_pos);
-                        set_pos += 1;
-                    }
-                    _ => {}
-                }
-            }
-            if child.selected == Some(true)
-                && matches!(
-                    semantic.role,
-                    SemanticRole::List
-                        | SemanticRole::Table
-                        | SemanticRole::TabList
-                        | SemanticRole::Tree
-                )
-            {
-                active_descendant = Some(child_id);
-            }
             children.push(child_id);
         }
-
-        match semantic.role {
-            SemanticRole::Table => {
-                if row_idx > 0 {
-                    node.set_row_count(row_idx);
-                }
-                if max_cols > 0 {
-                    node.set_column_count(max_cols);
-                }
-            }
-            SemanticRole::List | SemanticRole::TabList | SemanticRole::Tree if set_pos > 0 => {
-                node.set_size_of_set(set_pos);
-            }
-            _ => {}
-        }
-        if let Some(active) = active_descendant {
-            node.set_active_descendant(active);
-        }
+        apply_container_metadata(
+            &mut node,
+            semantic,
+            &children[semantic_children_start..],
+            built,
+        );
 
         if !children.is_empty() {
             node.set_children(children);
@@ -548,6 +500,76 @@ impl AccessibilityTree {
     }
 }
 
+fn apply_container_metadata(
+    node: &mut Node,
+    semantic: &SemanticNode,
+    children: &[NodeId],
+    built: &mut HashMap<NodeId, Node>,
+) {
+    let mut row_idx = 0usize;
+    let mut max_cols = 0usize;
+    let mut set_pos = 0usize;
+    let mut active_descendant = None;
+
+    for (child, &child_id) in semantic.children.iter().zip(children.iter()) {
+        if let Some(child_node) = built.get_mut(&child_id) {
+            match semantic.role {
+                SemanticRole::Table if child.role == SemanticRole::Row => {
+                    child_node.set_row_index(row_idx);
+                    max_cols = max_cols.max(child.children.len());
+                    row_idx += 1;
+                }
+                SemanticRole::Row
+                    if matches!(child.role, SemanticRole::Cell | SemanticRole::ColumnHeader) =>
+                {
+                    child_node.set_column_index(set_pos);
+                    set_pos += 1;
+                }
+                SemanticRole::List
+                | SemanticRole::TabList
+                | SemanticRole::Tree
+                | SemanticRole::Menu => {
+                    child_node.set_position_in_set(set_pos);
+                    set_pos += 1;
+                }
+                _ => {}
+            }
+        }
+        if child.selected == Some(true)
+            && matches!(
+                semantic.role,
+                SemanticRole::List
+                    | SemanticRole::Table
+                    | SemanticRole::TabList
+                    | SemanticRole::Tree
+                    | SemanticRole::Menu
+            )
+        {
+            active_descendant = Some(child_id);
+        }
+    }
+
+    match semantic.role {
+        SemanticRole::Table => {
+            if row_idx > 0 {
+                node.set_row_count(row_idx);
+            }
+            if max_cols > 0 {
+                node.set_column_count(max_cols);
+            }
+        }
+        SemanticRole::List | SemanticRole::TabList | SemanticRole::Tree | SemanticRole::Menu
+            if set_pos > 0 =>
+        {
+            node.set_size_of_set(set_pos);
+        }
+        _ => {}
+    }
+    if let Some(active) = active_descendant {
+        node.set_active_descendant(active);
+    }
+}
+
 fn to_accesskit_position(
     pos: SemanticTextPosition,
     text: &SemanticText,
@@ -602,7 +624,13 @@ fn map_role(semantic: &SemanticNode, parent_role: Option<SemanticRole>) -> Role 
         SemanticRole::Alert => Role::Alert,
         SemanticRole::ProgressBar => Role::ProgressIndicator,
         SemanticRole::Slider => Role::Slider,
-        SemanticRole::ScrollView => Role::ScrollView,
+        SemanticRole::ScrollView => {
+            if semantic.text.is_some() {
+                Role::Document
+            } else {
+                Role::ScrollView
+            }
+        }
         SemanticRole::Separator => Role::Splitter,
         SemanticRole::Status => Role::Status,
         SemanticRole::Link => Role::Link,
@@ -664,6 +692,9 @@ fn apply_identity_and_states(node: &mut Node, semantic: &SemanticNode, role: Rol
     }
     if let Some(expanded) = semantic.expanded {
         node.set_expanded(expanded);
+    }
+    if let Some(level) = semantic.level {
+        node.set_level(level);
     }
     if !semantic.enabled {
         node.set_disabled();
