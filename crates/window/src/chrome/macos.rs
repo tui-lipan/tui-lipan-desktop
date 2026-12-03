@@ -43,8 +43,8 @@ pub(super) fn install_icon(encoded: &[u8]) {
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         // SAFETY: AppKit copies or retains this complete NSImage on the main thread.
         unsafe {
-            NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&image))
-        };
+            NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&image));
+        }
     }
 }
 
