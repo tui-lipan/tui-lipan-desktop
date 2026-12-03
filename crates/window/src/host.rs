@@ -326,7 +326,7 @@ impl OpenWindow {
         id: HostWindowId,
         window: Arc<Window>,
         accessibility: AccessibilityAdapter,
-        options: &WindowOptions,
+        options: WindowOptions,
         known_system_scheme: Option<ColorScheme>,
         display: OwnedDisplayHandle,
     ) -> Self {
@@ -335,7 +335,7 @@ impl OpenWindow {
         let initial_color_scheme =
             known_system_scheme.or_else(|| initial_system_color_scheme(&window, options.theme));
         let services = WindowServiceState::new(
-            options.title.clone(),
+            options.title,
             options.theme,
             initial_color_scheme,
             window.has_focus(),
@@ -635,7 +635,7 @@ impl<A: WindowApp> Host<A> {
             id,
             window,
             accessibility,
-            &options,
+            options,
             self.shared.system_color_scheme,
             event_loop.owned_display_handle(),
         );
