@@ -21,6 +21,7 @@ use tui_lipan_desktop_render::{
     WindowTarget,
 };
 use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
+use tui_lipan_desktop_window::MacosOptionAsAlt;
 use tui_lipan_desktop_window::{
     self as window, ColorScheme, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport,
     Waker, WindowApp, WindowError, WindowOptions, WindowServices,
@@ -184,6 +185,8 @@ pub struct DesktopOptions {
     pub strict_fonts: bool,
     /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
     pub background_opacity: f32,
+    /// Which macOS Option keys act as Alt shortcuts.
+    pub macos_option_as_alt: MacosOptionAsAlt,
 }
 
 impl Default for DesktopOptions {
@@ -200,11 +203,19 @@ impl Default for DesktopOptions {
             metrics: None,
             strict_fonts: false,
             background_opacity: 1.0,
+            macos_option_as_alt: MacosOptionAsAlt::default(),
         }
     }
 }
 
 impl DesktopOptions {
+    /// Choose which Option keys act as Alt shortcuts on macOS.
+    #[must_use]
+    pub fn with_macos_option_as_alt(mut self, option_as_alt: MacosOptionAsAlt) -> Self {
+        self.macos_option_as_alt = option_as_alt;
+        self
+    }
+
     #[must_use]
     pub fn with_activation_token(
         mut self,
@@ -351,6 +362,7 @@ where
         logical_size,
         theme: options.theme,
         transparent: background_opacity < 1.0,
+        macos_option_as_alt: options.macos_option_as_alt,
     };
 
     let initial_mount = InitialMount {
@@ -1019,6 +1031,7 @@ impl DesktopApp {
                         logical_size,
                         theme: self.options.theme,
                         transparent: self.background_opacity < 1.0,
+                        macos_option_as_alt: self.options.macos_option_as_alt,
                     };
                     let new_id = window.open_window(win_opts);
                     self.pending_mounts.insert(

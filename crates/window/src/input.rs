@@ -229,8 +229,34 @@ pub enum Input {
     CloseRequested,
 }
 
+/// Which macOS Option keys act as Alt shortcuts instead of composing text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MacosOptionAsAlt {
+    /// Let both Option keys compose text.
+    #[default]
+    None,
+    /// Use the left Option key as Alt.
+    Left,
+    /// Use the right Option key as Alt.
+    Right,
+    /// Use either Option key as Alt.
+    Both,
+}
+
+impl MacosOptionAsAlt {
+    fn uses_alt(self, side: ModifierSide) -> bool {
+        match self {
+            Self::None => false,
+            Self::Left => matches!(side, ModifierSide::Left | ModifierSide::Both),
+            Self::Right => side.right(),
+            Self::Both => true,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct InputTranslator {
+    macos_option_as_alt: Option<MacosOptionAsAlt>,
     modifiers: ModifiersReport,
     /// Modifier keys seen held, by side, for platforms that do not report sides themselves.
     held: [[bool; 2]; 4],
@@ -240,6 +266,14 @@ pub struct InputTranslator {
 }
 
 impl InputTranslator {
+    /// Translate reports from macOS using the window's Option-key setting.
+    pub fn with_macos_option_as_alt(option_as_alt: MacosOptionAsAlt) -> Self {
+        Self {
+            macos_option_as_alt: Some(option_as_alt),
+            ..Self::default()
+        }
+    }
+
     pub fn modifiers_changed(&mut self, modifiers: ModifiersReport) {
         self.modifiers = modifiers;
         let state = modifiers.state;
@@ -331,7 +365,11 @@ impl InputTranslator {
                 _ => {}
             }
         }
-        Input::Key(translate_key(report, mods, self.sides()))
+        let sides = self.sides();
+        let option_can_compose = self
+            .macos_option_as_alt
+            .is_some_and(|mode| !mode.uses_alt(sides.alt));
+        Input::Key(translate_key(report, mods, sides, option_can_compose))
     }
 
     pub(crate) fn motion(&mut self, position: Pointer) -> Input {
@@ -425,10 +463,11 @@ const fn modifier_slot(code: WinitCode) -> Option<(usize, usize)> {
 /// `AltGr` is reported as Ctrl with right Alt; a key that typed text with it typed with `AltGr`, so
 /// both are dropped from its modifiers. Lock states are known only where a key shows them: a
 /// keypad digit typing a digit has Num Lock on, a letter typing against Shift has Caps Lock on.
-pub(crate) fn translate_key(
+fn translate_key(
     report: &KeyReport,
     mut mods: KeyMods,
-    sides: ModifierSides,
+    mut sides: ModifierSides,
+    option_can_compose: bool,
 ) -> NativeKey {
     let kind = match report.state {
         ElementState::Pressed if report.repeat => KeyEventKind::Repeat,
@@ -448,12 +487,21 @@ pub(crate) fn translate_key(
         mods.ctrl = false;
         mods.alt = false;
     }
+    let option_composed = option_can_compose
+        && mods.alt
+        && !mods.ctrl
+        && !mods.super_key
+        && option_changed_text(report, typed);
+    if option_composed {
+        mods.alt = false;
+        sides.alt = ModifierSide::Unknown;
+    }
     let shortcut = mods.ctrl || mods.alt || mods.super_key;
     let typed = typed.filter(|_| !shortcut && kind != KeyEventKind::Release);
     let code = logical_key(&report.logical_key, report.location, mods);
     let unshifted = single_char(&report.key_without_modifiers);
     let locks = KeyLocks {
-        caps_lock: caps_lock_shown(typed, unshifted, mods),
+        caps_lock: !option_composed && caps_lock_shown(typed, unshifted, mods),
         num_lock: matches!(
             (physical, &report.logical_key),
             (Some(key), Key::Character(_)) if numpad_digit(key)
@@ -472,6 +520,31 @@ pub(crate) fn translate_key(
         .with_sides(sides)
         .with_locks(locks);
     NativeKey { key, long_text }
+}
+
+fn option_changed_text(report: &KeyReport, typed: Option<&str>) -> bool {
+    let (Key::Character(logical), Key::Character(base)) =
+        (&report.logical_key, &report.key_without_modifiers)
+    else {
+        return false;
+    };
+    let composed = if report.state == ElementState::Released {
+        logical.as_str()
+    } else if let Some(text) = typed {
+        text
+    } else {
+        return false;
+    };
+    // Shift and Caps Lock can change the case even when Option produced no text.
+    !composed.is_empty()
+        && !composed.chars().any(char::is_control)
+        && composed != base.as_str()
+        && !composed
+            .chars()
+            .eq(base.chars().flat_map(char::to_uppercase))
+        && !composed
+            .chars()
+            .eq(base.chars().flat_map(char::to_lowercase))
 }
 
 fn single_char(key: &Key) -> Option<char> {
@@ -813,6 +886,132 @@ fn named_physical_key(code: WinitCode) -> Option<PhysicalKey> {
 mod tests {
     use super::*;
     use winit::keyboard::ModifiersState;
+
+    fn character(code: WinitCode, base: &str, logical: &str) -> KeyReport {
+        KeyReport {
+            physical_key: WinitPhysical::Code(code),
+            logical_key: Key::Character(logical.into()),
+            text: Some(logical.to_owned()),
+            location: KeyLocation::Standard,
+            state: ElementState::Pressed,
+            repeat: false,
+            key_without_modifiers: Key::Character(base.into()),
+        }
+    }
+
+    fn translated(input: &mut InputTranslator, report: &KeyReport) -> KeyEvent {
+        let Input::Key(native) = input.key(report) else {
+            panic!("expected translated key");
+        };
+        native.key
+    }
+
+    #[test]
+    fn macos_option_text_reaches_press_repeat_and_release_without_alt() {
+        let mut input = InputTranslator::with_macos_option_as_alt(MacosOptionAsAlt::None);
+        for (physical, base, text, shift) in [
+            (WinitCode::KeyA, "a", "ą", false),
+            (WinitCode::KeyA, "a", "Ą", true),
+            (WinitCode::KeyJ, "j", "∆", false),
+        ] {
+            let mods = ModifiersState::ALT
+                | if shift {
+                    ModifiersState::SHIFT
+                } else {
+                    ModifiersState::empty()
+                };
+            let mut modifiers = ModifiersReport::from(mods);
+            modifiers.sides[2] = [true, false];
+            input.modifiers_changed(modifiers);
+            let mut report = character(physical, base, text);
+            let press = translated(&mut input, &report);
+            assert_eq!(
+                press.code,
+                KeyCode::Char(text.chars().next().expect("character"))
+            );
+            assert_eq!(press.text.as_str(), text);
+            assert!(!press.mods.alt);
+            assert_eq!(press.sides.alt, ModifierSide::Unknown);
+            assert_eq!(press.mods.shift, shift);
+            assert!(!press.locks.caps_lock);
+
+            report.repeat = true;
+            let repeat = translated(&mut input, &report);
+            assert_eq!(repeat.kind, KeyEventKind::Repeat);
+            assert_eq!(repeat.text.as_str(), text);
+            assert!(!repeat.mods.alt);
+
+            report.state = ElementState::Released;
+            report.text = None;
+            let release = translated(&mut input, &report);
+            assert_eq!(release.kind, KeyEventKind::Release);
+            assert_eq!(release.code, press.code);
+            assert!(release.text.is_empty());
+            assert!(!release.mods.alt);
+        }
+    }
+
+    #[test]
+    fn macos_option_keeps_named_shortcuts_and_other_modifiers() {
+        let mut input = InputTranslator::with_macos_option_as_alt(MacosOptionAsAlt::None);
+        input.modifiers_changed(ModifiersState::ALT.into());
+        let mut enter = character(WinitCode::Enter, "a", "a");
+        enter.logical_key = Key::Named(NamedKey::Enter);
+        enter.key_without_modifiers = enter.logical_key.clone();
+        enter.text = Some("\r".into());
+        let key = translated(&mut input, &enter);
+        assert_eq!(key.code, KeyCode::Enter);
+        assert!(key.mods.alt);
+        assert!(key.text.is_empty());
+
+        for state in [ModifiersState::CONTROL, ModifiersState::SUPER] {
+            input.modifiers_changed(state.into());
+            let key = translated(&mut input, &character(WinitCode::KeyC, "c", "c"));
+            assert_eq!(key.code, KeyCode::Char('c'));
+            assert_eq!(key.mods.ctrl, state.control_key());
+            assert_eq!(key.mods.super_key, state.super_key());
+            assert!(key.text.is_empty());
+        }
+
+        for state in [
+            ModifiersState::SHIFT,
+            ModifiersState::ALT | ModifiersState::SHIFT,
+        ] {
+            input.modifiers_changed(state.into());
+            let key = translated(&mut input, &character(WinitCode::KeyA, "a", "A"));
+            assert_eq!(key.code, KeyCode::Char('A'));
+            assert_eq!(key.mods.alt, state.alt_key());
+            assert!(key.mods.shift);
+            assert_eq!(key.text.as_str(), if state.alt_key() { "" } else { "A" });
+        }
+    }
+
+    #[test]
+    fn macos_option_as_alt_respects_each_side() {
+        for (mode, left_alt, right_alt) in [
+            (MacosOptionAsAlt::None, false, false),
+            (MacosOptionAsAlt::Left, true, false),
+            (MacosOptionAsAlt::Right, false, true),
+            (MacosOptionAsAlt::Both, true, true),
+        ] {
+            let mut input = InputTranslator::with_macos_option_as_alt(mode);
+            for (sides, shortcut) in [([true, false], left_alt), ([false, true], right_alt)] {
+                let mut modifiers =
+                    ModifiersReport::from(ModifiersState::ALT | ModifiersState::SHIFT);
+                modifiers.sides[2] = sides;
+                input.modifiers_changed(modifiers);
+                let logical = if shortcut { "!" } else { "⁄" };
+                let key = translated(&mut input, &character(WinitCode::Digit1, "1", logical));
+                assert_eq!(key.mods.alt, shortcut, "{mode:?} {sides:?}");
+                assert_eq!(key.text.as_str(), if shortcut { "" } else { logical });
+            }
+        }
+        let mut input = InputTranslator::default();
+        input.modifiers_changed((ModifiersState::ALT | ModifiersState::SHIFT).into());
+        let key = translated(&mut input, &character(WinitCode::Digit1, "1", "!"));
+        assert!(key.mods.alt);
+        assert!(key.text.is_empty());
+    }
 
     #[test]
     fn drag_and_pixel_scroll_keep_position_and_modifiers_until_focus_loss() {

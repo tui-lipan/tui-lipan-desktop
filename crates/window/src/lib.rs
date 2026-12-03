@@ -25,8 +25,8 @@ pub use host::{
 #[cfg(feature = "key-fixtures")]
 pub use input::RecordedInput;
 pub use input::{
-    CellPointer, Input, InputTranslator, KeyReport, ModifiersReport, NativeKey, Pointer,
-    ScrollDelta,
+    CellPointer, Input, InputTranslator, KeyReport, MacosOptionAsAlt, ModifiersReport, NativeKey,
+    Pointer, ScrollDelta,
 };
 pub use notification::{
     Notification, NotificationEvent, NotificationId, NotificationOutcome, NotificationRequestId,

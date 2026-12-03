@@ -22,7 +22,7 @@ use crate::accessibility::AccessibilityAdapter;
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::drag_drop::DragDropBatcher;
-use crate::input::{Input, InputTranslator, KeyReport};
+use crate::input::{Input, InputTranslator, KeyReport, MacosOptionAsAlt};
 use crate::notification::NotificationService;
 use crate::services::{
     ColorScheme, WindowCommand, WindowCommands, WindowServiceState, WindowServices,
@@ -121,6 +121,8 @@ pub struct WindowOptions {
     pub theme: Option<ColorScheme>,
     /// Request a compositor-alpha transparent window surface (Wayland / composited X11).
     pub transparent: bool,
+    /// Whether either macOS Option key acts as Alt.
+    pub macos_option_as_alt: MacosOptionAsAlt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -351,7 +353,11 @@ impl OpenWindow {
             window,
             services,
             accessibility,
-            translator: InputTranslator::default(),
+            translator: if cfg!(target_os = "macos") {
+                InputTranslator::with_macos_option_as_alt(options.macos_option_as_alt)
+            } else {
+                InputTranslator::default()
+            },
             input: Vec::new(),
             first_key_at: None,
             motion: None,
@@ -627,6 +633,16 @@ impl<A: WindowApp> Host<A> {
             }
         };
         let window = Arc::new(event_loop.create_window(attributes)?);
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
+            window.set_option_as_alt(match options.macos_option_as_alt {
+                MacosOptionAsAlt::None => OptionAsAlt::None,
+                MacosOptionAsAlt::Left => OptionAsAlt::OnlyLeft,
+                MacosOptionAsAlt::Right => OptionAsAlt::OnlyRight,
+                MacosOptionAsAlt::Both => OptionAsAlt::Both,
+            });
+        }
         let winit_id = window.id();
         let accessibility = AccessibilityAdapter::new(event_loop, &window, self.proxy.clone());
         window.set_visible(true);

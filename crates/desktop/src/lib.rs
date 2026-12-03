@@ -17,4 +17,4 @@ pub use palette::Palette;
 pub use scene::{FrameScene, HyperlinkRun};
 pub use tui_lipan_desktop_render::RenderError;
 pub use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, LogicalPx, PixelSize, ScaleFactor};
-pub use tui_lipan_desktop_window::ColorScheme;
+pub use tui_lipan_desktop_window::{ColorScheme, MacosOptionAsAlt};

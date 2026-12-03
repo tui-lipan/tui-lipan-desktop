@@ -30,6 +30,16 @@ Key handling is checked against keys recorded on Linux (Wayland) with US, Polish
 `Ctrl+Alt`. Recordings from X11, macOS and Windows, and Japanese, Chinese and Korean input
 methods, are not yet checked.
 
+### macOS Option keys
+
+Option enters the text it composes in your keyboard layout. For example, Option+A types
+`ą` on Polish Pro. Option+Enter, Option+Backspace and Option+arrow still act as Alt shortcuts.
+
+Use `DesktopOptions::with_macos_option_as_alt` with `MacosOptionAsAlt::Left`, `Right` or `Both`
+to reserve Option keys for Alt shortcuts. The default `None` lets both Option keys compose
+text. For Polish Pro and other Option-based layouts, use `None` or `Left` to keep the right
+Option key available for typing.
+
 ## Clipboard
 
 The frontend exposes the native clipboard and (on Linux) primary selection through `HostServices`:

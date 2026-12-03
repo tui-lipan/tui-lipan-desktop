@@ -407,7 +407,10 @@ mod tests {
         use super::*;
 
         fn host_events(fixture: &str) -> Vec<HostEvent> {
-            let mut translator = InputTranslator::default();
+            translate_reports(fixture, InputTranslator::default())
+        }
+
+        fn translate_reports(fixture: &str, mut translator: InputTranslator) -> Vec<HostEvent> {
             let mut adapter = InputAdapter::default();
             let mut out = Vec::new();
             for line in fixture.lines() {
@@ -490,11 +493,15 @@ mod tests {
 
         /// The bytes a pane's program gets for the fixture, under `modes` it sent first.
         fn sent(fixture: &str, modes: &str) -> String {
+            pane_bytes(host_events(fixture), modes)
+        }
+
+        fn pane_bytes(events: Vec<HostEvent>, modes: &str) -> String {
             let screen = Rc::new(RefCell::new(TerminalScreen::new(4, 40, 10)));
             screen.borrow_mut().process_bytes(modes.as_bytes());
             let bytes = Rc::new(RefCell::new(String::new()));
             let log = bytes.clone();
-            run(host_events(fixture), move |_| {
+            run(events, move |_| {
                 let log = log.clone();
                 Terminal::new()
                     .screen(TerminalScreenHandle::new(screen.clone()))
@@ -505,6 +512,20 @@ mod tests {
                     .into()
             });
             bytes.take()
+        }
+
+        #[test]
+        fn macos_option_composition_reaches_the_pane_as_utf8() {
+            // The Polish Pro Option+A report, with both its press and release.
+            let reports = r#"{"Modifiers":{"state":{"shift_key":false,"control_key":false,"alt_key":true,"super_key":false},"sides":[[false,false],[false,false],[true,false],[false,false]]}}
+{"Key":{"physical_key":{"Code":"KeyA"},"logical_key":{"Character":"ą"},"text":"ą","location":"Standard","state":"Pressed","repeat":false,"key_without_modifiers":{"Character":"a"}}}
+{"Key":{"physical_key":{"Code":"KeyA"},"logical_key":{"Character":"ą"},"text":null,"location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Character":"a"}}}"#;
+            let translator =
+                InputTranslator::with_macos_option_as_alt(crate::MacosOptionAsAlt::None);
+            assert_eq!(
+                pane_bytes(translate_reports(reports, translator), ""),
+                r"\xc4\x85"
+            );
         }
 
         const US: &str = include_str!("../tests/fixtures/keys/linux-wayland-us.jsonl");
