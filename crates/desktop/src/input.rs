@@ -512,7 +512,7 @@ mod tests {
         const DE: &str = include_str!("../tests/fixtures/keys/linux-wayland-de.jsonl");
         const FR: &str = include_str!("../tests/fixtures/keys/linux-wayland-fr.jsonl");
         const RU: &str = include_str!("../tests/fixtures/keys/linux-wayland-ru.jsonl");
-        /// Windows SendInput: A, 1, Enter, Numpad 4 as Left, and Tab.
+        /// Windows `SendInput`: A, 1, Enter, Numpad 4 as Left, and Tab.
         const WINDOWS: &str = include_str!("../tests/fixtures/keys/windows-basic.jsonl");
         /// fcitx5 with Mozc: にほん composed, converted to 日本 and committed.
         const JA: &str = include_str!("../tests/fixtures/keys/linux-wayland-ja-mozc.jsonl");
