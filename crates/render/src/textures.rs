@@ -87,7 +87,7 @@ impl Textures {
     }
 
     /// Bytes of texture memory taken.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
