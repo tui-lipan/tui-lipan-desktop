@@ -19,9 +19,11 @@ use winit::raw_window_handle::{
 use winit::window::{Window, WindowId};
 
 use crate::accessibility::AccessibilityAdapter;
+use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::drag_drop::DragDropBatcher;
+use crate::icon::WindowIcon;
 use crate::input::{Input, InputTranslator, KeyReport, MacosOptionAsAlt};
 use crate::notification::NotificationService;
 use crate::services::{
@@ -123,6 +125,10 @@ pub struct WindowOptions {
     pub transparent: bool,
     /// Whether either macOS Option key acts as Alt.
     pub macos_option_as_alt: MacosOptionAsAlt,
+    /// Title bar style on macOS.
+    pub macos_titlebar: MacosTitlebar,
+    /// Application icon sent to platforms that support a runtime icon.
+    pub icon: Option<WindowIcon>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +137,26 @@ pub struct Viewport {
     pub physical_size: [u32; 2],
     /// Physical pixels per logical pixel.
     pub scale: f64,
+    /// Left, top, right and bottom insets in physical pixels.
+    pub insets: [u32; 4],
+}
+
+impl Viewport {
+    pub fn content_origin(self) -> [u32; 2] {
+        [self.insets[0], self.insets[1]]
+    }
+
+    pub fn content_size(self) -> [u32; 2] {
+        let [left, top, right, bottom] = self.insets;
+        [
+            self.physical_size[0]
+                .saturating_sub(left)
+                .saturating_sub(right),
+            self.physical_size[1]
+                .saturating_sub(top)
+                .saturating_sub(bottom),
+        ]
+    }
 }
 
 pub struct Update<'a> {
@@ -309,6 +335,7 @@ struct OpenWindow {
     id: HostWindowId,
     window: Arc<Window>,
     viewport: Viewport,
+    titlebar: MacosTitlebar,
     services: WindowServiceState,
     accessibility: AccessibilityAdapter,
     drag_drop: DragDropBatcher,
@@ -342,13 +369,16 @@ impl OpenWindow {
             initial_color_scheme,
             window.has_focus(),
             display,
+            options.macos_titlebar,
         );
         Self {
             id,
             viewport: Viewport {
                 physical_size: [size.width, size.height],
                 scale,
+                insets: chrome::insets(&window, options.macos_titlebar, scale),
             },
+            titlebar: options.macos_titlebar,
             drag_drop: DragDropBatcher::default(),
             window,
             services,
@@ -394,8 +424,9 @@ impl OpenWindow {
         self.viewport = viewport;
         if old_scale.to_bits() != viewport.scale.to_bits() {
             self.translator.scale_changed(old_scale, viewport.scale);
-            self.services.on_scale_changed(&self.window);
         }
+        self.services
+            .sync_ime_caret(&self.window, viewport.content_origin(), true);
         self.update_pending = true;
         self.redraw.mark_exposed();
     }
@@ -489,9 +520,14 @@ impl OpenWindow {
     fn sync_viewport_from_window(&mut self) {
         let size = self.window.inner_size();
         let scale = valid_scale(self.window.scale_factor()).unwrap_or(self.viewport.scale);
+        self.sync_viewport([size.width, size.height], scale);
+    }
+
+    fn sync_viewport(&mut self, physical_size: [u32; 2], scale: f64) {
         self.set_viewport(Viewport {
-            physical_size: [size.width, size.height],
+            physical_size,
             scale,
+            insets: chrome::insets(&self.window, self.titlebar, scale),
         });
     }
 
@@ -632,7 +668,13 @@ impl<A: WindowApp> Host<A> {
                 attributes
             }
         };
+        let attributes =
+            chrome::attributes(attributes, options.macos_titlebar, options.icon.as_ref());
         let window = Arc::new(event_loop.create_window(attributes)?);
+        if self.windows.is_empty() {
+            chrome::install_icon(options.icon.as_ref());
+        }
+        chrome::setup_window(&window, options.macos_titlebar);
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
@@ -832,10 +874,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                 if let Some(window) = self.windows.get_mut(&host_id) {
                     let scale =
                         valid_scale(window.window.scale_factor()).unwrap_or(window.viewport.scale);
-                    window.set_viewport(Viewport {
-                        physical_size: [size.width, size.height],
-                        scale,
-                    });
+                    window.sync_viewport([size.width, size.height], scale);
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -843,10 +882,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                     && let Some(window) = self.windows.get_mut(&host_id)
                 {
                     let size = window.window.inner_size();
-                    window.set_viewport(Viewport {
-                        physical_size: [size.width, size.height],
-                        scale,
-                    });
+                    window.sync_viewport([size.width, size.height], scale);
                 }
             }
             WindowEvent::Occluded(value) => {

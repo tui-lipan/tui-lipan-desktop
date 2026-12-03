@@ -2,16 +2,19 @@
 
 mod accessibility;
 mod activation;
+mod chrome;
 mod clipboard;
 mod color_scheme;
 mod drag_drop;
 mod host;
+mod icon;
 mod input;
 mod notification;
 mod services;
 mod url;
 
 pub use accessibility::AccessibilityTree;
+pub use chrome::MacosTitlebar;
 pub use clipboard::{
     ClipboardContent, ClipboardEvent, ClipboardFormat, ClipboardImage, ClipboardOutcome,
     ClipboardRequestId, ClipboardSelection, ClipboardService, DEFAULT_READ_TIMEOUT,
@@ -22,6 +25,7 @@ pub use host::{
     DrawStatus, Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp, WindowError,
     WindowOptions, run,
 };
+pub use icon::{WindowIcon, WindowIconError};
 #[cfg(feature = "key-fixtures")]
 pub use input::RecordedInput;
 pub use input::{

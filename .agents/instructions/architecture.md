@@ -53,8 +53,7 @@ Applications depend on `tui-lipan-desktop` only.
 - One module, one responsibility. No speculative machinery: build for the roadmap.
 
 
-Unsafe code is denied throughout the workspace except in
-`crates/window/src/activation/wayland.rs`. Winit 0.30 accepts a launch token only during
-window creation. The adapter borrows winit's live display and surface for
-`xdg_activation_v1.activate`. Remove the exception when winit can apply an activation token
-to an existing window. The check script rejects other unsafe-code allowances.
+Unsafe code is denied throughout the workspace. The check script permits exceptions only in the
+Wayland activation adapter and the macOS and Windows chrome adapters. Each adapter borrows the
+live native handle from winit and keeps platform calls behind safe functions. Remove an exception
+when winit supplies the required API.

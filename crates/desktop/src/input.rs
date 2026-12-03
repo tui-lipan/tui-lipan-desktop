@@ -3,7 +3,7 @@ use tui_lipan::host::{
     HostEvent, HostPointer, HostPointerKind, HostScroll, HostSize, PixelSize as HostPixelSize,
     Preedit, ScrollDelta as HostScrollDelta,
 };
-use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, NativeKey, ScrollDelta};
+use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, NativeKey, Pointer, ScrollDelta};
 
 /// Stateful translator from native window inputs to `tui-lipan` host events.
 ///
@@ -12,9 +12,21 @@ use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, NativeKey, ScrollDe
 #[derive(Debug, Default)]
 pub(crate) struct InputAdapter {
     last_cell: Option<CellPointer>,
+    origin: [u32; 2],
 }
 
 impl InputAdapter {
+    pub(crate) fn set_content_origin(&mut self, origin: [u32; 2]) {
+        self.origin = origin;
+    }
+
+    fn content_pointer(&self, pointer: Pointer) -> Pointer {
+        Pointer {
+            x: pointer.x - f64::from(self.origin[0]),
+            y: pointer.y - f64::from(self.origin[1]),
+        }
+    }
+
     /// Translates one native window input into zero or more `tui-lipan` host events.
     pub(crate) fn translate(
         &mut self,
@@ -39,7 +51,7 @@ impl InputAdapter {
                 mods,
             } => {
                 let cell = position
-                    .and_then(|pointer| pointer.cell(cell_pixels, grid))
+                    .and_then(|pointer| self.content_pointer(pointer).cell(cell_pixels, grid))
                     .or_else(|| matches!(kind, MouseKind::Up(_)).then_some(self.last_cell)?);
                 if let Some(cell) = cell {
                     self.last_cell = Some(cell);
@@ -49,6 +61,10 @@ impl InputAdapter {
                         cell_pixels,
                         *mods,
                     )));
+                } else if self.origin != [0, 0]
+                    && matches!(kind, MouseKind::Moved | MouseKind::Drag(_))
+                {
+                    out.push(HostEvent::PointerLeft);
                 }
             }
             Input::PointerLeft => out.push(HostEvent::PointerLeft),
@@ -57,7 +73,7 @@ impl InputAdapter {
                 delta,
                 mods,
             } => {
-                if let Some(cell) = position.cell(cell_pixels, grid) {
+                if let Some(cell) = self.content_pointer(*position).cell(cell_pixels, grid) {
                     self.last_cell = Some(cell);
                     if let Some(host_delta) = map_scroll_delta(*delta) {
                         out.push(HostEvent::Scroll(make_scroll(

@@ -20,7 +20,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
-use crate::host::LoopEvent;
+use crate::host::{LoopEvent, Viewport};
 
 const WINDOW_ROOT_ID: NodeId = NodeId(0);
 
@@ -96,7 +96,7 @@ impl AccessibilityTree {
         cell_pixels: [u32; 2],
         window_size: [u32; 2],
     ) -> bool {
-        self.build_update(semantic, title, cell_pixels, window_size)
+        self.build_update(semantic, title, cell_pixels, window_size, [0, 0])
             .is_some()
     }
 
@@ -198,6 +198,7 @@ impl AccessibilityTree {
         title: &str,
         cell_pixels: [u32; 2],
         window_size: [u32; 2],
+        origin: [u32; 2],
     ) -> Option<TreeUpdate> {
         let mut built: HashMap<NodeId, Node> = HashMap::new();
         let mut live_keys: HashSet<NodeKey> = HashSet::new();
@@ -216,6 +217,14 @@ impl AccessibilityTree {
                 &mut next_line_starts,
                 &mut focus_id,
             );
+            if origin != [0, 0]
+                && let Some(node) = built.get_mut(&child_id)
+            {
+                node.set_transform(accesskit::Affine::translate((
+                    f64::from(origin[0]),
+                    f64::from(origin[1]),
+                )));
+            }
             root_children.push(child_id);
         }
 
@@ -893,7 +902,7 @@ impl AccessibilityAdapter {
         semantic: &SemanticTree,
         title: &str,
         cell_pixels: [u32; 2],
-        window_size: [u32; 2],
+        viewport: Viewport,
     ) {
         if !self.active {
             return;
@@ -904,7 +913,13 @@ impl AccessibilityAdapter {
         let tree = &mut self.tree;
         let needs_initial = &mut self.needs_initial_tree;
         // `update_if_active` only runs its closure when the platform adapter is active or pending.
-        let mut update = tree.build_update(semantic, title, cell_pixels, window_size);
+        let mut update = tree.build_update(
+            semantic,
+            title,
+            cell_pixels,
+            viewport.physical_size,
+            viewport.content_origin(),
+        );
         *needs_initial = false;
         if let Some(tree_update) = update.take() {
             adapter.update_if_active(|| tree_update);
@@ -1196,7 +1211,7 @@ mod tests {
 
         let mut builder = AccessibilityTree::new();
         let initial = builder
-            .build_update(&app.semantics(), "Demo", [10, 20], [800, 480])
+            .build_update(&app.semantics(), "Demo", [10, 20], [800, 480], [0, 0])
             .expect("initial tree");
         assert!(initial.tree.is_some());
         let initial_count = initial.nodes.len();
@@ -1207,7 +1222,7 @@ mod tests {
         // Unchanged frame must emit nothing.
         assert!(
             builder
-                .build_update(&app.semantics(), "Demo", [10, 20], [800, 480])
+                .build_update(&app.semantics(), "Demo", [10, 20], [800, 480], [0, 0])
                 .is_none()
         );
         assert_eq!(builder.last_changed_node_count(), 0);
@@ -1236,7 +1251,7 @@ mod tests {
         )));
         pump_hosted(&mut app);
         let diff = builder
-            .build_update(&app.semantics(), "Demo", [10, 20], [800, 480])
+            .build_update(&app.semantics(), "Demo", [10, 20], [800, 480], [0, 0])
             .expect("checkbox diff");
         assert!(diff.tree.is_none());
         assert_eq!(diff.nodes.len(), 1);
@@ -1257,7 +1272,7 @@ mod tests {
         )));
         pump_hosted(&mut app);
         let alert_diff = builder
-            .build_update(&app.semantics(), "Demo", [10, 20], [800, 480])
+            .build_update(&app.semantics(), "Demo", [10, 20], [800, 480], [0, 0])
             .expect("alert diff");
         consumer.update_and_process_changes(alert_diff, &mut NoopHandler);
         let live_node = find_consumer_node(consumer.state().root(), &|n| {
@@ -1289,7 +1304,7 @@ mod tests {
 
         let mut builder = AccessibilityTree::new();
         let initial = builder
-            .build_update(&sem, "Demo", [10, 20], [800, 480])
+            .build_update(&sem, "Demo", [10, 20], [800, 480], [0, 0])
             .expect("initial");
 
         let editor_sem = sem

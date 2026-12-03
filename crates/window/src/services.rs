@@ -13,6 +13,7 @@ use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
 
 use crate::accessibility::AccessibilityAdapter;
 use crate::activation::Activation;
+use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::drag_drop::{DragDropSupport, detect_support};
 use crate::host::{Viewport, WindowOptions};
@@ -142,6 +143,8 @@ pub(crate) struct WindowServiceState {
     focused: bool,
     color_scheme: Option<ColorScheme>,
     theme_override: Option<ColorScheme>,
+    titlebar: MacosTitlebar,
+    chrome_background: Option<[u8; 3]>,
 }
 
 impl WindowServiceState {
@@ -151,6 +154,7 @@ impl WindowServiceState {
         color_scheme: Option<ColorScheme>,
         focused: bool,
         display: OwnedDisplayHandle,
+        titlebar: MacosTitlebar,
     ) -> Self {
         Self {
             title,
@@ -164,18 +168,23 @@ impl WindowServiceState {
             focused,
             color_scheme,
             theme_override,
+            titlebar,
+            chrome_background: None,
         }
     }
 
-    pub(crate) fn on_scale_changed(&mut self, window: &Window) {
-        // Winit converts physical IME coordinates using the window's scale factor, so
-        // re-send the stored caret rectangle when the scale changes.
-        self.ime_caret_applied = None;
-        if self.ime_allowed
-            && let Some(rect) = self.ime_caret
-        {
-            apply_ime_caret(window, rect);
-            self.ime_caret_applied = Some(rect);
+    pub(crate) fn sync_ime_caret(&mut self, window: &Window, origin: [u32; 2], force: bool) {
+        if let Some(mut rect) = self.ime_caret.filter(|_| self.ime_allowed) {
+            rect.x = rect
+                .x
+                .saturating_add(i32::try_from(origin[0]).unwrap_or(i32::MAX));
+            rect.y = rect
+                .y
+                .saturating_add(i32::try_from(origin[1]).unwrap_or(i32::MAX));
+            if force || self.ime_caret_applied != Some(rect) {
+                apply_ime_caret(window, rect);
+                self.ime_caret_applied = Some(rect);
+            }
         }
     }
 
@@ -309,12 +318,8 @@ impl<'a> WindowServices<'a> {
 
     /// Incrementally publishes `tree` to the platform accessibility adapter when active.
     pub fn update_accessibility(&mut self, tree: &SemanticTree, cell_pixels: [u32; 2]) {
-        self.accessibility.update(
-            tree,
-            &self.state.title,
-            cell_pixels,
-            self.viewport.physical_size,
-        );
+        self.accessibility
+            .update(tree, &self.state.title, cell_pixels, self.viewport);
     }
 
     /// Non-blocking clipboard and primary-selection service.
@@ -353,6 +358,14 @@ impl<'a> WindowServices<'a> {
             physical_size[0].max(1),
             physical_size[1].max(1),
         ));
+    }
+
+    /// Update the decoration colors from the frame's resolved background.
+    pub fn set_chrome_background(&mut self, background: [u8; 3]) {
+        if self.state.chrome_background != Some(background) {
+            self.state.chrome_background = Some(background);
+            chrome::update(self.window, self.state.titlebar, background);
+        }
     }
 
     /// Current window title.
@@ -408,10 +421,8 @@ impl<'a> WindowServices<'a> {
         self.state.ime_allowed = allowed;
         self.window.set_ime_allowed(allowed);
         if allowed {
-            if let Some(rect) = self.state.ime_caret {
-                apply_ime_caret(self.window, rect);
-                self.state.ime_caret_applied = Some(rect);
-            }
+            self.state
+                .sync_ime_caret(self.window, self.viewport.content_origin(), true);
         } else {
             self.state.ime_caret_applied = None;
         }
@@ -425,10 +436,8 @@ impl<'a> WindowServices<'a> {
     /// Reports the caret rectangle for IME candidate placement.
     pub fn set_ime_caret(&mut self, rect: PhysicalRect) {
         self.state.ime_caret = Some(rect);
-        if self.state.ime_caret_applied != Some(rect) {
-            apply_ime_caret(self.window, rect);
-            self.state.ime_caret_applied = Some(rect);
-        }
+        self.state
+            .sync_ime_caret(self.window, self.viewport.content_origin(), false);
     }
 
     /// Bring the existing window forward, or request attention if focus does not arrive.

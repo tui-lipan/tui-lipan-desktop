@@ -21,11 +21,11 @@ use tui_lipan_desktop_render::{
     WindowTarget,
 };
 use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
-use tui_lipan_desktop_window::MacosOptionAsAlt;
 use tui_lipan_desktop_window::{
     self as window, ColorScheme, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport,
     Waker, WindowApp, WindowError, WindowOptions, WindowServices,
 };
+use tui_lipan_desktop_window::{MacosOptionAsAlt, MacosTitlebar, WindowIcon};
 
 use crate::input::{InputAdapter, grid_for_pixels, host_resize};
 use crate::palette::Palette;
@@ -187,6 +187,10 @@ pub struct DesktopOptions {
     pub background_opacity: f32,
     /// Which macOS Option keys act as Alt shortcuts.
     pub macos_option_as_alt: MacosOptionAsAlt,
+    /// Style of the native macOS title bar.
+    pub macos_titlebar: MacosTitlebar,
+    /// The app icon for the Dock or windows where supported.
+    pub icon: Option<WindowIcon>,
 }
 
 impl Default for DesktopOptions {
@@ -204,6 +208,8 @@ impl Default for DesktopOptions {
             strict_fonts: false,
             background_opacity: 1.0,
             macos_option_as_alt: MacosOptionAsAlt::default(),
+            macos_titlebar: MacosTitlebar::default(),
+            icon: None,
         }
     }
 }
@@ -213,6 +219,20 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_macos_option_as_alt(mut self, option_as_alt: MacosOptionAsAlt) -> Self {
         self.macos_option_as_alt = option_as_alt;
+        self
+    }
+
+    /// Choose the native macOS title bar style.
+    #[must_use]
+    pub fn with_macos_titlebar(mut self, titlebar: MacosTitlebar) -> Self {
+        self.macos_titlebar = titlebar;
+        self
+    }
+
+    /// Set the process icon and apply it to new windows on platforms with window icons.
+    #[must_use]
+    pub fn with_icon(mut self, icon: WindowIcon) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -363,6 +383,8 @@ where
         theme: options.theme,
         transparent: background_opacity < 1.0,
         macos_option_as_alt: options.macos_option_as_alt,
+        macos_titlebar: options.macos_titlebar,
+        icon: options.icon.clone(),
     };
 
     let initial_mount = InitialMount {
@@ -939,9 +961,16 @@ impl WindowEntry {
         let Some([cols, rows]) = self.cell_size_target else {
             return;
         };
+        let [left, top, right, bottom] = viewport.insets;
         let desired = [
-            u32::from(cols).saturating_mul(cell.width),
-            u32::from(rows).saturating_mul(cell.height),
+            u32::from(cols)
+                .saturating_mul(cell.width)
+                .saturating_add(left)
+                .saturating_add(right),
+            u32::from(rows)
+                .saturating_mul(cell.height)
+                .saturating_add(top)
+                .saturating_add(bottom),
         ];
 
         if !scale_changed {
@@ -1032,6 +1061,8 @@ impl DesktopApp {
                         theme: self.options.theme,
                         transparent: self.background_opacity < 1.0,
                         macos_option_as_alt: self.options.macos_option_as_alt,
+                        macos_titlebar: self.options.macos_titlebar,
+                        icon: self.options.icon.clone(),
                     };
                     let new_id = window.open_window(win_opts);
                     self.pending_mounts.insert(
@@ -1068,8 +1099,14 @@ impl DesktopApp {
             entry.scene.invalidate();
         }
         entry.maybe_request_initial_cell_size(viewport, cell, scale_changed, window);
+        let origin = viewport.content_origin();
+        let origin_changed = entry.scene.set_content_origin(origin);
+        entry.input.set_content_origin(origin);
+        if origin_changed {
+            WindowEntry::sync_accessibility(&entry.hosted, window, entry.cell_pixels, true);
+        }
         let cell_pixels = [cell.width, cell.height];
-        let grid = grid_for_pixels(viewport.physical_size, cell_pixels);
+        let grid = grid_for_pixels(viewport.content_size(), cell_pixels);
         if grid != entry.grid || cell_pixels != entry.cell_pixels {
             entry.grid = grid;
             entry.cell_pixels = cell_pixels;
@@ -1289,9 +1326,11 @@ impl WindowApp for DesktopApp {
         let palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(palette);
         scene.set_background_opacity(self.background_opacity);
+        scene.set_content_origin(viewport.content_origin());
+        window.set_chrome_background(scene.palette().background);
 
         let cell_pixels = [cell.width, cell.height];
-        let grid = grid_for_pixels(viewport.physical_size, cell_pixels);
+        let grid = grid_for_pixels(viewport.content_size(), cell_pixels);
 
         if matches!(self.gpu_warmup.status(), WarmupStatus::Pending) {
             let wake_gpu = waker.clone();
@@ -1341,6 +1380,8 @@ impl WindowApp for DesktopApp {
         self.live_windows.borrow_mut().insert(id);
         let ops = bridge.flush(window, cell_pixels);
 
+        let mut input = InputAdapter::default();
+        input.set_content_origin(viewport.content_origin());
         let mut entry = WindowEntry {
             hosted: mounted.hosted,
             bridge,
@@ -1353,7 +1394,7 @@ impl WindowApp for DesktopApp {
             last_requested_size: None,
             surface: WindowSurfaceState::Unconfigured(target),
             presentation: PresentationDriver::default(),
-            input: InputAdapter::default(),
+            input,
             pending_key_at: None,
             is_primary: mounted.is_primary,
         };
@@ -1533,6 +1574,10 @@ impl WindowApp for DesktopApp {
                     flushed_ops.extend(bridge.flush(window, cell_pixels));
                 },
             )?;
+            if let Some(scene) = entry.scene.scene() {
+                let [r, g, b, _] = scene.background.0;
+                window.set_chrome_background([r, g, b]);
+            }
             WindowEntry::sync_accessibility(&entry.hosted, window, cell_pixels, pulled_frame);
             let key_at = match step {
                 PresentationStep::Presented { .. } => entry.pending_key_at.take(),

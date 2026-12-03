@@ -11,7 +11,8 @@ Supported operating systems, display servers and native window services.
 | Attention request (bell) | `xdg_activation_v1` on Wayland; `WM_HINTS` on X11 (cleared on focus) | Dock bounce | Taskbar flash |
 | Launcher activation | Wayland activation token or X11 startup ID; the window manager decides focus | Rozi second launch checked in the desktop session. Finder pending. | Rozi second launch checked in the desktop session. Explorer pending. |
 | System color scheme and live changes | XDG Desktop Portal (`org.freedesktop.appearance`) | Supported | Supported |
-| Window chrome theme override | Wayland CSD / X11 `_GTK_THEME_VARIANT` | Supported | Supported |
+| Window chrome | Light or dark Wayland client-side decorations. The compositor or window manager draws server-side decorations. | Themed title bar with native controls, or the system title bar | Windows 11 caption and text colors adapt to the app background |
+| App icon | X11 window icon. Wayland uses the app ID and desktop entry. | Dock | Title bar and taskbar |
 | Scale changes and display moves | Supported | Supported | Supported |
 | Clipboard (text, image, file list) | Wayland (`data-control`) and X11 | Supported | Supported |
 | Primary selection | Wayland (`data-control` v2+) and X11 | Unsupported | Unsupported |
@@ -25,6 +26,18 @@ or `ext_data_control_manager_v1` (such as wlroots compositors and KWin); composi
 fall back to X11 when available. That includes GNOME sessions without data control. The
 [Wayland clipboard design](../dev/design/wayland-clipboard.md) describes the native fallback
 experiment and the upstream integration it needs.
+
+## Title bar and app icon
+
+`DesktopOptions::with_macos_titlebar(MacosTitlebar::Themed)` uses the frame background in the
+macOS title bar. The title, traffic lights, dragging, and double-click action remain native. Use
+`MacosTitlebar::Native` for the system title bar. On Windows 11 the caption color tracks the frame
+background. On Wayland, the host selects light or dark for the decorations winit draws.
+
+Use `DesktopOptions::with_icon` with `WindowIcon::from_path` or `WindowIcon::from_png`. Images must
+be PNG files up to 1024 × 1024 pixels and 8 MiB. On Wayland, set `with_app_id` to match the
+installed desktop entry and its `Icon=` field. Winit 0.30 does not publish runtime toplevel icons
+on Wayland.
 
 ## Linux rendering and X11
 

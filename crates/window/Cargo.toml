@@ -46,12 +46,13 @@ x11rb = "0.13.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
 objc2.workspace = true
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["NSData"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSAppearance", "NSButton", "NSColor", "NSControl", "NSImage", "NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-user-notifications.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 open.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
 
 
 [lints]

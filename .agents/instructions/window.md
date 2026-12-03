@@ -58,6 +58,17 @@
   `GetCapabilities` is queried once per connection; untrusted body text is markup-escaped when
   `body-markup` is advertised or the capability query fails, and sent plain-sanitized otherwise.
 
+## Native chrome
+
+- The themed macOS title bar uses winit's transparent, full-size content view and keeps AppKit's
+  title and buttons. Read the title-bar inset from AppKit, and use the same physical cell origin
+  for painting, pointer input, IME placement and accessibility. Rounded-corner padding is filled
+  by the frame's background.
+- Apply frame background changes through the window service. macOS styles the title-bar view
+  while leaving the application's system appearance observer intact. Windows 11 uses DWM caption
+  colors. Wayland client-side decorations choose light or dark and server-side chrome belongs to
+  the compositor.
+
 ## Lifecycle
 
 - Closing a window is a request the application answers. Closing a rozi window detaches it.

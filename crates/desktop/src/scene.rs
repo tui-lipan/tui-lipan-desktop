@@ -48,6 +48,7 @@ pub struct FrameScene {
     retained: Option<RetainedFrame>,
     focused: bool,
     background_opacity: f32,
+    content_origin: PixelOffset,
     last_converted_rows: usize,
     last_converted_cells: usize,
 }
@@ -62,9 +63,34 @@ impl FrameScene {
             retained: None,
             focused: true,
             background_opacity: 1.0,
+            content_origin: PixelOffset { x: 0, y: 0 },
             last_converted_rows: 0,
             last_converted_cells: 0,
         }
+    }
+
+    /// Translate the cell grid and all its retained overlays into the native content area.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn set_content_origin(&mut self, [x, y]: [u32; 2]) -> bool {
+        let next = PixelOffset {
+            x: i32::try_from(x).unwrap_or(i32::MAX),
+            y: i32::try_from(y).unwrap_or(i32::MAX),
+        };
+        if next == self.content_origin {
+            return false;
+        }
+        let dx = next.x.saturating_sub(self.content_origin.x);
+        let dy = next.y.saturating_sub(self.content_origin.y);
+        self.content_origin = next;
+        if let Some(retained) = &mut self.retained {
+            for surface in &mut retained.scene.surfaces {
+                surface.origin.x += dx as f32;
+                surface.origin.y += dy as f32;
+                surface.clip.origin.x = surface.clip.origin.x.saturating_add(dx);
+                surface.clip.origin.y = surface.clip.origin.y.saturating_add(dy);
+            }
+        }
+        true
     }
 
     /// Sets the opacity (`0.0..=1.0`) applied to the default window background.
@@ -309,13 +335,13 @@ impl FrameScene {
         let columns = host.cells.width();
         let height = host.cells.height();
         let origin = PixelPoint {
-            x: host.origin.x as f32,
-            y: host.origin.y as f32,
+            x: host.origin.x.saturating_add(self.content_origin.x) as f32,
+            y: host.origin.y.saturating_add(self.content_origin.y) as f32,
         };
         let clip = PixelRect {
             origin: PixelOffset {
-                x: host.clip.x,
-                y: host.clip.y,
+                x: host.clip.x.saturating_add(self.content_origin.x),
+                y: host.clip.y.saturating_add(self.content_origin.y),
             },
             size: PixelSize {
                 width: host.clip.width,
@@ -1028,6 +1054,15 @@ mod tests {
             let rendered = scene.scene().expect("scene");
             assert_eq!(rendered.background, Rgba([16, 24, 32, 255]));
             assert!(rendered.cursor.is_some());
+            scene.set_content_origin([8, 24]);
+            let rendered = scene.scene().expect("translated scene");
+            assert_eq!(rendered.surfaces[0].origin, PixelPoint { x: 8.0, y: 24.0 });
+            assert_eq!(
+                rendered.surfaces[0].clip.origin,
+                PixelOffset { x: 8, y: 24 }
+            );
+            assert_eq!(rendered.background, Rgba([16, 24, 32, 255]));
+
             frame.generation
         };
         hosted.presented(gen1, PresentOutcome::Presented);
