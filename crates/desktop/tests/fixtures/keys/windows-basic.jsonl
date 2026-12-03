@@ -1,0 +1,10 @@
+{"Key":{"physical_key":{"Code":"KeyA"},"logical_key":{"Character":"a"},"text":"a","location":"Standard","state":"Pressed","repeat":false,"key_without_modifiers":{"Character":"a"}}}
+{"Key":{"physical_key":{"Code":"KeyA"},"logical_key":{"Character":"a"},"text":null,"location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Character":"a"}}}
+{"Key":{"physical_key":{"Code":"Digit1"},"logical_key":{"Character":"1"},"text":"1","location":"Standard","state":"Pressed","repeat":false,"key_without_modifiers":{"Character":"1"}}}
+{"Key":{"physical_key":{"Code":"Digit1"},"logical_key":{"Character":"1"},"text":null,"location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Character":"1"}}}
+{"Key":{"physical_key":{"Code":"Enter"},"logical_key":{"Named":"Enter"},"text":"\r","location":"Standard","state":"Pressed","repeat":false,"key_without_modifiers":{"Named":"Enter"}}}
+{"Key":{"physical_key":{"Code":"Enter"},"logical_key":{"Named":"Enter"},"text":null,"location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Named":"Enter"}}}
+{"Key":{"physical_key":{"Code":"Numpad4"},"logical_key":{"Named":"ArrowLeft"},"text":null,"location":"Numpad","state":"Pressed","repeat":false,"key_without_modifiers":{"Named":"ArrowLeft"}}}
+{"Key":{"physical_key":{"Code":"Numpad4"},"logical_key":{"Named":"ArrowLeft"},"text":null,"location":"Numpad","state":"Released","repeat":false,"key_without_modifiers":{"Named":"ArrowLeft"}}}
+{"Key":{"physical_key":{"Code":"Tab"},"logical_key":{"Named":"Tab"},"text":"\t","location":"Standard","state":"Pressed","repeat":false,"key_without_modifiers":{"Named":"Tab"}}}
+{"Key":{"physical_key":{"Code":"Tab"},"logical_key":{"Named":"Tab"},"text":null,"location":"Standard","state":"Released","repeat":false,"key_without_modifiers":{"Named":"Tab"}}}

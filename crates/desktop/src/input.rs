@@ -391,8 +391,8 @@ mod tests {
         assert_eq!(out, vec![HostEvent::FilesDropped(paths)]);
     }
 
-    /// Keys recorded on Linux/Wayland per layout (`scripts/record-key-fixtures`), replayed through
-    /// the window's translation, this adapter and tui-lipan, into an `Input` and into a pane.
+    /// Native key reports replayed through the window's translation, this adapter and tui-lipan,
+    /// into an `Input` and into a pane.
     mod key_fixtures {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -512,6 +512,8 @@ mod tests {
         const DE: &str = include_str!("../tests/fixtures/keys/linux-wayland-de.jsonl");
         const FR: &str = include_str!("../tests/fixtures/keys/linux-wayland-fr.jsonl");
         const RU: &str = include_str!("../tests/fixtures/keys/linux-wayland-ru.jsonl");
+        /// Windows SendInput: A, 1, Enter, Numpad 4 as Left, and Tab.
+        const WINDOWS: &str = include_str!("../tests/fixtures/keys/windows-basic.jsonl");
         /// fcitx5 with Mozc: にほん composed, converted to 日本 and committed.
         const JA: &str = include_str!("../tests/fixtures/keys/linux-wayland-ja-mozc.jsonl");
 
@@ -525,6 +527,7 @@ mod tests {
             assert_eq!(typed(FR), "&1aq@");
             assert_eq!(typed(RU), "фФж");
             assert_eq!(typed(JA), "日本");
+            assert_eq!(typed(WINDOWS), "a1");
         }
 
         /// What a pane's program gets with no keyboard modes, and with the Kitty protocol's
@@ -538,6 +541,7 @@ mod tests {
             assert_eq!(sent(DE, ""), r"\xc3\xa9\xc3\xa2@zy\x1a");
             assert_eq!(sent(FR, ""), r"&1aq@\x01");
             assert_eq!(sent(RU, ""), r"\xd1\x84\xd0\xa4\x03\xd0\xb6");
+            assert_eq!(sent(WINDOWS, ""), r"a1\r\x1b[D");
             assert_eq!(
                 sent(JA, ""),
                 r"\xe6\x97\xa5\xe6\x9c\xac",
