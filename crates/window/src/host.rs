@@ -597,8 +597,10 @@ impl<A: WindowApp> Host<A> {
         &mut self,
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
-        mut options: WindowOptions,
+        options: WindowOptions,
     ) -> Result<(), WindowError<A::Error>> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut options = options;
         let [width, height] = options.logical_size;
         let attributes = Window::default_attributes()
             .with_visible(false)
