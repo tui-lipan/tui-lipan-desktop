@@ -143,3 +143,15 @@ file. Open a nearest-neighbor 8× crop of the joins as well as the full sample.
 
 `captures/` is gitignored. Attach the files to the PR or list their absolute paths. Delete scratch
 directories and windows you created.
+
+## Remote macOS
+
+Start the app in a one-shot LaunchAgent in `gui/$(id -u)`. Keep its plist, working directory,
+stdout and stderr in the lab, and remove the job with `launchctl bootout` when it exits.
+
+Find the owned window by its process ID with `CGWindowListCopyWindowInfo`. Use
+`screencapture -x -o -l <window-id>` to capture that window. If macOS denies Screen Recording
+permission, use the app's opt-in capture and report that the image contains the rendered content.
+Use `CGPreflightPostEventAccess` to check permission before posting synthetic keys. In a Rozi pane,
+set a neutral prompt and clear the screen and scrollback before drawing the sample so the hostname
+stays out of the image.
