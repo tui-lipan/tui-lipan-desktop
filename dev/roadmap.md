@@ -25,7 +25,7 @@ milestone.
 | 6. Keyboard and IME | both | Done on Linux, waits for a tui-lipan release | `docs/input.md` |
 | 7. rozi desktop | rozi | Done on Linux, on rozi branch `feat/desktop-api` | rozi docs |
 | 8. Accessibility | both | Done, waits for a tui-lipan release | `docs/accessibility.md` |
-| 9. Platforms and packaging | here, rozi | Linux checked, desktop release gated. macOS and Windows runtime checks open | `docs/platforms.md` |
+| 9. Platforms and packaging | here, rozi | Linux checked; macOS and Windows lab checks run, hands-on and packaging open | `docs/platforms.md` |
 | 10. Native motion | both | In progress | `docs/graphics.md` |
 
 2 and 3 may proceed in parallel after gate A. 5, 6 and 8 are independent of each other after gate B.
@@ -163,8 +163,15 @@ packages when enabled for a compatible release.
 
 Open: native clipboard without data control still requires a winit integration for gesture
 serials and protocol dispatch. Keep the XWayland fallback on GNOME in the meantime.
-Wayland file drops, dropped text and drop positions are also open. macOS and Windows still
-need live verification, signing and installers.
+Wayland file drops, dropped text and drop positions are also open.
+
+The macOS lab verified native Metal presentation on an M1, Retina scaling, idle presentation,
+and Rozi pane, Kitty image, reattach, workspace motion and window lifecycle. The Windows lab
+verified DX12 and WARP presentation on Intel Iris Xe at 96 DPI, idle presentation, native
+`SendInput` typing and a basic key fixture, and Rozi `cmd.exe` pane, Kitty image, reattach,
+workspace motion and window lifecycle. See the [platform checklists](../docs/platforms.md) for
+the live checks and the remaining hands-on input, clipboard/drop, screen-reader, desktop
+integration and packaging work.
 
 ## 10. Native motion
 

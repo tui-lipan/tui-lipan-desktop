@@ -9,7 +9,7 @@ Supported operating systems, display servers and native window services.
 | Title, pointer shapes, hidden pointer | Supported | Supported | Supported |
 | IME enable and caret rectangle | Supported (X11 uses position only) | Supported | Supported |
 | Attention request (bell) | `xdg_activation_v1` on Wayland; `WM_HINTS` on X11 (cleared on focus) | Dock bounce | Taskbar flash |
-| Launcher activation | Wayland activation token or X11 startup ID; the window manager decides focus | Build checked | Build checked |
+| Launcher activation | Wayland activation token or X11 startup ID; the window manager decides focus | Rozi second launch checked in the desktop session. Finder pending. | Rozi second launch checked in the desktop session. Explorer pending. |
 | System color scheme and live changes | XDG Desktop Portal (`org.freedesktop.appearance`) | Supported | Supported |
 | Window chrome theme override | Wayland CSD / X11 `_GTK_THEME_VARIANT` | Supported | Supported |
 | Scale changes and display moves | Supported | Supported | Supported |
@@ -56,22 +56,41 @@ builds running. The compositor and OS caches were reused between launches.
 
 ## macOS verification checklist
 
-- [ ] Launch from Finder as an app bundle. Test first and second launch, focus and Dock attention,
-  file-open, close and reattach. Check the bundle ID and application menu.
+Live checks used an Apple M1 MacBook Air running macOS 27.2.1 (26B131) with its built-in Retina
+display. The gallery presented an 80×28 grid at scale 2 (1520×1036 physical pixels).
+
+- [x] Run the gallery and Rozi in the desktop session on Metal. A static window presented one
+  frame and presented no more during a 10-second observation.
+- [x] Run zsh in a Rozi pane, send a command through the control CLI, switch workspaces and show a
+  Kitty image. Close and reattach. The default second launch forwarded to the primary instance.
+  `second_instance = "new-window"` opened two distinct native windows.
+- [ ] Launch from Finder as an app bundle. Check the bundle ID, application menu, Dock attention,
+  file-open and focus from Finder.
 - [ ] Check Cmd shortcuts, Option text, dead keys, a non-Latin layout, and IME preedit and commit.
-  Record winit key fixtures on macOS.
+  Record winit key fixtures on macOS. The remote lab lacked permission to post synthetic key events.
 - [ ] Read and write text, images and file lists. Drop files from Finder and verify the paths.
 - [ ] Move between a Retina and non-Retina monitor. Check fonts, click positions and the IME caret.
 - [ ] Check natural scrolling, appearance changes, VoiceOver and notifications from the bundle.
-- [ ] Verify a Metal adapter, startup after a fresh install, signing, notarization and update.
+- [ ] Verify startup after a fresh install, signing, notarization and update.
 
 ## Windows verification checklist
 
-- [ ] Launch from Explorer. Test first and second launch, focus and taskbar attention, file-open,
-  close and reattach. Check application identity and the shortcut.
-- [ ] Check AltGr, dead keys, a non-Latin layout, and IME preedit and commit. Record winit key
-  fixtures on Windows.
+Live checks used Windows 11 Home build 26200.9974 on an Intel Core i5-1135G7 with Intel Iris Xe
+Graphics at 96 DPI (scale 1). The gallery presented an 80×28 grid (720×532 content pixels; 736×571
+OS window capture).
+
+- [x] Run the gallery and Rozi in the interactive desktop session on DX12 (`Intel(R) Iris(R) Xe
+  Graphics`) and verify the WARP software adapter (`Microsoft Basic Render Driver`). A static
+  window presented one frame and presented no more during a 10-second observation.
+- [x] Run `cmd.exe` in a Rozi pane, send commands through the control CLI and native `SendInput`,
+  switch workspaces and show a Kitty image. Close and reattach. The default second launch
+  forwarded to the primary instance. `second_instance = "new-window"` opened two distinct native
+  windows.
+- [ ] Launch from Explorer and the installed shortcut. Check application identity, taskbar
+  attention, file-open and focus from Explorer.
+- [ ] Check AltGr, dead keys, a non-Latin layout, and IME preedit and commit. A basic `SendInput`
+  key fixture (`windows-basic.jsonl`) was recorded on Windows; layout and IME fixtures remain open.
 - [ ] Read and write text, images and file lists. Drop files from Explorer and verify the paths.
 - [ ] Move between monitors with different DPI settings. Check fonts, clicks and the IME caret.
 - [ ] Check light and dark appearance, Narrator or NVDA, notifications and taskbar integration.
-- [ ] Check DX12 and the WARP software adapter. Verify installer signing, clean install and update.
+- [ ] Verify installer signing, clean install and update.
