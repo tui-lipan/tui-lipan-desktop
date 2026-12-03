@@ -63,6 +63,10 @@ disabled and llvmpipe selected. The test read and wrote the clipboard and primar
 received a dropped file, recorded X11 keys, checked 1.0 and 1.5 initial scaling and focused
 an existing Rozi window with a startup ID. Live Xorg and monitor moves remain open.
 
+The Wayland and Xwayland windows both followed Rozi's title template on OSC 2 output, an
+empty workspace and reselecting the original workspace. The X11 window published the custom PNG
+as `_NET_WM_ICON`. The Wayland window published the configured app ID.
+
 The gallery's first-frame metric over five new debug processes
 was 122.4 ms median (119.8–244.8 ms). Load1 was 0.62 at the start and 0.65 at the end, with no
 builds running. The compositor and OS caches were reused between launches.
@@ -77,6 +81,11 @@ display. The gallery presented an 80×28 grid at scale 2 (1520×1036 physical pi
 - [x] Run zsh in a Rozi pane, send a command through the control CLI, switch workspaces and show a
   Kitty image. Close and reattach. The default second launch forwarded to the primary instance.
   `second_instance = "new-window"` opened two distinct native windows.
+- [x] Run the themed title bar build on Metal. A live Rozi theme change recolored the reserved
+  title-bar background and grid together in the app capture.
+- [ ] Inspect native title text, traffic lights, rounded corners, dragging and double-click
+  behavior in themed and system modes. Verify the Dock icon override. Screen Recording permission
+  was unavailable to the remote capture job.
 - [ ] Launch from Finder as an app bundle. Check the bundle ID, application menu, Dock attention,
   file-open and focus from Finder.
 - [ ] Check Cmd shortcuts, Option text, dead keys, a non-Latin layout, and IME preedit and commit.
@@ -99,6 +108,8 @@ OS window capture).
   switch workspaces and show a Kitty image. Close and reattach. The default second launch
   forwarded to the primary instance. `second_instance = "new-window"` opened two distinct native
   windows.
+- [ ] Verify the themed caption, live window title and custom icon in the Windows 11 desktop.
+  The Windows target passed cross-checks while the Windows lab was offline.
 - [ ] Launch from Explorer and the installed shortcut. Check application identity, taskbar
   attention, file-open and focus from Explorer.
 - [ ] Check AltGr, dead keys, a non-Latin layout, and IME preedit and commit. A basic `SendInput`

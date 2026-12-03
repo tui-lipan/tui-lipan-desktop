@@ -173,6 +173,11 @@ workspace motion and window lifecycle. See the [platform checklists](../docs/pla
 the live checks and the remaining hands-on input, clipboard/drop, screen-reader, desktop
 integration and packaging work.
 
+The desktop supports themed macOS and Windows title bars and custom application icons. Live
+window titles were checked under Wayland and Xwayland, and the themed macOS content was checked
+on Metal in dark and light themes. Native title-bar controls and icons still need the hands-on
+checks in the [platform checklists](../docs/platforms.md).
+
 ## 10. Native motion
 
 - Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces`, sub-cell pixel
