@@ -369,9 +369,6 @@ fn generate_runner_crate(
     example_path: &Path,
     required_features: &[String],
 ) -> Result<(), io::Error> {
-    let src_dir = runner_dir.join("src");
-    fs::create_dir_all(&src_dir)?;
-
     let mut feature_list = vec![String::from("clipboard")];
     for feat in required_features {
         if !feature_list.contains(feat) {
@@ -440,32 +437,28 @@ tui-lipan = {{ path = {tui_lipan:?} }}\n",
         desktop_crate = desktop_crate.display().to_string(),
     );
 
-    write_if_changed(&runner_dir.join("Cargo.toml"), &cargo_toml)?;
-    write_if_changed(&src_dir.join("lib.rs"), SHIM_LIB_RS)?;
-    link_examples_dir(runner_dir, tui_lipan_dir)?;
-    Ok(())
+    write_runner_files(runner_dir, tui_lipan_dir, &cargo_toml)
 }
 
-fn link_examples_dir(runner_dir: &Path, tui_lipan_dir: &Path) -> io::Result<()> {
-    let dst = runner_dir.join("examples");
-    let src = tui_lipan_dir.join("examples");
-    if let Ok(existing) = fs::read_link(&dst) {
-        if existing == src {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&dst);
-    } else if dst.exists() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&src, &dst)?;
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_dir(&src, &dst)?;
-    }
-    Ok(())
+fn write_runner_files(runner_dir: &Path, tui_lipan_dir: &Path, manifest: &str) -> io::Result<()> {
+    let src_dir = runner_dir.join("src");
+    fs::create_dir_all(&src_dir)?;
+    write_if_changed(&runner_dir.join("Cargo.toml"), manifest)?;
+    write_if_changed(&src_dir.join("lib.rs"), SHIM_LIB_RS)?;
+
+    // Examples use this path to locate their original assets.
+    let source_env = format!(
+        "cargo::rustc-env=CARGO_MANIFEST_DIR={}",
+        tui_lipan_dir.display()
+    );
+    let build_script = format!(
+        r#"fn main() {{
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("{{}}", {source_env:?});
+}}
+"#
+    );
+    write_if_changed(&runner_dir.join("build.rs"), &build_script)
 }
 
 fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
@@ -560,9 +553,6 @@ fn generate_batch_runner_crate(
     examples: &BTreeMap<String, PathBuf>,
     features: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<String>, io::Error> {
-    let src_dir = runner_dir.join("src");
-    fs::create_dir_all(&src_dir)?;
-
     let mut feature_list = vec![String::from("clipboard")];
     let mut runnable = Vec::new();
     let mut bins = String::new();
@@ -639,9 +629,7 @@ tui-lipan = {{ path = {tui_lipan:?} }}\n",
         desktop_crate = desktop_crate.display().to_string(),
     );
 
-    write_if_changed(&runner_dir.join("Cargo.toml"), &cargo_toml)?;
-    write_if_changed(&src_dir.join("lib.rs"), SHIM_LIB_RS)?;
-    link_examples_dir(runner_dir, tui_lipan_dir)?;
+    write_runner_files(runner_dir, tui_lipan_dir, &cargo_toml)?;
     Ok(runnable)
 }
 

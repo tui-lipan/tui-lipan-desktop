@@ -23,8 +23,9 @@ bytes without opening a window.
 
 ## Run any tui-lipan example (gallery)
 
-The `gallery` launcher compiles and runs unmodified examples from a local `tui-lipan` checkout
-(`--tui-lipan <dir>`, `TUI_LIPAN_DIR`, `.cargo/config.toml` patch, or `../tui-lipan`):
+The `gallery` launcher compiles and runs unmodified examples and reads their assets from a local
+`tui-lipan` checkout. Choose the checkout with `--tui-lipan <dir>`, `TUI_LIPAN_DIR`, or a patch in
+`.cargo/config.toml`. The launcher also looks for `../tui-lipan`.
 
 ```sh
 cargo run -p tui-lipan-desktop --example gallery -- --list
