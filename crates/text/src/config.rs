@@ -17,6 +17,8 @@ pub struct FontConfig {
     pub variations: Vec<FontVariation>,
     pub hinting: Hinting,
     pub icons: IconSpan,
+    /// Signed offset to the natural row height, in logical pixels.
+    pub adjust_cell_height: LogicalPx,
 }
 
 impl Default for FontConfig {
@@ -29,6 +31,7 @@ impl Default for FontConfig {
             variations: Vec::new(),
             hinting: Hinting::default(),
             icons: IconSpan::default(),
+            adjust_cell_height: LogicalPx(0.0),
         }
     }
 }
@@ -81,4 +84,6 @@ pub enum FontError {
     NoFont,
     #[error("the font size must be a positive number of pixels")]
     InvalidSize,
+    #[error("the cell height adjustment must be a finite number of pixels")]
+    InvalidCellHeight,
 }

@@ -14,7 +14,7 @@ use tui_lipan::core::component::Component;
 use tui_lipan::host::{
     BoxedHostedApp, HostEvent, HostProfile, HostServices, HostWindowId, HostedApp,
     PixelSize as HostPixelSize, PresentOutcome, Reply, ServiceError as HostServiceError, Wait,
-    WindowRequest, WindowSizeHint,
+    WindowFont, WindowRequest, WindowSizeHint,
 };
 use tui_lipan_desktop_render::{
     AdapterChoice, GpuContext, Outcome, RenderError, Renderer, Scene, Skip, Warmup, WarmupStatus,
@@ -27,10 +27,11 @@ use tui_lipan_desktop_window::{
 };
 use tui_lipan_desktop_window::{MacosOptionAsAlt, MacosTitlebar, WindowIcon};
 
+use crate::font::{WindowFonts, font_config};
 use crate::input::{InputAdapter, grid_for_pixels, host_resize};
 use crate::palette::Palette;
 use crate::scene::FrameScene;
-use crate::services::{ServiceBridge, WindowOp, to_host_color_scheme};
+use crate::services::{FontRequest, ServiceBridge, WindowOp, to_host_color_scheme};
 
 /// Environment variable read by [`CaptureOptions::from_env`] for the output PNG path.
 pub const CAPTURE_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE";
@@ -274,6 +275,12 @@ impl DesktopOptions {
     pub fn with_font(mut self, font: FontConfig) -> Self {
         self.font = font;
         self
+    }
+
+    /// Use the same point-based base font settings accepted by the window host service.
+    #[must_use]
+    pub fn with_window_font(self, font: WindowFont) -> Self {
+        self.with_font(font_config(font))
     }
 
     #[must_use]
@@ -934,6 +941,7 @@ struct PendingMount {
 struct WindowEntry {
     hosted: BoxedHostedApp,
     bridge: ServiceBridge,
+    font: WindowFonts,
     scene: FrameScene,
     scale: ScaleFactor,
     grid: [u16; 2],
@@ -1082,6 +1090,48 @@ impl DesktopApp {
         Ok(())
     }
 
+    fn apply_font_requests(&mut self, id: HostWindowId) -> Result<bool, DesktopError> {
+        let Some(entry) = self.windows.get_mut(&id) else {
+            return Ok(false);
+        };
+        let requests = entry.bridge.take_font_requests();
+        if requests.is_empty() {
+            return Ok(false);
+        }
+        let scale = entry.scale;
+        let shared = self.fonts.get_mut(scale)?;
+        let default = &self.options.font;
+        let mut changed = false;
+        for request in requests {
+            match request {
+                FontRequest::Set(font, reply) => {
+                    let result = entry
+                        .font
+                        .set_base(font_config(font), default, shared, scale);
+                    match result {
+                        Ok((updated, missing)) => {
+                            changed |= updated;
+                            reply.answer(Ok(missing));
+                        }
+                        Err(error) => {
+                            reply.answer(Err(HostServiceError::Failed(error.to_string())));
+                        }
+                    }
+                }
+                FontRequest::Zoom(zoom) => {
+                    changed |= entry.font.zoom(zoom, default, shared, scale)?;
+                }
+            }
+        }
+        if changed {
+            entry.cell_size_target = None;
+            entry.scene.invalidate();
+            entry.presentation.set_frame_ready(false);
+            entry.hosted.request_redraw();
+        }
+        Ok(changed)
+    }
+
     fn sync_viewport(
         &mut self,
         id: HostWindowId,
@@ -1089,14 +1139,19 @@ impl DesktopApp {
         window: &mut WindowServices<'_>,
     ) -> Result<(), DesktopError> {
         let scale = ScaleFactor(viewport.scale);
-        let cell = self.fonts.get_mut(scale)?.metrics().cell;
         let Some(entry) = self.windows.get_mut(&id) else {
             return Ok(());
         };
         let scale_changed = entry.scale != scale;
+        let fonts = match entry.font.at_scale(scale, scale_changed)? {
+            Some(fonts) => fonts,
+            None => self.fonts.get_mut(scale)?,
+        };
+        let cell = fonts.metrics().cell;
         if scale_changed {
             entry.scale = scale;
             entry.scene.invalidate();
+            entry.hosted.request_redraw();
         }
         entry.maybe_request_initial_cell_size(viewport, cell, scale_changed, window);
         let origin = viewport.content_origin();
@@ -1365,9 +1420,7 @@ impl WindowApp for DesktopApp {
                 entry.hosted.set_waker(Arc::new(move || {
                     let _ = wake_handle.wake();
                 }));
-                entry
-                    .hosted
-                    .dispatch(HostEvent::Resize(host_resize(grid, cell_pixels)));
+                // The next update synchronizes the viewport with this window's current fonts.
             }
             return Ok(());
         };
@@ -1385,6 +1438,7 @@ impl WindowApp for DesktopApp {
         let mut entry = WindowEntry {
             hosted: mounted.hosted,
             bridge,
+            font: WindowFonts::default(),
             scene,
             scale,
             grid,
@@ -1509,6 +1563,16 @@ impl WindowApp for DesktopApp {
 
         self.execute_window_ops(ops, &mut update.window)?;
 
+        let wait = if !matches!(wait, Wait::Exit) && self.apply_font_requests(id)? {
+            self.sync_viewport(id, update.viewport, &mut update.window)?;
+            let Some(entry) = self.windows.get_mut(&id) else {
+                return Ok(Schedule::Wait);
+            };
+            entry.hosted.advance()?
+        } else {
+            wait
+        };
+
         if is_primary
             && let Some(deadline) = self.capture_deadline
             && !self.capture_done
@@ -1550,9 +1614,12 @@ impl WindowApp for DesktopApp {
 
         let mut flushed_ops = Vec::new();
         let (step, grid, key_at) = {
-            let fonts = self.fonts.get_mut(scale)?;
             let Some(entry) = self.windows.get_mut(&id) else {
                 return Ok(DrawStatus::Complete);
+            };
+            let fonts = match entry.font.at_scale(scale, false)? {
+                Some(fonts) => fonts,
+                None => self.fonts.get_mut(scale)?,
             };
             let bridge = &entry.bridge;
             let cell_pixels = entry.cell_pixels;

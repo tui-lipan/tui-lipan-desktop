@@ -300,3 +300,28 @@ fn a_character_no_font_has_shows_the_replacement() {
     assert_eq!(unknown, replacement);
     assert_eq!(shape(&mut fonts, &[cell(0, 1, " "), cell(1, 1, "")]), []);
 }
+
+#[test]
+fn spacing_scales_and_resizing_replaces_glyph_keys() {
+    let scale = ScaleFactor(2.0);
+    let mut fonts = fonts(config(), scale.0);
+    let original = fonts.metrics();
+    let spaced = fonts
+        .reconfigured(
+            FontConfig {
+                adjust_cell_height: LogicalPx(3.0),
+                ..config()
+            },
+            scale,
+        )
+        .unwrap()
+        .metrics();
+    assert_eq!(spaced.cell.width, original.cell.width);
+    assert_eq!(spaced.cell.height, original.cell.height + 6);
+    assert_eq!(spaced.baseline, original.baseline + 3);
+
+    let glyph = shape(&mut fonts, &[cell(0, 1, "A")])[0].key;
+    fonts.set_size(LogicalPx(20.0), scale).unwrap();
+    assert!(fonts.metrics().cell.width > original.cell.width);
+    assert!(fonts.rasterize(glyph).is_none());
+}

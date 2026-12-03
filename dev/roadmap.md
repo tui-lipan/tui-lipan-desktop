@@ -200,6 +200,9 @@ checks in the [platform checklists](../docs/platforms.md).
   `HostServices::{open_window, focus_window, close_window}`, shared `GpuContext` + per-window
   `WindowTarget` + shared per-scale glyph atlas, per-window idle zero wakeups, and command-based
   detach/re-attach (`multi_window` gallery example): done, unreleased.
+- Live window font changes and window-local zoom via the host font service. Cell geometry updates
+  precede the next frame and preserve the window's pixel dimensions. Rozi exposes this in
+  `[desktop.font]` and its desktop command bindings: done, unreleased.
 
 ## Not planned
 

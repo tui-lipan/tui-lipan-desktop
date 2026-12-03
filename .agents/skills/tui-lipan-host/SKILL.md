@@ -22,6 +22,7 @@ fails, re-read that area and correct this skill:
 | --- | --- |
 | Run loop | `AppRunner::run` in `src/app/runner/terminal_loop.rs`; hosts drive `HostedApp` / `BoxedHostedApp` (`runner/hosted.rs`) |
 | Multi-window requests | `HostServices::{supports_windows, open_window, focus_window, close_window}` and `WindowRequest` in `src/host/services.rs`; pane-gated in `src/host/gate.rs` |
+| Window fonts | `HostServices::{supports_window_font, set_window_font, zoom_window}` in `src/host/services.rs`, settings in `src/host/font.rs`. Send `HostEvent::Resize` only when cell or grid dimensions change. Use `HostedApp::request_redraw()` to resend a full frame after a font change. |
 | Loop events | `RunnerEvent` in `runner/mod.rs`; input arrives as `Host(HostEvent)` from every reader |
 | Reading host input | `PlatformInputCoordinator` in `runner/terminal_loop.rs`: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
 | crossterm to tui-lipan events | `src/app/input/convert.rs`; types in `src/core/event.rs` |

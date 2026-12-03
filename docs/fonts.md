@@ -27,3 +27,13 @@ Emoji are drawn in color unless the text asks otherwise with a variation selecto
 the COLRv1 or SVG formats are not supported; bitmap and COLRv0 fonts are.
 
 Bold and italic use the family's own faces, and are synthesized only when there are none.
+
+Set `FontConfig::adjust_cell_height` to add or remove vertical space in logical pixels
+before display scaling. The renderer centers the natural line in the adjusted cell and
+bounds the cell height to half through twice its natural height.
+
+`DesktopOptions::with_window_font` accepts the same point-based settings as the live
+`tui_lipan::host::WindowFont` service. One point is 4/3 logical pixels. A font change
+preserves the window's pixel dimensions and sends the app a resize when the grid or its
+cell dimensions change. Window zoom moves in one-point steps and resets to the configured
+size. Changing the base font also resets zoom in that window.

@@ -178,7 +178,12 @@ impl FaceMetrics {
     }
 
     /// The grid this face gives at `ppem` pixels per em.
-    pub(crate) fn grid(&self, ppem: f64, hinting: Hinting) -> (CellMetrics, Frame) {
+    pub(crate) fn grid(
+        &self,
+        ppem: f64,
+        hinting: Hinting,
+        height_adjustment: f64,
+    ) -> (CellMetrics, Frame) {
         let face_width = match hinting {
             // Light hinting keeps whole-pixel advances.
             Hinting::Light => (self.advance * ppem).round().max(1.0),
@@ -186,10 +191,15 @@ impl FaceMetrics {
         };
         let face_height = self.line_height() * ppem;
         let cell_width = face_width.round().max(1.0);
-        let cell_height = face_height.round().max(1.0);
-        // From the bottom: half the line gap below the descender, the face centered in the cell.
+        let cell_height = (face_height + height_adjustment)
+            .clamp(face_height / 2.0, face_height * 2.0)
+            .round()
+            .max(1.0);
+        // Match natural-grid rounding before adding half of any extra row height below the face.
+        let natural_height = face_height.round().max(1.0);
         let face_baseline = (self.line_gap / 2.0 - self.descent) * ppem;
-        let from_bottom = (face_baseline - (cell_height - face_height) / 2.0)
+        let from_bottom = (face_baseline - (natural_height - face_height) / 2.0
+            + (cell_height - natural_height) / 2.0)
             .round()
             .clamp(0.0, cell_height);
         let baseline = cell_height - from_bottom;

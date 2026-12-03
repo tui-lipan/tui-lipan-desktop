@@ -7,7 +7,7 @@ use tui_lipan::host::{
     ActivationOutcome, ActivationToken, ClipboardFormat as HostClipboardFormat,
     ClipboardSelection as HostClipboardSelection, HostServices, HostWindowId,
     Notification as HostNotification, Reply, ServiceError as HostServiceError, ServiceResult,
-    WindowRequest,
+    WindowFont, WindowRequest, WindowZoom,
 };
 use tui_lipan::style::{
     ColorScheme as HostColorScheme, HostTerminalColors, PointerShape, Rect as CellRect,
@@ -31,6 +31,12 @@ pub(crate) enum WindowOp {
     },
     Focus(HostWindowId),
     Close(HostWindowId),
+}
+
+/// Font changes are applied before the host's next layout and frame.
+pub(crate) enum FontRequest {
+    Set(WindowFont, Reply<Vec<String>>),
+    Zoom(WindowZoom),
 }
 
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
@@ -57,6 +63,7 @@ struct BridgeState {
     color_scheme: Option<ColorScheme>,
     palette: HostTerminalColors,
     actions: Vec<WindowAction>,
+    fonts: Vec<FontRequest>,
     pending_clipboard_reads: HashMap<ClipboardRequestId, Reply<Option<LipanClipboardContent>>>,
     pending_clipboard_writes: HashMap<ClipboardRequestId, Reply>,
     pending_urls: HashMap<UrlOpenId, Reply>,
@@ -84,6 +91,7 @@ impl ServiceBridge {
                 color_scheme,
                 palette: palette.to_host_colors(),
                 actions: Vec::new(),
+                fonts: Vec::new(),
                 pending_clipboard_reads: HashMap::new(),
                 pending_clipboard_writes: HashMap::new(),
                 pending_urls: HashMap::new(),
@@ -96,6 +104,10 @@ impl ServiceBridge {
         DesktopHostServices {
             state: Rc::clone(&self.state),
         }
+    }
+
+    pub(crate) fn take_font_requests(&self) -> Vec<FontRequest> {
+        std::mem::take(&mut self.state.borrow_mut().fonts)
     }
 
     pub(crate) fn set_color_scheme(&self, scheme: Option<ColorScheme>) {
@@ -223,6 +235,22 @@ pub(crate) struct DesktopHostServices {
 }
 
 impl HostServices for DesktopHostServices {
+    fn supports_window_font(&self) -> bool {
+        true
+    }
+
+    fn set_window_font(&mut self, font: WindowFont, reply: Reply<Vec<String>>) {
+        self.state
+            .borrow_mut()
+            .fonts
+            .push(FontRequest::Set(font, reply));
+    }
+
+    fn zoom_window(&mut self, zoom: WindowZoom) -> ServiceResult {
+        self.state.borrow_mut().fonts.push(FontRequest::Zoom(zoom));
+        Ok(())
+    }
+
     fn has_primary_selection(&self) -> bool {
         cfg!(all(unix, not(target_os = "macos")))
     }

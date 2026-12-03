@@ -93,6 +93,11 @@ impl Library {
         Self::new(config, discovery::system_database(), Platform::System)
     }
 
+    /// Reuse font discovery when creating a separate window's fonts.
+    pub(crate) fn reconfigured(&self, config: &FontConfig) -> Self {
+        Self::new(config, self.system.db().clone(), self.platform)
+    }
+
     /// Uses the given font files only.
     pub(crate) fn given(config: &FontConfig, fonts: impl IntoIterator<Item = Vec<u8>>) -> Self {
         let mut database = Database::new();

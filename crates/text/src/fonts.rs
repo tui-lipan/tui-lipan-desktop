@@ -107,13 +107,42 @@ impl Fonts {
         })
     }
 
+    /// Create an independent font configuration using the same discovered faces.
+    pub fn reconfigured(&self, config: FontConfig, scale: ScaleFactor) -> Result<Self, FontError> {
+        let library = self.library.reconfigured(&config);
+        Self::with_library(config, scale, library)
+    }
+
+    /// The current em size in logical pixels.
+    pub fn size(&self) -> crate::geometry::LogicalPx {
+        self.config.size
+    }
+
+    /// Change the em size without repeating font discovery. Earlier glyph keys expire.
+    pub fn set_size(
+        &mut self,
+        size: crate::geometry::LogicalPx,
+        scale: ScaleFactor,
+    ) -> Result<(), FontError> {
+        let mut config = self.config.clone();
+        config.size = size;
+        self.target = target(&config, scale, &mut self.library, self.primary)?;
+        self.config = config;
+        self.clear_size_caches();
+        Ok(())
+    }
+
     /// Changes the display scale. Glyph keys from before are no longer valid.
     pub fn set_scale(&mut self, scale: ScaleFactor) -> Result<(), FontError> {
         self.target = target(&self.config, scale, &mut self.library, self.primary)?;
+        self.clear_size_caches();
+        Ok(())
+    }
+
+    fn clear_size_caches(&mut self) {
         self.epoch = next_epoch();
         self.cells.clear();
         self.runs.clear();
-        Ok(())
     }
 
     pub fn metrics(&self) -> CellMetrics {
@@ -444,7 +473,11 @@ fn target(
         return Err(FontError::InvalidSize);
     }
     let face = library.face(primary).ok_or(FontError::NoFont)?;
-    let (metrics, frame) = face.metrics.grid(ppem, config.hinting);
+    let height_adjustment = f64::from(config.adjust_cell_height.0) * scale.0;
+    if !height_adjustment.is_finite() {
+        return Err(FontError::InvalidCellHeight);
+    }
+    let (metrics, frame) = face.metrics.grid(ppem, config.hinting, height_adjustment);
     library.set_size(primary, ppem, frame.face_width, config.hinting);
     Ok(Target {
         metrics,
