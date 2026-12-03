@@ -17,8 +17,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(not(all(unix, not(target_os = "macos"))))]
-fn main() {
-    eprintln!("inject-keys needs Wayland");
+fn main() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "inject-keys needs Wayland",
+    ))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
