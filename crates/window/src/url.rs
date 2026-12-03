@@ -280,6 +280,7 @@ fn spawn_detached_and_reap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::Condvar;
     #[cfg(unix)]
     use std::time::Instant;
