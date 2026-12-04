@@ -161,12 +161,25 @@ pub fn launch_activation_token() -> Option<tui_lipan::host::ActivationToken> {
         .map(tui_lipan::host::ActivationToken::new)
 }
 
+/// Receives local files and folders opened through the desktop shell.
+#[derive(Clone)]
+pub struct OpenDocumentsHandler(Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>);
+
+impl std::fmt::Debug for OpenDocumentsHandler {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenDocumentsHandler")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Configuration for running a `tui-lipan` application in a native window.
 ///
 /// [`DesktopOptions::default`] reads no environment variables and writes no files. Opt in to
 /// live-window captures with [`DesktopOptions::with_capture`] (or [`CaptureOptions::from_env`])
 /// and frame-timing logs with [`DesktopOptions::with_metrics`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DesktopOptions {
     /// Token issued by a desktop launcher when this process was started.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
@@ -192,6 +205,8 @@ pub struct DesktopOptions {
     pub macos_titlebar: MacosTitlebar,
     /// The app icon for the Dock or windows where supported.
     pub icon: Option<WindowIcon>,
+    /// Callback for OS requests to open local documents. Set with [`Self::with_open_documents`].
+    pub open_documents: Option<OpenDocumentsHandler>,
 }
 
 impl Default for DesktopOptions {
@@ -211,11 +226,26 @@ impl Default for DesktopOptions {
             macos_option_as_alt: MacosOptionAsAlt::default(),
             macos_titlebar: MacosTitlebar::default(),
             icon: None,
+            open_documents: None,
         }
     }
 }
 
 impl DesktopOptions {
+    /// Handle files and folders opened by Finder, the Dock, or `open -a` on macOS.
+    ///
+    /// Declare the supported document types in the app bundle's `Info.plist`.
+    /// The callback runs on the event-loop thread once the first window has mounted.
+    /// Other platforms deliver document paths as command-line arguments.
+    #[must_use]
+    pub fn with_open_documents(
+        mut self,
+        handler: impl Fn(Vec<PathBuf>) + Send + Sync + 'static,
+    ) -> Self {
+        self.open_documents = Some(OpenDocumentsHandler(Arc::new(handler)));
+        self
+    }
+
     /// Choose which Option keys act as Alt shortcuts on macOS.
     #[must_use]
     pub fn with_macos_option_as_alt(mut self, option_as_alt: MacosOptionAsAlt) -> Self {
@@ -1362,6 +1392,16 @@ struct MountedWindow {
 
 impl WindowApp for DesktopApp {
     type Error = DesktopError;
+
+    fn accepts_open_documents(&self) -> bool {
+        self.options.open_documents.is_some()
+    }
+
+    fn open_documents(&mut self, paths: Vec<PathBuf>) {
+        if let Some(handler) = &self.options.open_documents {
+            (handler.0)(paths);
+        }
+    }
 
     fn window_opened(
         &mut self,

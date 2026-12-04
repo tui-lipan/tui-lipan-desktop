@@ -53,3 +53,9 @@ Hovering, cancelling and dropping files onto the window are supported on X11, ma
 Dropped files are delivered as `HostEvent::FilesDropped` and also exposed to `tui-lipan`'s
 drag-and-drop service as `text/uri-list`. Wayland file drops and plain-text drops are not yet
 supported (winit 0.30 limitation).
+
+## Open documents from macOS
+
+Use `DesktopOptions::with_open_documents` to receive local files and folders from Finder, the
+Dock, or `open -a`. Declare the document types in your app bundle's `Info.plist`. The callback
+runs on the event-loop thread after the first window mounts, including requests that started the app.

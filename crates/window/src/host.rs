@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -54,6 +55,8 @@ pub(crate) enum LoopEvent {
     /// Shared process services (color scheme, clipboard, URLs, notifications) have pending events.
     ServiceReady,
     AccessKit(AccessKitEvent),
+    #[cfg(target_os = "macos")]
+    OpenDocuments(Vec<PathBuf>),
     #[cfg(all(unix, not(target_os = "macos")))]
     EnableAccessibility,
 }
@@ -199,6 +202,14 @@ pub enum DrawStatus {
 pub trait WindowApp {
     type Error: Error + 'static;
 
+    /// Whether this app handles local documents opened by the OS.
+    fn accepts_open_documents(&self) -> bool {
+        false
+    }
+
+    /// Called on the event-loop thread after the initial window opens.
+    fn open_documents(&mut self, _paths: Vec<PathBuf>) {}
+
     /// Called when a window has been created and its native surface is ready.
     fn window_opened(
         &mut self,
@@ -248,10 +259,17 @@ pub enum WindowError<E: Error + 'static> {
 pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowError<A::Error>> {
     let events = EventLoop::<LoopEvent>::with_user_event().build()?;
     let proxy = events.create_proxy();
+    #[cfg(target_os = "macos")]
+    let _documents = app
+        .accepts_open_documents()
+        .then(|| crate::open_documents::Registration::new(proxy.clone()));
+
     let waker = Waker::all(proxy.clone());
     let shared = SharedServices::new(&options.title, Waker::service(proxy.clone()));
     let mut host = Host {
         initial_options: Some(options),
+        #[cfg(target_os = "macos")]
+        pending_documents: Vec::new(),
         app,
         proxy,
         waker,
@@ -291,6 +309,8 @@ impl SharedServices {
 
 struct Host<A: WindowApp> {
     initial_options: Option<WindowOptions>,
+    #[cfg(target_os = "macos")]
+    pending_documents: Vec<PathBuf>,
     app: A,
     proxy: EventLoopProxy<LoopEvent>,
     waker: Waker,
@@ -788,6 +808,11 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                 self.fail(event_loop, error);
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if !self.pending_documents.is_empty() {
+                self.app
+                    .open_documents(std::mem::take(&mut self.pending_documents));
+            }
             let _ = self.process_commands(event_loop);
         }
     }
@@ -830,6 +855,14 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                         &window.window,
                         self.proxy.clone(),
                     );
+                }
+            }
+            #[cfg(target_os = "macos")]
+            LoopEvent::OpenDocuments(paths) => {
+                if self.initial_options.is_some() {
+                    self.pending_documents.extend(paths);
+                } else {
+                    self.app.open_documents(paths);
                 }
             }
             LoopEvent::AccessKit(ak_event) => {

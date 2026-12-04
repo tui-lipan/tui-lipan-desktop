@@ -3,7 +3,8 @@
 ## Run a tui-lipan app in a native window
 
 Call `tui_lipan_desktop::run` (or `run_with_props`) with your `tui_lipan::App`, root `Component`,
-and `DesktopOptions`:
+and `DesktopOptions`. Construct the options with `DesktopOptions::default()`, then apply builders
+or assign public fields.
 
 ```rust,no_run
 use tui_lipan::prelude::*;

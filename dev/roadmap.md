@@ -178,6 +178,9 @@ window titles were checked under Wayland and Xwayland, and the themed macOS cont
 on Metal in dark and light themes. Native title-bar controls and icons still need the hands-on
 checks in the [platform checklists](../docs/platforms.md).
 
+The macOS host can deliver document-open requests to bundled apps. In-app updates for native
+macOS and Windows installs remain open.
+
 ## 10. Native motion
 
 - Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces`, sub-cell pixel
