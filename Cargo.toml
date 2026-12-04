@@ -7,12 +7,15 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MPL-2.0"
-publish = false
+repository = "https://github.com/tui-lipan/tui-lipan-desktop"
+homepage = "https://github.com/tui-lipan/tui-lipan-desktop"
+keywords = ["tui-lipan", "gui", "gpu", "terminal", "wgpu"]
+categories = ["gui", "rendering"]
 
 [workspace.dependencies]
-tui-lipan-desktop-text = { path = "crates/text" }
-tui-lipan-desktop-render = { path = "crates/render" }
-tui-lipan-desktop-window = { path = "crates/window" }
+tui-lipan-desktop-text = { version = "0.1.0", path = "crates/text" }
+tui-lipan-desktop-render = { version = "0.1.0", path = "crates/render" }
+tui-lipan-desktop-window = { version = "0.1.0", path = "crates/window" }
 
 tui-lipan = { version = "0.51.0", default-features = false }
 cosmic-text = "0.19.0"

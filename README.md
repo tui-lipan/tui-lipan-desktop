@@ -3,9 +3,24 @@
 Runs [tui-lipan](https://github.com/tui-lipan/tui-lipan) applications in a native window, drawn on
 the GPU, without a terminal. The same widgets, layout and input handling work in both.
 
-In development: milestone 4 (desktop frontend and gallery) is running against `tui-lipan`'s host
-contract, with images, the full keyboard protocols and input-method preedit; see the
-[roadmap](dev/roadmap.md).
+```toml
+[dependencies]
+tui-lipan = "0.51"
+tui-lipan-desktop = "0.1"
+```
+
+```rust,no_run
+use tui_lipan::prelude::*;
+use tui_lipan_desktop::{DesktopOptions, run};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(App::new(), MyApp, DesktopOptions::default().with_title("My app"))?;
+    Ok(())
+}
+```
+
+Linux (Wayland and X11), macOS and Windows; see [Platforms](docs/platforms.md) and the
+[roadmap](dev/roadmap.md) for what is checked on each.
 
 A Linux launcher can pass its activation token to `DesktopOptions::with_activation_token`.
 Use `launch_activation_token()` to read it. An existing window can request focus with
