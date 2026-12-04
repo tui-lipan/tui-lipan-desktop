@@ -260,7 +260,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -1226,7 +1226,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2737,7 +2737,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3597,7 +3597,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3610,7 +3610,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4127,7 +4127,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4448,9 +4448,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan"
-version = "0.50.2"
+version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1698668661a6f3ccd5987887353b36d672931050298a4b6cb9383e591d7c3434"
+checksum = "c3f9a5436edf34861e29359e8d4054de3cb918f6f2432d34c244abc7277c51c6"
 dependencies = [
  "alacritty_terminal",
  "arboard",
@@ -4458,6 +4458,7 @@ dependencies = [
  "crokey",
  "crossterm",
  "dunce",
+ "flate2",
  "ignore",
  "image",
  "libc",
@@ -4470,7 +4471,9 @@ dependencies = [
  "rustc-hash 2.1.3",
  "sha2 0.11.3",
  "signal-hook 0.3.18",
+ "simd-adler32",
  "smallvec",
+ "tempfile",
  "termina 0.4.0",
  "thiserror 2.0.21",
  "tui-lipan-macro",
@@ -4553,9 +4556,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-macro"
-version = "0.50.2"
+version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d018e3c1e158183bf3de72a6cf2daa504a0680267884401818e8ac65297e1fd4"
+checksum = "6aa9271ba822b5a1548c6a58c961cdae24f52c96bd29b7227ff21158930670d8"
 dependencies = [
  "prettyplease",
  "proc-macro-crate",
@@ -5223,7 +5226,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

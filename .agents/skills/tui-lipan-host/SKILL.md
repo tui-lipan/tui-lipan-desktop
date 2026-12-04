@@ -9,7 +9,7 @@ description: >-
 
 # Hosting tui-lipan
 
-Facts were checked in tui-lipan 0.50.0 and rozi 0.2.1 sources. Verify the anchors first; if one
+Facts were checked in tui-lipan 0.51.0 and rozi 0.2.1 sources. Verify the anchors first; if one
 fails, re-read that area and correct this skill:
 
 ```bash

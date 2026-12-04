@@ -17,14 +17,14 @@ milestone.
 | --- | --- | --- | --- |
 | 1. Text and renderer | here | Done | `docs/fonts.md` |
 | **Gate A: text quality** | | Passed | |
-| 2. Presentation contract | tui-lipan | Done, unreleased | tui-lipan docs |
-| 3. Host-neutral runner | tui-lipan | Done, unreleased | tui-lipan docs |
-| 4. Desktop frontend | here | Done, waits for a tui-lipan release | `docs/getting-started.md`, `docs/input.md` |
+| 2. Presentation contract | tui-lipan | Done, in tui-lipan 0.51.0 | tui-lipan docs |
+| 3. Host-neutral runner | tui-lipan | Done, in tui-lipan 0.51.0 | tui-lipan docs |
+| 4. Desktop frontend | here | Done, on tui-lipan 0.51.0 | `docs/getting-started.md`, `docs/input.md` |
 | **Gate B: real-path performance** | | Passed | |
-| 5. Images | both | Done, waits for a tui-lipan release | `docs/graphics.md` |
-| 6. Keyboard and IME | both | Done on Linux, waits for a tui-lipan release | `docs/input.md` |
+| 5. Images | both | Done, on tui-lipan 0.51.0 | `docs/graphics.md` |
+| 6. Keyboard and IME | both | Done on Linux, on tui-lipan 0.51.0 | `docs/input.md` |
 | 7. rozi desktop | rozi | Done on Linux, on rozi branch `feat/desktop-api` | rozi docs |
-| 8. Accessibility | both | Done, waits for a tui-lipan release | `docs/accessibility.md` |
+| 8. Accessibility | both | Done, on tui-lipan 0.51.0 | `docs/accessibility.md` |
 | 9. Platforms and packaging | here, rozi | Linux checked; macOS and Windows lab checks run, hands-on and packaging open | `docs/platforms.md` |
 | 10. Native motion | both | In progress | `docs/graphics.md` |
 

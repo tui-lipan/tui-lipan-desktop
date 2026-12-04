@@ -14,7 +14,7 @@ tui-lipan-desktop-text = { path = "crates/text" }
 tui-lipan-desktop-render = { path = "crates/render" }
 tui-lipan-desktop-window = { path = "crates/window" }
 
-tui-lipan = { version = "0.50.0", default-features = false }
+tui-lipan = { version = "0.51.0", default-features = false }
 cosmic-text = "0.19.0"
 # The rasterizer and scaler cosmic-text uses, for what it does not expose.
 swash = "0.2.10"
