@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libx11-dev libxkbcommon-dev libwayland-dev pkg-config
+          sudo apt-get install --yes --no-install-recommends mesa-vulkan-drivers libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev pkg-config
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --no-fail-fast
