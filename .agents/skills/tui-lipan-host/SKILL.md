@@ -67,6 +67,9 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
   `HostedApp` sets `wake_on_dispatch` outside `advance()` (suppressed inside `advance()`) so
   cross-window `Link::send` wakes an idle sibling window without spurious self-wakes.
 
+- On macOS, `DesktopOptions::with_open_documents` receives local paths from the window
+  crate's AppKit adapter after the initial mount. Keep the winit application delegate in place.
+
 ## TestBackend as a temporary host
 
 Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`, `send_paste`,
