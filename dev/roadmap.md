@@ -19,14 +19,14 @@ milestone.
 | **Gate A: text quality** | | Passed | |
 | 2. Presentation contract | tui-lipan | Done, in tui-lipan 0.51.0 | tui-lipan docs |
 | 3. Host-neutral runner | tui-lipan | Done, in tui-lipan 0.51.0 | tui-lipan docs |
-| 4. Desktop frontend | here | Done, on tui-lipan 0.51.0 | `docs/getting-started.md`, `docs/input.md` |
+| 4. Desktop frontend | here | Done, in tui-lipan-desktop 0.1.0 | `docs/getting-started.md`, `docs/input.md` |
 | **Gate B: real-path performance** | | Passed | |
-| 5. Images | both | Done, on tui-lipan 0.51.0 | `docs/graphics.md` |
-| 6. Keyboard and IME | both | Done on Linux, on tui-lipan 0.51.0 | `docs/input.md` |
+| 5. Images | both | Done, in tui-lipan-desktop 0.1.0 | `docs/graphics.md` |
+| 6. Keyboard and IME | both | Done on Linux, in tui-lipan-desktop 0.1.0 | `docs/input.md` |
 | 7. rozi desktop | rozi | Done on Linux, on rozi branch `feat/desktop-api` | rozi docs |
-| 8. Accessibility | both | Done, on tui-lipan 0.51.0 | `docs/accessibility.md` |
+| 8. Accessibility | both | Done, in tui-lipan-desktop 0.1.0 | `docs/accessibility.md` |
 | 9. Platforms and packaging | here, rozi | Linux checked; macOS and Windows lab checks run, hands-on and packaging open | `docs/platforms.md` |
-| 10. Native motion | both | In progress | `docs/graphics.md` |
+| 10. Native motion | both | Done, in tui-lipan 0.51.0 and tui-lipan-desktop 0.1.0 | `docs/graphics.md` |
 
 2 and 3 may proceed in parallel after gate A. 5, 6 and 8 are independent of each other after gate B.
 7 needs 5 and 6.
@@ -158,8 +158,8 @@ Linux (Wayland, X11), macOS, Windows: IME, scaling, GPU fallback, menus where th
 them, signing and notarization, installers, updates through rozi's existing release path.
 
 Xwayland checks covered keys, clipboard and primary selection, file drops, startup IDs, initial
-scaling and OpenGL fallback. The Rozi release workflow can build and sign separate Linux desktop
-packages when enabled for a compatible release.
+scaling and OpenGL fallback. The Rozi release workflow builds and signs separate Linux desktop
+packages on every release tag, from tui-lipan-desktop on crates.io.
 
 Open: native clipboard without data control still requires a winit integration for gesture
 serials and protocol dispatch. Keep the XWayland fallback on GNOME in the meantime.
@@ -183,26 +183,25 @@ checks in the [platform checklists](../docs/platforms.md).
 - Overlay surface splitting in tui-lipan behind `HostProfile::max_surfaces`, sub-cell pixel
   `origin` for moving overlays/toasts, host-composited GPU opacity fades, and compositable
   per-cell background `Dim`/`Tint` backdrop transforms with zero cell conversions during motion
-  (`dev/design/surfaces.md`): done, unreleased.
+  (`dev/design/surfaces.md`): done.
 - Pixel scrolling on clipped surfaces for `ScrollView`, `List`, `DocumentView`, and `TextArea`
-  with smooth cell-boundary settle and zero cell conversions during sub-cell motion: done,
-  unreleased.
+  with smooth cell-boundary settle and zero cell conversions during sub-cell motion: done.
 - Animated terminal panes (`Animated::position_transition` / `size_transition`): surface motion
   with physical-pixel `origin`/`clip`, zero cell conversions during motion, and deferred PTY
-  `on_resize` until motion settles (`animated_panes` gallery example): done, unreleased.
+  `on_resize` until motion settles (`animated_panes` gallery example): done.
 - Terminal pane scrollback pixel scrolling on clipped surfaces with live output while scrolled,
-  zero cell conversions during sub-row motion, and cell-boundary settle: done, unreleased.
+  zero cell conversions during sub-row motion, and cell-boundary settle: done.
 - Window translucency (`DesktopOptions::background_opacity`, Wayland/composited X11) with opaque
-  linear-corrected text and unchanged idle cost: done, unreleased.
+  linear-corrected text and unchanged idle cost: done.
 - Opt-in host-drawn rounded clips and soft drop shadows for overlay surfaces (`OverlayChrome` /
-  `Theme::overlay_chrome`, off by default, terminal output unchanged): done, unreleased.
+  `Theme::overlay_chrome`, off by default, terminal output unchanged): done.
 - Multiple native OS windows (Model 1: one `HostedApp` per window) via host-neutral
   `HostServices::{open_window, focus_window, close_window}`, shared `GpuContext` + per-window
   `WindowTarget` + shared per-scale glyph atlas, per-window idle zero wakeups, and command-based
-  detach/re-attach (`multi_window` gallery example): done, unreleased.
+  detach/re-attach (`multi_window` gallery example): done.
 - Live window font changes and window-local zoom via the host font service. Cell geometry updates
   precede the next frame and preserve the window's pixel dimensions. Rozi exposes this in
-  `[desktop.font]` and its desktop command bindings: done, unreleased.
+  `[desktop.font]` and its desktop command bindings: done.
 
 ## Not planned
 
