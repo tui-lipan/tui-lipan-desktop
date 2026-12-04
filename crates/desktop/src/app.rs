@@ -179,6 +179,7 @@ impl std::fmt::Debug for OpenDocumentsHandler {
 /// live-window captures with [`DesktopOptions::with_capture`] (or [`CaptureOptions::from_env`])
 /// and frame-timing logs with [`DesktopOptions::with_metrics`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DesktopOptions {
     /// Token issued by a desktop launcher when this process was started.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
