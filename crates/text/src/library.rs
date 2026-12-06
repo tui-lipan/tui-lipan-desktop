@@ -89,8 +89,8 @@ enum Platform {
 
 impl Library {
     /// Uses the fonts installed on the system.
-    pub(crate) fn system(config: &FontConfig) -> Self {
-        Self::new(config, discovery::system_database(), Platform::System)
+    pub(crate) fn system(config: &FontConfig, database: Database) -> Self {
+        Self::new(config, database, Platform::System)
     }
 
     /// Reuse font discovery when creating a separate window's fonts.

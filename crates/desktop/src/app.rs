@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -20,7 +20,9 @@ use tui_lipan_desktop_render::{
     AdapterChoice, GpuContext, Outcome, RenderError, Renderer, Scene, Skip, Warmup, WarmupStatus,
     WindowTarget,
 };
-use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
+use tui_lipan_desktop_text::{
+    FontConfig, FontError, Fonts, PixelSize, ScaleFactor, SystemFontSnapshot, SystemFonts,
+};
 use tui_lipan_desktop_window::{
     self as window, ColorScheme, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport,
     Waker, WindowApp, WindowError, WindowOptions, WindowServices,
@@ -190,6 +192,8 @@ pub struct DesktopOptions {
     /// Inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
     pub window_padding: [u16; 2],
     pub font: FontConfig,
+    /// A font catalog also available to the application, if it lists installed fonts.
+    pub system_fonts: Option<SystemFonts>,
     pub palette: ThemePalette,
     /// Optional window-chrome and color-scheme override (`None` follows the system).
     pub theme: Option<ColorScheme>,
@@ -222,6 +226,7 @@ impl Default for DesktopOptions {
             size: WindowSize::default(),
             window_padding: [0, 0],
             font: FontConfig::default(),
+            system_fonts: None,
             palette: ThemePalette::default(),
             theme: None,
             capture: None,
@@ -317,6 +322,13 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_font(mut self, font: FontConfig) -> Self {
         self.font = font;
+        self
+    }
+
+    /// Share a system font catalog with the application.
+    #[must_use]
+    pub fn with_system_fonts(mut self, fonts: SystemFonts) -> Self {
+        self.system_fonts = Some(fonts);
         self
     }
 
@@ -422,8 +434,9 @@ where
     // with font loading and window setup and never stalls the native event loop.
     let gpu_warmup = Warmup::start();
     let initial_scale = ScaleFactor(1.0);
-    let mut fonts = FontPool::new(options.font.clone(), options.strict_fonts);
-    let initial_cell = fonts.get_mut(initial_scale)?.metrics().cell;
+    let mut fonts = FontPool::new(&options);
+    let initial_fonts = fonts.latest();
+    let initial_cell = initial_fonts.at_scale(initial_scale)?.metrics().cell;
     let (logical_size, cell_size_target) =
         resolve_window_size(options.size, initial_cell, options.window_padding);
 
@@ -447,6 +460,7 @@ where
     };
 
     let initial_mount = InitialMount {
+        shared_fonts: initial_fonts,
         build: Box::new(move |profile, services| {
             HostedApp::new(app, component, props, profile, services).map(BoxedHostedApp::from)
         }),
@@ -505,7 +519,10 @@ where
     C::Properties: 'static,
 {
     let _gpu_warmup = Warmup::start();
-    let mut fonts = build_fonts(&options.font, options.scale, options.strict_fonts)?;
+    let mut fonts = validate_fonts(
+        Fonts::new(options.font.clone(), options.scale)?,
+        options.strict_fonts,
+    )?;
     let cell = fonts.metrics().cell;
     let columns = options.columns.max(1);
     let rows = options.rows.max(1);
@@ -553,12 +570,7 @@ where
         .map_err(|err| DesktopError::Capture(io::Error::other(err)))
 }
 
-fn build_fonts(
-    config: &FontConfig,
-    scale: ScaleFactor,
-    strict: bool,
-) -> Result<Fonts, DesktopError> {
-    let fonts = Fonts::new(config.clone(), scale)?;
+fn validate_fonts(fonts: Fonts, strict: bool) -> Result<Fonts, DesktopError> {
     if strict && let Some(family) = fonts.missing_families().first() {
         return Err(DesktopError::MissingFontFamily(family.clone()));
     }
@@ -596,31 +608,65 @@ fn resolve_window_size(
     }
 }
 
-/// Shares one [`Fonts`] instance per display scale across all open windows so windows at the same
-/// scale produce identical glyph keys and hit the single shared GPU glyph atlas.
-struct FontPool {
+/// Shares one glyph cache per catalog snapshot and display scale. Windows keep their generation
+/// alive as long as their retained scenes can refer to it.
+struct PooledFonts {
+    snapshot: SystemFontSnapshot,
     config: FontConfig,
     strict: bool,
-    by_scale: HashMap<u64, Fonts>,
+    by_scale: RefCell<Vec<(u64, Fonts)>>,
+}
+
+impl PooledFonts {
+    fn at_scale(&self, scale: ScaleFactor) -> Result<RefMut<'_, Fonts>, DesktopError> {
+        let key = scale.0.to_bits();
+        let mut scales = self.by_scale.borrow_mut();
+        let index = if let Some(index) = scales.iter().position(|(bits, _)| *bits == key) {
+            index
+        } else {
+            let fonts =
+                Fonts::with_system_font_snapshot(self.config.clone(), scale, &self.snapshot)?;
+            let index = scales.len();
+            scales.push((key, validate_fonts(fonts, self.strict)?));
+            index
+        };
+        Ok(RefMut::map(scales, |scales| &mut scales[index].1))
+    }
+}
+
+struct FontPool {
+    system_fonts: SystemFonts,
+    latest: Rc<PooledFonts>,
 }
 
 impl FontPool {
-    fn new(config: FontConfig, strict: bool) -> Self {
+    fn new(options: &DesktopOptions) -> Self {
+        let system_fonts = options
+            .system_fonts
+            .clone()
+            .unwrap_or_else(SystemFonts::discover);
         Self {
-            config,
-            strict,
-            by_scale: HashMap::new(),
+            latest: Rc::new(PooledFonts {
+                snapshot: system_fonts.snapshot(),
+                config: options.font.clone(),
+                strict: options.strict_fonts,
+                by_scale: RefCell::default(),
+            }),
+            system_fonts,
         }
     }
 
-    fn get_mut(&mut self, scale: ScaleFactor) -> Result<&mut Fonts, DesktopError> {
-        let key = scale.0.to_bits();
-        match self.by_scale.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(build_fonts(&self.config, scale, self.strict)?))
-            }
+    fn latest(&mut self) -> Rc<PooledFonts> {
+        let snapshot = self.system_fonts.snapshot();
+        if self.latest.snapshot != snapshot {
+            self.latest = Rc::new(PooledFonts {
+                snapshot,
+                config: self.latest.config.clone(),
+                strict: self.latest.strict,
+                by_scale: RefCell::default(),
+            });
         }
+        Rc::clone(&self.latest)
     }
 }
 
@@ -993,12 +1039,14 @@ type InitialBuilder =
     Box<dyn FnOnce(HostProfile, Box<dyn HostServices>) -> Result<BoxedHostedApp, tui_lipan::Error>>;
 
 struct InitialMount {
+    shared_fonts: Rc<PooledFonts>,
     build: InitialBuilder,
     initial_logical_size: [f64; 2],
     cell_size_target: Option<[u16; 2]>,
 }
 
 struct PendingMount {
+    shared_fonts: Rc<PooledFonts>,
     request: WindowRequest,
     reply: Reply<HostWindowId>,
     initial_logical_size: [f64; 2],
@@ -1006,6 +1054,7 @@ struct PendingMount {
 }
 
 struct WindowEntry {
+    shared_fonts: Rc<PooledFonts>,
     hosted: BoxedHostedApp,
     bridge: ServiceBridge,
     font: WindowFonts,
@@ -1127,6 +1176,23 @@ impl DesktopApp {
         }
     }
 
+    fn shared_fonts_for_window(&mut self, id: HostWindowId) -> Rc<PooledFonts> {
+        self.windows
+            .get(&id)
+            .map(|entry| &entry.shared_fonts)
+            .or_else(|| {
+                self.pending_mounts
+                    .get(&id)
+                    .map(|pending| &pending.shared_fonts)
+            })
+            .or_else(|| {
+                self.initial_mount
+                    .as_ref()
+                    .map(|initial| &initial.shared_fonts)
+            })
+            .map_or_else(|| self.fonts.latest(), Rc::clone)
+    }
+
     fn execute_window_ops(
         &mut self,
         ops: Vec<WindowOp>,
@@ -1135,9 +1201,9 @@ impl DesktopApp {
         for op in ops {
             match op {
                 WindowOp::Open { request, reply } => {
-                    let cell = self
-                        .fonts
-                        .get_mut(self.effective_font_scale(1.0))?
+                    let shared_fonts = self.fonts.latest();
+                    let cell = shared_fonts
+                        .at_scale(self.effective_font_scale(1.0))?
                         .metrics()
                         .cell;
                     let size_spec = match request.size {
@@ -1170,6 +1236,7 @@ impl DesktopApp {
                     self.pending_mounts.insert(
                         new_id,
                         PendingMount {
+                            shared_fonts,
                             request,
                             reply,
                             initial_logical_size: logical_size,
@@ -1193,15 +1260,20 @@ impl DesktopApp {
             return Ok(false);
         }
         let scale = entry.font_scale;
-        let shared = self.fonts.get_mut(scale)?;
+        let system_fonts = self.fonts.system_fonts.clone();
+        let shared = entry.shared_fonts.at_scale(scale)?;
         let default = &self.options.font;
         let mut changed = false;
         for request in requests {
             match request {
                 FontRequest::Set(font, reply) => {
-                    let result = entry
-                        .font
-                        .set_base(font_config(font), default, shared, scale);
+                    let result = entry.font.set_base(
+                        font_config(font),
+                        default,
+                        &shared,
+                        &system_fonts,
+                        scale,
+                    );
                     match result {
                         Ok((updated, missing)) => {
                             changed |= updated;
@@ -1213,7 +1285,7 @@ impl DesktopApp {
                     }
                 }
                 FontRequest::Zoom(zoom) => {
-                    changed |= entry.font.zoom(zoom, default, shared, scale)?;
+                    changed |= entry.font.zoom(zoom, default, &shared, scale)?;
                 }
             }
         }
@@ -1237,11 +1309,10 @@ impl DesktopApp {
             return Ok(());
         };
         let scale_changed = entry.font_scale != font_scale;
-        let fonts = match entry.font.at_scale(font_scale, scale_changed)? {
-            Some(fonts) => fonts,
-            None => self.fonts.get_mut(font_scale)?,
+        let cell = match entry.font.at_scale(font_scale, scale_changed)? {
+            Some(fonts) => fonts.metrics().cell,
+            None => entry.shared_fonts.at_scale(font_scale)?.metrics().cell,
         };
-        let cell = fonts.metrics().cell;
         if scale_changed {
             entry.font_scale = font_scale;
             entry.scene.invalidate();
@@ -1480,7 +1551,8 @@ impl WindowApp for DesktopApp {
         }
 
         let font_scale = self.effective_font_scale(viewport.scale);
-        let cell = self.fonts.get_mut(font_scale)?.metrics().cell;
+        let shared_fonts = self.shared_fonts_for_window(id);
+        let cell = shared_fonts.at_scale(font_scale)?.metrics().cell;
         let effective_scheme = self.effective_color_scheme();
         let palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(palette);
@@ -1541,6 +1613,7 @@ impl WindowApp for DesktopApp {
         let mut input = InputAdapter::default();
         input.set_content_origin(viewport.content_origin());
         let mut entry = WindowEntry {
+            shared_fonts,
             hosted: mounted.hosted,
             bridge,
             font: WindowFonts::default(),
@@ -1728,9 +1801,12 @@ impl WindowApp for DesktopApp {
             let Some(entry) = self.windows.get_mut(&id) else {
                 return Ok(DrawStatus::Complete);
             };
-            let fonts = match entry.font.at_scale(font_scale, false)? {
-                Some(fonts) => fonts,
-                None => self.fonts.get_mut(font_scale)?,
+            let mut shared;
+            let fonts = if let Some(fonts) = entry.font.at_scale(font_scale, false)? {
+                fonts
+            } else {
+                shared = entry.shared_fonts.at_scale(font_scale)?;
+                &mut *shared
             };
             let bridge = &entry.bridge;
             let cell_pixels = entry.cell_pixels;
@@ -2068,7 +2144,7 @@ mod tests {
             pending_mounts: HashMap::new(),
             windows: HashMap::new(),
             live_windows: Rc::new(RefCell::new(HashSet::new())),
-            fonts: FontPool::new(options.font.clone(), options.strict_fonts),
+            fonts: FontPool::new(&options),
             shared_gpu: SharedGpuState::default(),
             gpu_warmup: Warmup::start(),
             options,
