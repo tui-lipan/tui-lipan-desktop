@@ -63,15 +63,20 @@ pub(crate) fn insets(window: &Window, titlebar: MacosTitlebar, scale: f64) -> [u
     [0; 4]
 }
 
-pub(crate) fn update(window: &Window, titlebar: MacosTitlebar, background: [u8; 3]) {
+pub(crate) fn update(
+    window: &Window,
+    titlebar: MacosTitlebar,
+    background: [u8; 3],
+    transparent: bool,
+) {
     #[cfg(target_os = "macos")]
     if titlebar == MacosTitlebar::Themed {
-        macos::set_background(window, background, dark_background(background));
+        macos::set_background(window, background, dark_background(background), transparent);
     }
     #[cfg(windows)]
     windows::set_caption(window, background, dark_background(background));
     #[cfg(not(target_os = "macos"))]
-    let _ = titlebar;
+    let _ = (titlebar, transparent);
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -90,6 +95,25 @@ pub(crate) fn update(window: &Window, titlebar: MacosTitlebar, background: [u8; 
     let _ = (window, background);
 }
 
+/// Resolved sRGB RGBA backing color for the native macOS window behind the Metal surface.
+///
+/// Returns `None` for transparent windows so the caller installs `NSColor::clearColor()` and lets
+/// the translucent Metal surface control exact opacity without double-blending against `AppKit`'s
+/// window background.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_window_background([r, g, b]: [u8; 3], transparent: bool) -> Option<[f64; 4]> {
+    if transparent {
+        None
+    } else {
+        Some([
+            f64::from(r) / 255.0,
+            f64::from(g) / 255.0,
+            f64::from(b) / 255.0,
+            1.0,
+        ])
+    }
+}
+
 /// Compare contrast against black and white using relative sRGB luminance.
 #[cfg(any(unix, windows))]
 fn dark_background([r, g, b]: [u8; 3]) -> bool {
@@ -102,4 +126,23 @@ fn dark_background([r, g, b]: [u8; 3]) -> bool {
         }
     };
     0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) < 0.179
+}
+
+#[cfg(test)]
+mod tests {
+    use super::macos_window_background;
+
+    #[test]
+    fn macos_window_background_is_opaque_when_not_transparent() {
+        let rgba = macos_window_background([0, 128, 255], false).expect("opaque background");
+        assert!(rgba[0].abs() < 1e-12);
+        assert!((rgba[1] - 128.0 / 255.0).abs() < 1e-12);
+        assert!((rgba[2] - 1.0).abs() < 1e-12);
+        assert!((rgba[3] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn macos_window_background_is_clear_when_transparent() {
+        assert!(macos_window_background([30, 40, 50], true).is_none());
+    }
 }

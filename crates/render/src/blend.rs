@@ -104,7 +104,8 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
     };
     let own = top.rows.get(row).and_then(|row| row.background(column));
     if let Some(color) = own
-        && color.0[3] == u8::MAX
+        && (color.0[3] == u8::MAX
+            || (scene.background.0[3] < u8::MAX && color.0[3] == scene.background.0[3]))
     {
         return apply_backdrops(scene, Some(surface), color);
     }
@@ -124,7 +125,10 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
         let covering = layout::cell_at(lower, x, y, &scene.metrics)
             .and_then(|(row, column)| lower.rows.get(row)?.background(column));
         if let Some(color) = covering {
-            let color = apply_backdrops(scene, Some(index), color);
+            let mut color = apply_backdrops(scene, Some(index), color);
+            if scene.background.0[3] < u8::MAX && color.0[3] == scene.background.0[3] {
+                color.0[3] = u8::MAX;
+            }
             below = below.under(color, layout::opacity(lower));
         }
     }

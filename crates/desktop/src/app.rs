@@ -187,6 +187,8 @@ pub struct DesktopOptions {
     pub app_id: Option<String>,
     pub title: String,
     pub size: WindowSize,
+    /// Inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
+    pub window_padding: [u16; 2],
     pub font: FontConfig,
     pub palette: ThemePalette,
     /// Optional window-chrome and color-scheme override (`None` follows the system).
@@ -199,6 +201,8 @@ pub struct DesktopOptions {
     pub strict_fonts: bool,
     /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
     pub background_opacity: f32,
+    /// Also apply [`Self::background_opacity`] to cells with explicit non-default backgrounds (`false` by default).
+    pub background_opacity_cells: bool,
     /// Which macOS Option keys act as Alt shortcuts.
     pub macos_option_as_alt: MacosOptionAsAlt,
     /// Style of the native macOS title bar.
@@ -216,6 +220,7 @@ impl Default for DesktopOptions {
             activation_token: None,
             app_id: None,
             size: WindowSize::default(),
+            window_padding: [0, 0],
             font: FontConfig::default(),
             palette: ThemePalette::default(),
             theme: None,
@@ -223,6 +228,7 @@ impl Default for DesktopOptions {
             metrics: None,
             strict_fonts: false,
             background_opacity: 1.0,
+            background_opacity_cells: false,
             macos_option_as_alt: MacosOptionAsAlt::default(),
             macos_titlebar: MacosTitlebar::default(),
             icon: None,
@@ -301,6 +307,13 @@ impl DesktopOptions {
         self
     }
 
+    /// Add inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
+    #[must_use]
+    pub fn with_window_padding(mut self, horizontal: u16, vertical: u16) -> Self {
+        self.window_padding = [horizontal, vertical];
+        self
+    }
+
     #[must_use]
     pub fn with_font(mut self, font: FontConfig) -> Self {
         self.font = font;
@@ -344,6 +357,13 @@ impl DesktopOptions {
         } else {
             1.0
         };
+        self
+    }
+
+    /// Also apply [`Self::background_opacity`] to cells with explicit non-default backgrounds.
+    #[must_use]
+    pub fn with_background_opacity_cells(mut self, apply: bool) -> Self {
+        self.background_opacity_cells = apply;
         self
     }
 }
@@ -404,7 +424,8 @@ where
     let initial_scale = ScaleFactor(1.0);
     let mut fonts = FontPool::new(options.font.clone(), options.strict_fonts);
     let initial_cell = fonts.get_mut(initial_scale)?.metrics().cell;
-    let (logical_size, cell_size_target) = resolve_window_size(options.size, initial_cell);
+    let (logical_size, cell_size_target) =
+        resolve_window_size(options.size, initial_cell, options.window_padding);
 
     let metrics = MetricsLog::new(options.metrics.clone(), started_at);
     let background_opacity = if options.background_opacity.is_finite() {
@@ -417,6 +438,7 @@ where
         app_id: options.app_id.clone(),
         title: options.title.clone(),
         logical_size,
+        window_padding: options.window_padding,
         theme: options.theme,
         transparent: background_opacity < 1.0,
         macos_option_as_alt: options.macos_option_as_alt,
@@ -443,6 +465,7 @@ where
         options,
         background_opacity,
         system_color_scheme: None,
+        text_scale: 1.0,
         capture_done: false,
         capture_deadline: None,
         capture_exit_pending: false,
@@ -542,16 +565,30 @@ fn build_fonts(
     Ok(fonts)
 }
 
-fn resolve_window_size(size: WindowSize, cell: PixelSize) -> ([f64; 2], Option<[u16; 2]>) {
+fn resolve_window_size(
+    size: WindowSize,
+    cell: PixelSize,
+    padding: [u16; 2],
+) -> ([f64; 2], Option<[u16; 2]>) {
     match size {
         WindowSize::Logical { width, height } => ([width.max(1.0), height.max(1.0)], None),
         WindowSize::Cells { columns, rows } => {
             let cols = columns.max(1);
             let rows = rows.max(1);
+            let pad_x = u32::from(padding[0]).saturating_mul(2);
+            let pad_y = u32::from(padding[1]).saturating_mul(2);
             (
                 [
-                    f64::from(u32::from(cols).saturating_mul(cell.width)),
-                    f64::from(u32::from(rows).saturating_mul(cell.height)),
+                    f64::from(
+                        u32::from(cols)
+                            .saturating_mul(cell.width)
+                            .saturating_add(pad_x),
+                    ),
+                    f64::from(
+                        u32::from(rows)
+                            .saturating_mul(cell.height)
+                            .saturating_add(pad_y),
+                    ),
                 ],
                 Some([cols, rows]),
             )
@@ -973,7 +1010,7 @@ struct WindowEntry {
     bridge: ServiceBridge,
     font: WindowFonts,
     scene: FrameScene,
-    scale: ScaleFactor,
+    font_scale: ScaleFactor,
     grid: [u16; 2],
     cell_pixels: [u32; 2],
     initial_logical_size: [f64; 2],
@@ -1058,6 +1095,7 @@ struct DesktopApp {
     options: DesktopOptions,
     background_opacity: f32,
     system_color_scheme: Option<ColorScheme>,
+    text_scale: f64,
     capture_done: bool,
     capture_deadline: Option<Instant>,
     capture_exit_pending: bool,
@@ -1069,6 +1107,26 @@ impl DesktopApp {
         self.options.theme.or(self.system_color_scheme)
     }
 
+    fn effective_font_scale(&self, display_scale: f64) -> ScaleFactor {
+        ScaleFactor(display_scale * self.text_scale)
+    }
+
+    fn set_text_scale(&mut self, scale: f64) -> bool {
+        if !scale.is_finite() || scale <= 0.0 || self.text_scale.to_bits() == scale.to_bits() {
+            return false;
+        }
+        self.text_scale = scale;
+        true
+    }
+
+    fn apply_text_scale_inputs(&mut self, input: &[Input]) {
+        for event in input {
+            if let Input::TextScaleChanged(scale) = *event {
+                self.set_text_scale(scale);
+            }
+        }
+    }
+
     fn execute_window_ops(
         &mut self,
         ops: Vec<WindowOp>,
@@ -1077,7 +1135,11 @@ impl DesktopApp {
         for op in ops {
             match op {
                 WindowOp::Open { request, reply } => {
-                    let cell = self.fonts.get_mut(ScaleFactor(1.0))?.metrics().cell;
+                    let cell = self
+                        .fonts
+                        .get_mut(self.effective_font_scale(1.0))?
+                        .metrics()
+                        .cell;
                     let size_spec = match request.size {
                         Some(WindowSizeHint::Cells { columns, rows }) => {
                             WindowSize::Cells { columns, rows }
@@ -1087,7 +1149,8 @@ impl DesktopApp {
                         }
                         None => self.options.size,
                     };
-                    let (logical_size, cell_size_target) = resolve_window_size(size_spec, cell);
+                    let (logical_size, cell_size_target) =
+                        resolve_window_size(size_spec, cell, self.options.window_padding);
                     let win_opts = WindowOptions {
                         activation_token: None,
                         app_id: self.options.app_id.clone(),
@@ -1096,6 +1159,7 @@ impl DesktopApp {
                             .clone()
                             .unwrap_or_else(|| self.options.title.clone()),
                         logical_size,
+                        window_padding: self.options.window_padding,
                         theme: self.options.theme,
                         transparent: self.background_opacity < 1.0,
                         macos_option_as_alt: self.options.macos_option_as_alt,
@@ -1128,7 +1192,7 @@ impl DesktopApp {
         if requests.is_empty() {
             return Ok(false);
         }
-        let scale = entry.scale;
+        let scale = entry.font_scale;
         let shared = self.fonts.get_mut(scale)?;
         let default = &self.options.font;
         let mut changed = false;
@@ -1168,18 +1232,18 @@ impl DesktopApp {
         viewport: Viewport,
         window: &mut WindowServices<'_>,
     ) -> Result<(), DesktopError> {
-        let scale = ScaleFactor(viewport.scale);
+        let font_scale = self.effective_font_scale(viewport.scale);
         let Some(entry) = self.windows.get_mut(&id) else {
             return Ok(());
         };
-        let scale_changed = entry.scale != scale;
-        let fonts = match entry.font.at_scale(scale, scale_changed)? {
+        let scale_changed = entry.font_scale != font_scale;
+        let fonts = match entry.font.at_scale(font_scale, scale_changed)? {
             Some(fonts) => fonts,
-            None => self.fonts.get_mut(scale)?,
+            None => self.fonts.get_mut(font_scale)?,
         };
         let cell = fonts.metrics().cell;
         if scale_changed {
-            entry.scale = scale;
+            entry.font_scale = font_scale;
             entry.scene.invalidate();
             entry.hosted.request_redraw();
         }
@@ -1415,12 +1479,13 @@ impl WindowApp for DesktopApp {
             self.system_color_scheme = Some(scheme);
         }
 
-        let scale = ScaleFactor(viewport.scale);
-        let cell = self.fonts.get_mut(scale)?.metrics().cell;
+        let font_scale = self.effective_font_scale(viewport.scale);
+        let cell = self.fonts.get_mut(font_scale)?.metrics().cell;
         let effective_scheme = self.effective_color_scheme();
         let palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(palette);
         scene.set_background_opacity(self.background_opacity);
+        scene.set_background_opacity_cells(self.options.background_opacity_cells);
         scene.set_content_origin(viewport.content_origin());
         window.set_chrome_background(scene.palette().background);
 
@@ -1480,7 +1545,7 @@ impl WindowApp for DesktopApp {
             bridge,
             font: WindowFonts::default(),
             scene,
-            scale,
+            font_scale,
             grid,
             cell_pixels,
             initial_logical_size: mounted.initial_logical_size,
@@ -1492,7 +1557,12 @@ impl WindowApp for DesktopApp {
             pending_key_at: None,
             is_primary: mounted.is_primary,
         };
-        entry.maybe_request_initial_cell_size(viewport, cell, scale != ScaleFactor(1.0), window);
+        entry.maybe_request_initial_cell_size(
+            viewport,
+            cell,
+            font_scale != ScaleFactor(1.0),
+            window,
+        );
         self.windows.insert(id, entry);
 
         if let Some(reply) = mounted.reply {
@@ -1541,6 +1611,7 @@ impl WindowApp for DesktopApp {
         if self.capture_exit_pending {
             return Ok(Schedule::Exit);
         }
+        self.apply_text_scale_inputs(update.input);
         self.sync_viewport(id, update.viewport, &mut update.window)?;
 
         let mut color_scheme_update = None;
@@ -1643,8 +1714,8 @@ impl WindowApp for DesktopApp {
             }
         }
 
-        let scale = match self.windows.get(&id) {
-            Some(entry) => entry.scale,
+        let font_scale = match self.windows.get(&id) {
+            Some(entry) => entry.font_scale,
             None => return Ok(DrawStatus::Complete),
         };
         let size = PixelSize {
@@ -1657,9 +1728,9 @@ impl WindowApp for DesktopApp {
             let Some(entry) = self.windows.get_mut(&id) else {
                 return Ok(DrawStatus::Complete);
             };
-            let fonts = match entry.font.at_scale(scale, false)? {
+            let fonts = match entry.font.at_scale(font_scale, false)? {
                 Some(fonts) => fonts,
-                None => self.fonts.get_mut(scale)?,
+                None => self.fonts.get_mut(font_scale)?,
             };
             let bridge = &entry.bridge;
             let cell_pixels = entry.cell_pixels;
@@ -1943,6 +2014,111 @@ mod tests {
         let opts = DesktopOptions::default();
         assert!(opts.capture.is_none());
         assert!(opts.metrics.is_none());
+        assert_eq!(opts.window_padding, [0, 0]);
+        assert!(!opts.background_opacity_cells);
+    }
+
+    #[test]
+    fn window_padding_expands_cell_window_size_and_preserves_grid() {
+        let options = DesktopOptions::default().with_window_padding(16, 12);
+        assert_eq!(options.window_padding, [16, 12]);
+
+        let cell = PixelSize {
+            width: 9,
+            height: 20,
+        };
+        let (logical_size, target) = resolve_window_size(
+            WindowSize::Cells {
+                columns: 80,
+                rows: 24,
+            },
+            cell,
+            options.window_padding,
+        );
+        assert!((logical_size[0] - 752.0).abs() < 1e-12);
+        assert!((logical_size[1] - 504.0).abs() < 1e-12);
+        assert_eq!(target, Some([80, 24]));
+
+        let (explicit_size, explicit_target) = resolve_window_size(
+            WindowSize::Logical {
+                width: 800.0,
+                height: 600.0,
+            },
+            cell,
+            options.window_padding,
+        );
+        assert!((explicit_size[0] - 800.0).abs() < 1e-12);
+        assert!((explicit_size[1] - 600.0).abs() < 1e-12);
+        assert_eq!(explicit_target, None);
+
+        // At 1.5x scale, 16x12 logical padding becomes 24x18 physical insets on each side.
+        let viewport = Viewport {
+            physical_size: [720 + 48, 480 + 36],
+            scale: 1.5,
+            insets: [24, 18, 24, 18],
+        };
+        assert_eq!(grid_for_pixels(viewport.content_size(), [9, 20]), [80, 24]);
+    }
+
+    #[test]
+    fn effective_font_scale_follows_portal_text_scale_and_ignores_invalid() {
+        let options = DesktopOptions::default();
+        let mut app = DesktopApp {
+            initial_mount: None,
+            pending_mounts: HashMap::new(),
+            windows: HashMap::new(),
+            live_windows: Rc::new(RefCell::new(HashSet::new())),
+            fonts: FontPool::new(options.font.clone(), options.strict_fonts),
+            shared_gpu: SharedGpuState::default(),
+            gpu_warmup: Warmup::start(),
+            options,
+            background_opacity: 1.0,
+            system_color_scheme: None,
+            text_scale: 1.0,
+            capture_done: false,
+            capture_deadline: None,
+            capture_exit_pending: false,
+            metrics: MetricsLog::new(None, Instant::now()),
+        };
+
+        assert_eq!(app.effective_font_scale(1.0), ScaleFactor(1.0));
+        assert_eq!(app.effective_font_scale(1.5), ScaleFactor(1.5));
+
+        app.apply_text_scale_inputs(&[window::Input::TextScaleChanged(1.1818)]);
+        assert!((app.effective_font_scale(1.0).0 - 1.1818).abs() < 1e-12);
+        assert!((app.effective_font_scale(1.5).0 - (1.5 * 1.1818)).abs() < 1e-12);
+
+        // Non-finite and non-positive values do not override the current text scale.
+        app.apply_text_scale_inputs(&[
+            window::Input::TextScaleChanged(0.0),
+            window::Input::TextScaleChanged(-1.0),
+            window::Input::TextScaleChanged(f64::NAN),
+            window::Input::TextScaleChanged(f64::INFINITY),
+        ]);
+        assert!((app.effective_font_scale(1.0).0 - 1.1818).abs() < 1e-12);
+
+        // TextScaleChanged is handled at the frontend level and emits no HostEvent.
+        let mut adapter = InputAdapter::default();
+        let mut out = Vec::new();
+        adapter.translate(
+            &window::Input::TextScaleChanged(1.1818),
+            [10, 20],
+            [80, 24],
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        // Fonts scaled by effective_font_scale grow cell metrics relative to 1.0.
+        let base_cell = test_fonts().metrics().cell;
+        let scaled_fonts = Fonts::with_font_data(
+            FontConfig::default(),
+            app.effective_font_scale(1.0),
+            [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
+        )
+        .expect("embedded scaled font");
+        let scaled_cell = scaled_fonts.metrics().cell;
+        assert!(scaled_cell.width > base_cell.width);
+        assert!(scaled_cell.height > base_cell.height);
     }
 
     #[test]

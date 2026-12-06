@@ -13,11 +13,19 @@ use tui_lipan_desktop::{DesktopOptions, run};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let options = DesktopOptions::default()
         .with_title("My app")
-        .with_cells(100, 32);
+        .with_cells(100, 32)
+        .with_window_padding(12, 8);
     run(App::new(), MyApp, options)?;
     Ok(())
 }
 ```
+
+Use `DesktopOptions::with_window_padding(horizontal, vertical)` (or `window_padding`) to add
+logical-pixel padding around the cell grid, filled with the frame background; initial cell-sized
+windows (`with_cells`) expand to include the padding. Use `with_background_opacity` to make the
+default window background translucent, and `with_background_opacity_cells(true)` (or
+`background_opacity_cells`) to apply that opacity to explicit non-default cell backgrounds as well
+while keeping foreground text and reversed cells opaque.
 
 Use `render_offscreen` / `render_offscreen_with_props` to render a component's first frame to PNG
 bytes without opening a window.

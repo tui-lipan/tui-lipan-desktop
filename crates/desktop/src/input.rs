@@ -93,10 +93,12 @@ impl InputAdapter {
             }
             Input::CloseRequested => out.push(HostEvent::CloseRequested),
             Input::SemanticAction(action) => out.push(HostEvent::SemanticAction(action.clone())),
-            // Handled at the frontend level (color scheme / palette sync and async service replies)
-            // or ignored (coordinate-less file hover/cancel) without producing host input events.
+            // Handled at the frontend level (color scheme / text scale sync and async service
+            // replies) or ignored (coordinate-less file hover/cancel) without producing host input
+            // events.
             Input::DragDrop(DragDrop::HoveredFiles(_) | DragDrop::Cancelled)
             | Input::ColorSchemeChanged(_)
+            | Input::TextScaleChanged(_)
             | Input::Clipboard(_)
             | Input::UrlOpened(_)
             | Input::Notification(_) => {}
@@ -405,6 +407,49 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![HostEvent::FilesDropped(paths)]);
+    }
+
+    #[test]
+    fn pointer_hit_testing_respects_content_origin_insets() {
+        let mut adapter = InputAdapter::default();
+        adapter.set_content_origin([16, 12]);
+        let mut out = Vec::new();
+
+        // Pointer inside top/left padding emits PointerLeft rather than clamping into cell (0, 0).
+        adapter.translate(
+            &Input::Pointer {
+                position: Some(Pointer { x: 8.0, y: 6.0 }),
+                kind: MouseKind::Moved,
+                mods: KeyMods::NONE,
+            },
+            [9, 20],
+            [80, 24],
+            &mut out,
+        );
+        assert_eq!(out, vec![HostEvent::PointerLeft]);
+
+        // Pointer at content origin + (2 cells + 3px, 1 cell + 5px) hits cell (2, 1) at (3, 5).
+        out.clear();
+        adapter.translate(
+            &Input::Pointer {
+                position: Some(Pointer {
+                    x: 16.0 + 18.0 + 3.0,
+                    y: 12.0 + 20.0 + 5.0,
+                }),
+                kind: MouseKind::Moved,
+                mods: KeyMods::NONE,
+            },
+            [9, 20],
+            [80, 24],
+            &mut out,
+        );
+        match out.as_slice() {
+            [HostEvent::Pointer(pointer)] => {
+                assert_eq!((pointer.column, pointer.row), (2, 1));
+                assert_eq!(pointer.sub_cell, Some((3, 5)));
+            }
+            other => panic!("expected pointer event, got {other:?}"),
+        }
     }
 
     /// Native key reports replayed through the window's translation, this adapter and tui-lipan,

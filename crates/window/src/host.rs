@@ -122,9 +122,11 @@ pub struct WindowOptions {
     pub title: String,
     /// Initial width and height in logical pixels.
     pub logical_size: [f64; 2],
+    /// Inner padding `[horizontal, vertical]` around the content grid in logical pixels.
+    pub window_padding: [u16; 2],
     /// Optional window-chrome theme override (`None` follows the system theme).
     pub theme: Option<ColorScheme>,
-    /// Request a compositor-alpha transparent window surface (Wayland / composited X11).
+    /// Request a compositor-alpha transparent window surface (Wayland, composited X11, macOS).
     pub transparent: bool,
     /// Whether either macOS Option key acts as Alt.
     pub macos_option_as_alt: MacosOptionAsAlt,
@@ -293,6 +295,7 @@ struct SharedServices {
     notifications: NotificationService,
     color_scheme_watcher: ColorSchemeWatcher,
     system_color_scheme: Option<ColorScheme>,
+    portal_text_scale: f64,
 }
 
 impl SharedServices {
@@ -303,6 +306,7 @@ impl SharedServices {
             notifications: NotificationService::new(app_name, waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
             system_color_scheme: None,
+            portal_text_scale: 1.0,
         }
     }
 }
@@ -356,6 +360,7 @@ struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
     titlebar: MacosTitlebar,
+    window_padding: [u16; 2],
     services: WindowServiceState,
     accessibility: AccessibilityAdapter,
     drag_drop: DragDropBatcher,
@@ -390,15 +395,21 @@ impl OpenWindow {
             window.has_focus(),
             display,
             options.macos_titlebar,
+            options.transparent,
         );
         Self {
             id,
             viewport: Viewport {
                 physical_size: [size.width, size.height],
                 scale,
-                insets: chrome::insets(&window, options.macos_titlebar, scale),
+                insets: combine_insets(
+                    chrome::insets(&window, options.macos_titlebar, scale),
+                    options.window_padding,
+                    scale,
+                ),
             },
             titlebar: options.macos_titlebar,
+            window_padding: options.window_padding,
             drag_drop: DragDropBatcher::default(),
             window,
             services,
@@ -485,7 +496,8 @@ impl OpenWindow {
                 cursor: None,
             }),
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.translator.modifiers_changed(modifiers.into());
+                self.translator
+                    .modifiers_changed_at(modifiers.into(), Instant::now());
                 None
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -535,6 +547,13 @@ impl OpenWindow {
         if let Some(input) = input {
             self.enqueue(input);
         }
+        if self.services.set_ime_defer_toggle(
+            self.translator.has_active_gesture(),
+            &self.window,
+            self.viewport.content_origin(),
+        ) {
+            self.translator.note_ime_toggled(Instant::now());
+        }
     }
 
     fn sync_viewport_from_window(&mut self) {
@@ -547,7 +566,11 @@ impl OpenWindow {
         self.set_viewport(Viewport {
             physical_size,
             scale,
-            insets: chrome::insets(&self.window, self.titlebar, scale),
+            insets: combine_insets(
+                chrome::insets(&self.window, self.titlebar, scale),
+                self.window_padding,
+                scale,
+            ),
         });
     }
 
@@ -561,6 +584,13 @@ impl OpenWindow {
         self.flush_coalesced();
         let now = Instant::now();
         self.services.finish_activation(&self.window, now);
+        if self.services.set_ime_defer_toggle(
+            self.translator.has_active_gesture(),
+            &self.window,
+            self.viewport.content_origin(),
+        ) {
+            self.translator.note_ime_toggled(now);
+        }
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
         if !self.update_pending && !due && self.input.is_empty() {
             return Ok(PrepareOutcome::KeepOpen);
@@ -584,6 +614,9 @@ impl OpenWindow {
                 ),
             },
         )?;
+        if self.services.take_ime_toggled() {
+            self.translator.note_ime_toggled(Instant::now());
+        }
         self.input.clear();
         self.update_pending = false;
         match schedule {
@@ -626,13 +659,23 @@ impl<A: WindowApp> Host<A> {
     }
 
     fn drain_shared_async_updates(&mut self) {
-        if let Some(update) = self.shared.color_scheme_watcher.poll_latest() {
+        let portal = self.shared.color_scheme_watcher.poll_updates();
+        if let Some(update) = portal.color_scheme {
             self.shared.system_color_scheme = update.0;
             for window in self.windows.values_mut() {
                 if window.services.set_system_color_scheme(update.0) {
                     window.enqueue(Input::ColorSchemeChanged(update.0));
                     window.update_pending = true;
                 }
+            }
+        }
+        if let Some(scale) = portal.text_scale
+            && self.shared.portal_text_scale.to_bits() != scale.to_bits()
+        {
+            self.shared.portal_text_scale = scale;
+            for window in self.windows.values_mut() {
+                window.enqueue(Input::TextScaleChanged(scale));
+                window.update_pending = true;
             }
         }
         let clipboard = self.shared.clipboard.drain_events();
@@ -717,6 +760,9 @@ impl<A: WindowApp> Host<A> {
             self.shared.system_color_scheme,
             event_loop.owned_display_handle(),
         );
+        if self.shared.portal_text_scale.to_bits() != 1.0_f64.to_bits() {
+            open.enqueue(Input::TextScaleChanged(self.shared.portal_text_scale));
+        }
         let waker = self.waker.for_window(id);
         let mut services = open.services(&self.shared, &mut self.commands);
         self.app
@@ -1044,6 +1090,32 @@ fn valid_scale(scale: f64) -> Option<f64> {
     (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn logical_padding_to_physical(logical: u16, scale: f64) -> u32 {
+    if logical == 0 || !scale.is_finite() || scale <= 0.0 {
+        return 0;
+    }
+    (f64::from(logical) * scale)
+        .round()
+        .clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+/// Combines native chrome insets with logical-pixel window padding `[horizontal, vertical]`.
+///
+/// The top inset adds padding below the chrome title bar so native controls (such as macOS traffic
+/// lights) are never overlapped. Left, right, and bottom take the maximum of chrome clearance
+/// (e.g. rounded window corners) and user padding.
+fn combine_insets(chrome: [u32; 4], padding: [u16; 2], scale: f64) -> [u32; 4] {
+    let pad_x = logical_padding_to_physical(padding[0], scale);
+    let pad_y = logical_padding_to_physical(padding[1], scale);
+    [
+        chrome[0].max(pad_x),
+        chrome[1].saturating_add(pad_y),
+        chrome[2].max(pad_x),
+        chrome[3].max(pad_y),
+    ]
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn initial_system_color_scheme(
     _window: &Window,
@@ -1063,5 +1135,40 @@ fn initial_system_color_scheme(
         None
     } else {
         window.theme().map(ColorScheme::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Viewport, combine_insets};
+
+    #[test]
+    fn combine_insets_scales_padding_and_preserves_chrome_insets() {
+        assert_eq!(combine_insets([0, 0, 0, 0], [0, 0], 1.0), [0, 0, 0, 0]);
+        assert_eq!(
+            combine_insets([0, 0, 0, 0], [16, 12], 1.0),
+            [16, 12, 16, 12]
+        );
+        assert_eq!(
+            combine_insets([0, 0, 0, 0], [16, 12], 1.5),
+            [24, 18, 24, 18]
+        );
+
+        // macOS themed titlebar reserves top for traffic lights and 8pt edges for rounded corners.
+        let macos_chrome = [16, 56, 16, 16];
+        assert_eq!(combine_insets(macos_chrome, [0, 0], 2.0), [16, 56, 16, 16]);
+        assert_eq!(combine_insets(macos_chrome, [4, 4], 2.0), [16, 64, 16, 16]);
+        assert_eq!(
+            combine_insets(macos_chrome, [16, 12], 2.0),
+            [32, 80, 32, 24]
+        );
+
+        let viewport = Viewport {
+            physical_size: [768, 516],
+            scale: 1.5,
+            insets: combine_insets([0, 0, 0, 0], [16, 12], 1.5),
+        };
+        assert_eq!(viewport.content_origin(), [24, 18]);
+        assert_eq!(viewport.content_size(), [720, 480]);
     }
 }

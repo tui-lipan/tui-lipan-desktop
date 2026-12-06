@@ -676,6 +676,7 @@ fn opaque_upper_surface_occludes_lower_with_exact_pixel_parity() {
 fn translucent_window_background_keeps_text_opaque_and_avoids_partial_redraw_alpha_accumulation() {
     let mut fonts = fonts(1.0);
     let bg = Rgba([30, 34, 48, 180]);
+    let cell_bg = Rgba([0x40, 0x60, 0xa0, 180]);
     let mut scene = scene(&fonts, 16, 4, bg);
     let rows = vec![
         Line::default().background(0..16, bg).text(
@@ -693,7 +694,14 @@ fn translucent_window_background_keeps_text_opaque_and_avoids_partial_redraw_alp
             "OPAQUE BAR",
             rgb(0x00ff_ffff),
         ),
-        Line::default().background(0..16, bg),
+        Line::default().background(0..16, cell_bg).text(
+            &mut fonts,
+            0,
+            1,
+            FaceStyle::Bold,
+            "MMMMM",
+            rgb(0x00ff_ffff),
+        ),
     ];
     add(&mut scene, 1, (0.0, 0.0), 16, rows);
 
@@ -702,53 +710,46 @@ fn translucent_window_background_keeps_text_opaque_and_avoids_partial_redraw_alp
     let w = usize::try_from(scene.size.width).unwrap_or(0);
     let ch = usize::try_from(scene.metrics.cell.height).unwrap_or(0);
     let cw = usize::try_from(scene.metrics.cell.width).unwrap_or(0);
-
-    // Empty translucent cell (row 1, col 4): alpha == 180, RGB within 1 LSB of [30, 34, 48].
-    let empty_at = ((ch + ch / 2) * w + 4 * cw + cw / 2) * 4;
-    assert_eq!(first.rgba[empty_at + 3], 180);
-    for c in 0..3 {
-        assert!(
-            first.rgba[empty_at + c].abs_diff(bg.0[c]) <= 1,
-            "channel {c}: got {}, expected {}",
-            first.rgba[empty_at + c],
-            bg.0[c]
-        );
-    }
-
-    // Glyph row 0: interior stroke pixels must reach full opacity (alpha == 255).
-    let mut opaque_glyph_pixels = 0usize;
-    let mut max_glyph_alpha = 0u8;
-    for y in 0..ch {
-        for x in 0..(5 * cw) {
-            let at = (y * w + x) * 4;
-            max_glyph_alpha = max_glyph_alpha.max(first.rgba[at + 3]);
-            if first.rgba[at + 3] == 255 {
-                opaque_glyph_pixels += 1;
-            }
+    let assert_cell = |pixels: &Pixels, row: usize, col: usize, expected: Rgba| {
+        let at = ((row * ch + ch / 2) * w + col * cw + cw / 2) * 4;
+        assert_eq!(pixels.rgba[at + 3], expected.0[3]);
+        for c in 0..3 {
+            assert!(
+                pixels.rgba[at + c].abs_diff(expected.0[c]) <= 1,
+                "row {row} channel {c}: got {}, expected {}",
+                pixels.rgba[at + c],
+                expected.0[c]
+            );
         }
-    }
+    };
+    let has_opaque_glyph = |pixels: &Pixels, row: usize| {
+        (row * ch..(row + 1) * ch)
+            .any(|y| (0..5 * cw).any(|x| pixels.rgba[(y * w + x) * 4 + 3] == 255))
+    };
+
+    assert_cell(&first, 1, 4, bg);
+    assert!(has_opaque_glyph(&first, 0), "text over bg must stay opaque");
+    assert_cell(&first, 2, 12, rgb(0x0040_60a0));
+    assert_cell(&first, 3, 12, cell_bg);
     assert!(
-        opaque_glyph_pixels > 0,
-        "text strokes over translucent background must stay opaque (max_alpha={max_glyph_alpha})"
+        has_opaque_glyph(&first, 3),
+        "text over translucent explicit cell bg must stay opaque"
     );
 
-    // Explicit opaque cell background (row 2): alpha == 255.
-    let bar_at = ((2 * ch + ch / 2) * w + 12 * cw) * 4;
-    assert_eq!(first.rgba[bar_at + 3], 255);
-
-    // Partial redraw of row 0 (erasing "MMMMM" to empty translucent bg) must NOT accumulate alpha
-    // or leave glyph ghosts.
+    // Partial redraw of rows 0 and 3 (erasing "MMMMM") must NOT accumulate alpha or leave ghosts.
     scene.surfaces[0].rows[0] = Line::default().background(0..16, bg).0;
-    scene.surfaces[0].damage = tui_lipan_desktop_render::Damage::Rows(vec![0]);
+    scene.surfaces[0].rows[3] = Line::default().background(0..16, cell_bg).0;
+    scene.surfaces[0].damage = tui_lipan_desktop_render::Damage::Rows(vec![0, 3]);
     let after = draw(&mut r, &mut fonts, &scene);
-    for y in 0..ch {
-        for x in 0..(5 * cw) {
-            let at = (y * w + x) * 4;
-            assert_eq!(
-                after.rgba[at + 3],
-                180,
-                "partial redraw must replace translucent background cleanly at ({x}, {y})"
-            );
+    for row in [0, 3] {
+        for y in (row * ch)..((row + 1) * ch) {
+            for x in 0..(5 * cw) {
+                assert_eq!(
+                    after.rgba[(y * w + x) * 4 + 3],
+                    180,
+                    "partial redraw must replace translucent row {row} cleanly at ({x}, {y})"
+                );
+            }
         }
     }
 }
@@ -855,4 +856,156 @@ fn rounded_clip_and_soft_shadow_match_full_redraw_across_partial_motion() {
         halo_partial.rgba, halo_full.rgba,
         "editing a lower cell inside the shadow halo must re-blend the shadow identically"
     );
+}
+
+fn pixel_at(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
+    let w = usize::try_from(pixels.size.width).unwrap_or(0);
+    let at = (usize::try_from(y).unwrap_or(0) * w + usize::try_from(x).unwrap_or(0)) * 4;
+    [
+        pixels.rgba[at],
+        pixels.rgba[at + 1],
+        pixels.rgba[at + 2],
+        pixels.rgba[at + 3],
+    ]
+}
+
+/// On a translucent window, compositing a layered overlay (opacity < 1.0 or rounded corners)
+/// preserves window alpha without double-blending, blocks opaque elements beneath covered cells at
+/// full opacity (matching non-layered `Draw::Replace`), keeps text opaque, and leaves pixels
+/// outside rounded corners untouched.
+#[test]
+fn translucent_window_layered_surface_composites_without_alpha_pop() {
+    let mut fonts = fonts(1.0);
+    let base_bg = Rgba([24, 28, 40, 179]);
+    let border = Rgba([220, 40, 40, 255]);
+    let modal_bg = Rgba([44, 56, 84, 179]);
+    let mut scene = scene(&fonts, 20, 8, base_bg);
+    let base_rows = (0..8)
+        .map(|_| {
+            Line::default()
+                .background(0..8, base_bg)
+                .background(8..10, border)
+                .background(10..20, base_bg)
+        })
+        .collect();
+    add(&mut scene, 1, (0.0, 0.0), 20, base_rows);
+
+    let (cw, ch) = (scene.metrics.cell.width, scene.metrics.cell.height);
+    let as_f32 = |v: u32| f32::from(u16::try_from(v).expect("small test pixel"));
+    let (modal_x, modal_y, modal_cols, modal_rows) = (4 * cw, 2 * ch, 12u16, 4u32);
+    let (modal_right, modal_bottom) = (
+        modal_x + u32::from(modal_cols) * cw,
+        modal_y + modal_rows * ch,
+    );
+    let overlay_lines = (0..modal_rows)
+        .map(|row| {
+            let line = Line::default().background(0..modal_cols, modal_bg);
+            if row == 2 {
+                line.text(&mut fonts, 1, 1, FaceStyle::Bold, "MMM", rgb(0x00ff_ffff))
+            } else {
+                line
+            }
+        })
+        .collect();
+    add(
+        &mut scene,
+        2,
+        (as_f32(modal_x), as_f32(modal_y)),
+        modal_cols,
+        overlay_lines,
+    );
+
+    let over_base = (6 * cw + cw / 2, 3 * ch + ch / 2);
+    let over_border = (9 * cw + cw / 2, 3 * ch + ch / 2);
+
+    // 1. Mid-fade (opacity = 0.5): alpha over translucent base stays ~179 (never double-blended).
+    scene.surfaces[1].opacity = 0.5;
+    let faded = draw(&mut renderer(), &mut fonts, &scene);
+    let faded_px = pixel_at(&faded, over_base.0, over_base.1);
+    assert!(faded_px[3].abs_diff(179) <= 1, "got {faded_px:?}");
+    assert!(
+        faded_px[2] > base_bg.0[2] && faded_px[2] < modal_bg.0[2],
+        "got {faded_px:?}"
+    );
+
+    // 2. Full opacity with rounded corners (layered) vs non-layered Draw::Replace.
+    scene.surfaces[1].opacity = 1.0;
+    scene.surfaces[1].corner_radius = 4.0;
+    let rounded = draw(&mut renderer(), &mut fonts, &scene);
+    scene.surfaces[1].corner_radius = 0.0;
+    let non_layered = draw(&mut renderer(), &mut fonts, &scene);
+
+    for (label, (x, y)) in [("base", over_base), ("red border", over_border)] {
+        let (got, expected) = (pixel_at(&rounded, x, y), pixel_at(&non_layered, x, y));
+        assert_eq!(got[3], modal_bg.0[3], "over {label}: got {got:?}");
+        assert!((0..3).all(|c| got[c].abs_diff(modal_bg.0[c]) <= 1));
+        assert_eq!(
+            got[3], expected[3],
+            "over {label}: alpha must match Draw::Replace"
+        );
+        assert!(
+            (0..3).all(|c| got[c].abs_diff(expected[c]) <= 1),
+            "over {label}: got {got:?}, expected {expected:?}"
+        );
+    }
+
+    let mut saw_opaque_text = false;
+    for y in (modal_y + 6)..(modal_bottom - 6) {
+        for x in (modal_x + 6)..(modal_right - 6) {
+            let (got, expected) = (pixel_at(&rounded, x, y), pixel_at(&non_layered, x, y));
+            saw_opaque_text |= got[3] == 255;
+            assert!(got[3].abs_diff(expected[3]) <= 1, "({x}, {y})");
+            assert!((0..3).all(|c| got[c].abs_diff(expected[c]) <= TOLERANCE));
+        }
+    }
+    assert!(saw_opaque_text, "overlay text must remain opaque");
+
+    // 3. Outside the rounded corners (mask == 0): underlying base pixels stay untouched.
+    for (x, y) in [
+        (modal_x, modal_y),
+        (modal_right - 1, modal_y),
+        (modal_x, modal_bottom - 1),
+        (modal_right - 1, modal_bottom - 1),
+    ] {
+        assert_eq!(pixel_at(&rounded, x, y), base_bg.0, "corner ({x}, {y})");
+    }
+}
+
+#[test]
+fn zero_alpha_layer_replaces_painted_cells_and_keeps_holes() {
+    let mut fonts = fonts(1.0);
+    let clear = Rgba([0; 4]);
+    let ink = rgb(0x00ff_ffff);
+    let mut scene = scene(&fonts, 6, 3, clear);
+    let base_rows = (0..3)
+        .map(|_| Line::default().background(0..6, ink))
+        .collect();
+    add(&mut scene, 1, (0.0, 0.0), 6, base_rows);
+    let overlay_rows = (0..3)
+        .map(|_| Line::default().background(0..4, clear))
+        .collect();
+    add(&mut scene, 2, (0.0, 0.0), 6, overlay_rows);
+
+    let (cw, ch) = (scene.metrics.cell.width, scene.metrics.cell.height);
+    let mut renderer = renderer();
+    let square = draw(&mut renderer, &mut fonts, &scene);
+    let samples = |pixels: &Pixels| {
+        [
+            pixel_at(pixels, cw, ch),
+            pixel_at(pixels, 5 * cw, ch),
+            pixel_at(pixels, 0, 0),
+        ]
+    };
+    assert_eq!(samples(&square), [clear.0, ink.0, clear.0]);
+
+    scene.surfaces[1].corner_radius = 4.0;
+    let rounded = draw(&mut renderer, &mut fonts, &scene);
+    assert_eq!(samples(&rounded), [clear.0, ink.0, ink.0]);
+
+    scene.surfaces[1].opacity = 0.5;
+    let fading = draw(&mut renderer, &mut fonts, &scene);
+    let [painted, hole, corner] = samples(&fading);
+    assert!(painted[3].abs_diff(128) <= 1, "got {painted:?}");
+    assert_eq!(hole, ink.0);
+    assert_eq!(corner, ink.0);
 }

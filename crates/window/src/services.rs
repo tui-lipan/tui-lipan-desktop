@@ -131,20 +131,72 @@ impl From<ColorScheme> for Theme {
     }
 }
 
+struct ChromeState {
+    titlebar: MacosTitlebar,
+    transparent: bool,
+    background: Option<[u8; 3]>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ImeTogglePolicy {
+    #[default]
+    Immediate,
+    Deferred,
+}
+
+#[derive(Default)]
+struct ImeState {
+    allowed: bool,
+    applied: bool,
+    policy: ImeTogglePolicy,
+    toggled: bool,
+    caret: Option<PhysicalRect>,
+    caret_applied: Option<PhysicalRect>,
+}
+
+impl ImeState {
+    fn sync_allowed(&mut self, window: &Window, origin: [u32; 2]) -> bool {
+        if self.applied == self.allowed || self.policy == ImeTogglePolicy::Deferred {
+            return false;
+        }
+        self.applied = self.allowed;
+        self.toggled = true;
+        window.set_ime_allowed(self.allowed);
+        if self.allowed {
+            self.sync_caret(window, origin, true);
+        } else {
+            self.caret_applied = None;
+        }
+        true
+    }
+
+    fn sync_caret(&mut self, window: &Window, origin: [u32; 2], force: bool) {
+        if let Some(mut rect) = self.caret.filter(|_| self.applied) {
+            rect.x = rect
+                .x
+                .saturating_add(i32::try_from(origin[0]).unwrap_or(i32::MAX));
+            rect.y = rect
+                .y
+                .saturating_add(i32::try_from(origin[1]).unwrap_or(i32::MAX));
+            if force || self.caret_applied != Some(rect) {
+                apply_ime_caret(window, rect);
+                self.caret_applied = Some(rect);
+            }
+        }
+    }
+}
+
 pub(crate) struct WindowServiceState {
     title: String,
     pointer: PointerCursor,
-    ime_allowed: bool,
-    ime_caret: Option<PhysicalRect>,
-    ime_caret_applied: Option<PhysicalRect>,
+    ime: ImeState,
     attention_requested: bool,
     pub(crate) activation: Activation,
     display: OwnedDisplayHandle,
     focused: bool,
     color_scheme: Option<ColorScheme>,
     theme_override: Option<ColorScheme>,
-    titlebar: MacosTitlebar,
-    chrome_background: Option<[u8; 3]>,
+    chrome: ChromeState,
 }
 
 impl WindowServiceState {
@@ -155,37 +207,54 @@ impl WindowServiceState {
         focused: bool,
         display: OwnedDisplayHandle,
         titlebar: MacosTitlebar,
+        transparent: bool,
     ) -> Self {
         Self {
             title,
             pointer: PointerCursor::default(),
-            ime_allowed: false,
-            ime_caret: None,
-            ime_caret_applied: None,
+            ime: ImeState::default(),
             attention_requested: false,
             activation: Activation::default(),
             display,
             focused,
             color_scheme,
             theme_override,
-            titlebar,
-            chrome_background: None,
+            chrome: ChromeState {
+                titlebar,
+                transparent,
+                background: None,
+            },
         }
     }
 
-    pub(crate) fn sync_ime_caret(&mut self, window: &Window, origin: [u32; 2], force: bool) {
-        if let Some(mut rect) = self.ime_caret.filter(|_| self.ime_allowed) {
-            rect.x = rect
-                .x
-                .saturating_add(i32::try_from(origin[0]).unwrap_or(i32::MAX));
-            rect.y = rect
-                .y
-                .saturating_add(i32::try_from(origin[1]).unwrap_or(i32::MAX));
-            if force || self.ime_caret_applied != Some(rect) {
-                apply_ime_caret(window, rect);
-                self.ime_caret_applied = Some(rect);
-            }
+    pub(crate) fn sync_ime_allowed(&mut self, window: &Window, origin: [u32; 2]) -> bool {
+        self.ime.sync_allowed(window, origin)
+    }
+
+    pub(crate) fn set_ime_defer_toggle(
+        &mut self,
+        defer: bool,
+        window: &Window,
+        origin: [u32; 2],
+    ) -> bool {
+        self.ime.policy = if defer {
+            ImeTogglePolicy::Deferred
+        } else {
+            ImeTogglePolicy::Immediate
+        };
+        if defer {
+            false
+        } else {
+            self.ime.sync_allowed(window, origin)
         }
+    }
+
+    pub(crate) fn take_ime_toggled(&mut self) -> bool {
+        std::mem::take(&mut self.ime.toggled)
+    }
+
+    pub(crate) fn sync_ime_caret(&mut self, window: &Window, origin: [u32; 2], force: bool) {
+        self.ime.sync_caret(window, origin, force);
     }
 
     pub(crate) fn on_focus_changed(&mut self, window: &Window, focused: bool) {
@@ -362,9 +431,14 @@ impl<'a> WindowServices<'a> {
 
     /// Update the decoration colors from the frame's resolved background.
     pub fn set_chrome_background(&mut self, background: [u8; 3]) {
-        if self.state.chrome_background != Some(background) {
-            self.state.chrome_background = Some(background);
-            chrome::update(self.window, self.state.titlebar, background);
+        if self.state.chrome.background != Some(background) {
+            self.state.chrome.background = Some(background);
+            chrome::update(
+                self.window,
+                self.state.chrome.titlebar,
+                background,
+                self.state.chrome.transparent,
+            );
         }
     }
 
@@ -410,32 +484,27 @@ impl<'a> WindowServices<'a> {
 
     /// Whether the window currently accepts IME composition.
     pub fn ime_allowed(&self) -> bool {
-        self.state.ime_allowed
+        self.state.ime.allowed
     }
 
     /// Enables or disables IME composition for the window.
     pub fn set_ime_allowed(&mut self, allowed: bool) {
-        if self.state.ime_allowed == allowed {
+        if self.state.ime.allowed == allowed {
             return;
         }
-        self.state.ime_allowed = allowed;
-        self.window.set_ime_allowed(allowed);
-        if allowed {
-            self.state
-                .sync_ime_caret(self.window, self.viewport.content_origin(), true);
-        } else {
-            self.state.ime_caret_applied = None;
-        }
+        self.state.ime.allowed = allowed;
+        self.state
+            .sync_ime_allowed(self.window, self.viewport.content_origin());
     }
 
     /// Last reported IME caret rectangle in physical pixels.
     pub fn ime_caret(&self) -> Option<PhysicalRect> {
-        self.state.ime_caret
+        self.state.ime.caret
     }
 
     /// Reports the caret rectangle for IME candidate placement.
     pub fn set_ime_caret(&mut self, rect: PhysicalRect) {
-        self.state.ime_caret = Some(rect);
+        self.state.ime.caret = Some(rect);
         self.state
             .sync_ime_caret(self.window, self.viewport.content_origin(), false);
     }

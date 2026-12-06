@@ -254,15 +254,16 @@ window background composited by the window manager:
   alpha matching the negotiated swapchain alpha mode, and `pixels::read` un-premultiplies
   translucent pixels in linear light so offscreen PNGs carry standard straight sRGB RGBA.
 - **Opaque, linear-correct text and partial redraws**: `FrameScene` sets `scene.background`'s alpha
-  byte to `round(background_opacity * 255)` and applies that alpha only to non-reversed cells whose
-  resolved background matches `frame_bg` (leaving distinct cell backgrounds, cards, modals, status
-  bars, and selections opaque). In `paint`, damaged regions first clear/fill `scene.background`
-  with `BlendState::REPLACE` (preventing alpha accumulation across partial redraws), surface `0`
-  skips redundant `scene.background` fills, and non-layered upper surfaces (`opacity >= 1.0`) also
-  use `BlendState::REPLACE` for `scene.background` runs so pixel-scrolling panes replace lower text
-  without double-blending. Glyphs still draw at full alpha `1.0` with coverage linear-corrected
-  against `scene.background`'s RGB (`cells.wgsl::corrected`), keeping strokes opaque and free of
-  dark fringes.
+  byte to `round(background_opacity * 255)` and applies that alpha to non-reversed cells whose
+  resolved background matches `frame_bg` (or to all non-reversed cells when
+  `DesktopOptions::background_opacity_cells` is `true`, leaving reversed cells and foreground text
+  opaque). In `paint`, damaged regions first clear/fill `scene.background` with
+  `BlendState::REPLACE` (preventing alpha accumulation across partial redraws), surface `0` skips
+  redundant `scene.background` fills, and non-layered translucent cell runs matching
+  `scene.background`'s alpha use `BlendState::REPLACE` so translucent cells and pixel-scrolling
+  panes overwrite without double-blending. Glyphs still draw at full alpha `1.0` with coverage
+  linear-corrected against the cell's RGB (`cells.wgsl::corrected`), keeping strokes opaque and free
+  of dark fringes.
 - **Documented limits**: Translucency requires a compositing display server (any Wayland compositor;
   X11 requires a running compositor such as picom/KWin/Mutter — uncomposited X11 renders opaque).
   Compositor background blur is compositor-owned (e.g. Hyprland/KWin rules) rather than driven by

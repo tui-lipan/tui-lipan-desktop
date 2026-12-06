@@ -25,6 +25,8 @@ options:
   --grid <cols>x<rows>       initial grid size in cells (default: 100x32)
   --theme <dark|light>       force dark or light window theme and palette
   --background-opacity <0..1> window background opacity (default: 1.0)
+  --background-opacity-cells  also apply --background-opacity to explicit cell backgrounds
+  --window-padding <H>x<V>   logical-pixel padding around the grid (default: 0x0)
   --capture <path.png>       save a presented frame to a PNG file
   --capture-delay <ms>       settle delay in ms before saving --capture (default: 0)
   --capture-exit             exit cleanly after writing --capture
@@ -98,6 +100,8 @@ struct Cli {
     grid: Option<String>,
     theme: Option<String>,
     background_opacity: Option<String>,
+    background_opacity_cells: bool,
+    window_padding: Option<String>,
     capture: Option<PathBuf>,
     capture_delay_ms: Option<String>,
     capture_exit: bool,
@@ -118,6 +122,7 @@ fn parse_args() -> Result<Cli, String> {
             "--build-all" => cli.mode = Mode::BuildAll,
             "--terminal" => cli.mode = Mode::Terminal,
             "--release" => cli.release = true,
+            "--background-opacity-cells" => cli.background_opacity_cells = true,
             "--capture-exit" => cli.capture_exit = true,
             "--tui-lipan" => {
                 cli.tui_lipan_dir = Some(PathBuf::from(next_value(&mut args, "--tui-lipan")?));
@@ -148,6 +153,11 @@ fn parse_args() -> Result<Cli, String> {
                 }
                 cli.background_opacity = Some(value);
             }
+            "--window-padding" => {
+                let value = next_value(&mut args, "--window-padding")?;
+                parse_padding(&value)?;
+                cli.window_padding = Some(value);
+            }
             "--capture" => {
                 cli.capture = Some(PathBuf::from(next_value(&mut args, "--capture")?));
             }
@@ -176,6 +186,19 @@ fn parse_args() -> Result<Cli, String> {
 fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_padding(value: &str) -> Result<(u16, u16), String> {
+    let (h, v) = value
+        .split_once('x')
+        .ok_or_else(|| format!("invalid --window-padding `{value}` (expected <H>x<V>)"))?;
+    let horizontal = h
+        .parse::<u16>()
+        .map_err(|_| format!("invalid --window-padding `{value}` (expected <H>x<V>)"))?;
+    let vertical = v
+        .parse::<u16>()
+        .map_err(|_| format!("invalid --window-padding `{value}` (expected <H>x<V>)"))?;
+    Ok((horizontal, vertical))
 }
 
 fn workspace_root() -> PathBuf {
@@ -512,6 +535,12 @@ fn run_in_desktop(
     }
     if let Some(opacity) = &cli.background_opacity {
         cmd.env("TUI_LIPAN_GALLERY_BG_OPACITY", opacity);
+    }
+    if cli.background_opacity_cells {
+        cmd.env("TUI_LIPAN_GALLERY_BG_OPACITY_CELLS", "1");
+    }
+    if let Some(padding) = &cli.window_padding {
+        cmd.env("TUI_LIPAN_GALLERY_WINDOW_PADDING", padding);
     }
     if let Some(capture) = &cli.capture {
         let abs = if capture.is_absolute() {
@@ -949,6 +978,21 @@ where
             && let Ok(value) = opacity.parse::<f32>()
         {
             options = options.with_background_opacity(value);
+        }
+        if std::env::var("TUI_LIPAN_GALLERY_BG_OPACITY_CELLS").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        }) {
+            options = options.with_background_opacity_cells(true);
+        }
+        if let Ok(padding) = std::env::var("TUI_LIPAN_GALLERY_WINDOW_PADDING")
+            && let Some((horizontal, vertical)) = padding
+                .split_once('x')
+                .and_then(|(h, v)| Some((h.parse::<u16>().ok()?, v.parse::<u16>().ok()?)))
+        {
+            options = options.with_window_padding(horizontal, vertical);
         }
         if let Some(capture) = tui_lipan_desktop::CaptureOptions::from_env() {
             options = options.with_capture(capture);

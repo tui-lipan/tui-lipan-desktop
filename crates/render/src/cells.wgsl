@@ -200,19 +200,46 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
 
 // A finished surface, drawn with its opacity and optional rounded-rectangle clip.
 @group(1) @binding(0) var layer: texture_2d<f32>;
+@group(2) @binding(0) var layer_coverage: texture_2d<f32>;
+
+@fragment
+fn mark_coverage(in: Fragment) -> @location(0) f32 {
+    return 1.0;
+}
+
+fn layer_mask(position: vec2<f32>, anchor: vec2<i32>, info: vec4<u32>) -> f32 {
+    let radius = bitcast<f32>(info.z);
+    if radius > 0.0 {
+        let origin = vec2<f32>(anchor);
+        let size = vec2<f32>(f32(info.x), f32(info.y));
+        let half_size = size * 0.5;
+        let dist = rounded_box_sdf(position - (origin + half_size), half_size, radius);
+        return clamp(0.5 - dist, 0.0, 1.0);
+    }
+    return 1.0;
+}
 
 @fragment
 fn composite(in: Fragment) -> @location(0) vec4<f32> {
     let texel = textureLoad(layer, vec2<i32>(floor(in.position.xy)), 0);
     let opacity = bitcast<f32>(in.info.w);
-    let radius = bitcast<f32>(in.info.z);
-    var mask = 1.0;
-    if radius > 0.0 {
-        let origin = vec2<f32>(in.anchor);
-        let size = vec2<f32>(f32(in.info.x), f32(in.info.y));
-        let half_size = size * 0.5;
-        let dist = rounded_box_sdf(in.position.xy - (origin + half_size), half_size, radius);
-        mask = clamp(0.5 - dist, 0.0, 1.0);
-    }
-    return texel * (opacity * mask);
+    return texel * (opacity * layer_mask(in.position.xy, in.anchor, in.info));
+}
+
+// Attenuates target pixels under a layered surface on translucent windows before `composite` adds
+// the layer, so covered cells replace target alpha instead of double-blending it.
+@fragment
+fn composite_punch(in: Fragment) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(floor(in.position.xy));
+    let alpha = textureLoad(layer, pixel, 0).a;
+    let replaces = textureLoad(layer_coverage, pixel, 0).r;
+    let opacity = bitcast<f32>(in.info.w);
+    // Pixels without a replacement background use ordinary source-over blending.
+    let coverage = max(replaces, alpha);
+    return vec4(
+        0.0,
+        0.0,
+        0.0,
+        coverage * opacity * layer_mask(in.position.xy, in.anchor, in.info),
+    );
 }
