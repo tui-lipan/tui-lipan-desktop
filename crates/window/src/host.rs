@@ -494,7 +494,8 @@ impl OpenWindow {
                 cursor: None,
             }),
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.translator.modifiers_changed(modifiers.into());
+                self.translator
+                    .modifiers_changed_at(modifiers.into(), Instant::now());
                 None
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -544,6 +545,13 @@ impl OpenWindow {
         if let Some(input) = input {
             self.enqueue(input);
         }
+        if self.services.set_ime_defer_toggle(
+            self.translator.has_active_gesture(),
+            &self.window,
+            self.viewport.content_origin(),
+        ) {
+            self.translator.note_ime_toggled(Instant::now());
+        }
     }
 
     fn sync_viewport_from_window(&mut self) {
@@ -574,6 +582,13 @@ impl OpenWindow {
         self.flush_coalesced();
         let now = Instant::now();
         self.services.finish_activation(&self.window, now);
+        if self.services.set_ime_defer_toggle(
+            self.translator.has_active_gesture(),
+            &self.window,
+            self.viewport.content_origin(),
+        ) {
+            self.translator.note_ime_toggled(now);
+        }
         let due = self.deadline.is_some_and(|deadline| deadline <= now);
         if !self.update_pending && !due && self.input.is_empty() {
             return Ok(PrepareOutcome::KeepOpen);
@@ -597,6 +612,9 @@ impl OpenWindow {
                 ),
             },
         )?;
+        if self.services.take_ime_toggled() {
+            self.translator.note_ime_toggled(Instant::now());
+        }
         self.input.clear();
         self.update_pending = false;
         match schedule {

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use tui_lipan::core::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyLocks, KeyMods, KeyText, MediaKey, ModifierKey,
     ModifierSide, ModifierSides, MouseButton, MouseEvent, MouseKind, PhysicalKey,
@@ -254,6 +256,10 @@ impl MacosOptionAsAlt {
     }
 }
 
+/// Window after toggling native IME during which a compositor keymap reload (e.g. Wayland +
+/// fcitx5) may emit a synthetic `ModifiersChanged(empty)` while a modifier key is still held.
+const IME_MODIFIER_RESET_WINDOW: Duration = Duration::from_millis(150);
+
 #[derive(Default)]
 pub struct InputTranslator {
     macos_option_as_alt: Option<MacosOptionAsAlt>,
@@ -263,6 +269,7 @@ pub struct InputTranslator {
     position: Option<Pointer>,
     // Most recently pressed first when choosing a drag button.
     buttons: Vec<MouseButton>,
+    ime_toggled_at: Option<Instant>,
 }
 
 impl InputTranslator {
@@ -274,22 +281,58 @@ impl InputTranslator {
         }
     }
 
+    /// Whether a mouse button or shortcut modifier is currently held.
+    ///
+    /// Toggling native IME (`zwp_text_input_v3.disable`/`enable`) while a pointer or modifier
+    /// gesture is active causes Wayland input methods (such as fcitx5) to swap keymaps and
+    /// emit a synthetic `wl_keyboard.modifiers(0)` mid-gesture.
+    pub(crate) fn has_active_gesture(&self) -> bool {
+        let state = self.modifiers.state;
+        !self.buttons.is_empty()
+            || state.alt_key()
+            || state.control_key()
+            || state.super_key()
+            || self.held[1].iter().any(|&held| held)
+            || self.held[2].iter().any(|&held| held)
+            || self.held[3].iter().any(|&held| held)
+    }
+
+    pub(crate) fn note_ime_toggled(&mut self, now: Instant) {
+        self.ime_toggled_at = Some(now);
+    }
+
     pub fn modifiers_changed(&mut self, modifiers: ModifiersReport) {
-        self.modifiers = modifiers;
-        let state = modifiers.state;
-        for (index, down) in [
-            state.shift_key(),
-            state.control_key(),
-            state.alt_key(),
-            state.super_key(),
+        self.apply_modifiers(modifiers, false);
+    }
+
+    pub(crate) fn modifiers_changed_at(&mut self, modifiers: ModifiersReport, now: Instant) {
+        let preserve_held = self
+            .ime_toggled_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= IME_MODIFIER_RESET_WINDOW);
+        self.apply_modifiers(modifiers, preserve_held);
+    }
+
+    fn apply_modifiers(&mut self, mut modifiers: ModifiersReport, preserve_held: bool) {
+        let mut state = modifiers.state;
+        for (index, flag) in [
+            ModifiersState::SHIFT,
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
         ]
         .into_iter()
         .enumerate()
         {
-            if !down {
-                self.held[index] = [false; 2];
+            if !state.contains(flag) {
+                if preserve_held && self.held[index].iter().any(|&held| held) {
+                    state.insert(flag);
+                } else {
+                    self.held[index] = [false; 2];
+                }
             }
         }
+        modifiers.state = state;
+        self.modifiers = modifiers;
     }
 
     fn mods(&self) -> KeyMods {
@@ -422,6 +465,7 @@ impl InputTranslator {
 
     pub(crate) fn focus(&mut self, focused: bool) -> Input {
         if !focused {
+            self.ime_toggled_at = None;
             self.modifiers_changed(ModifiersReport::default());
             self.buttons.clear();
         }
@@ -1089,6 +1133,61 @@ mod tests {
                 position: Pointer { x: 60.0, y: 120.0 },
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn ime_toggle_modifier_reset_preserves_physically_held_alt_until_release() {
+        let mut input = InputTranslator::default();
+        let alt_report = |state| KeyReport {
+            physical_key: WinitPhysical::Code(WinitCode::AltLeft),
+            logical_key: Key::Named(NamedKey::Alt),
+            text: None,
+            location: KeyLocation::Left,
+            state,
+            repeat: false,
+            key_without_modifiers: Key::Named(NamedKey::Alt),
+        };
+        assert!(!input.has_active_gesture());
+
+        input.key(&alt_report(ElementState::Pressed));
+        input.modifiers_changed(ModifiersState::ALT.into());
+        assert!(input.has_active_gesture());
+
+        let toggled_at = Instant::now();
+        input.note_ime_toggled(toggled_at);
+        // Simulate Hyprland/fcitx5 emitting a synthetic `modifiers(0)` after keymap swap while
+        // AltLeft is still physically held down.
+        input.modifiers_changed_at(
+            ModifiersState::empty().into(),
+            toggled_at + Duration::from_millis(15),
+        );
+        input.motion(Pointer { x: 20.0, y: 20.0 });
+        assert!(matches!(
+            input.button(WinitButton::Left, ElementState::Pressed),
+            Some(Input::Pointer {
+                kind: MouseKind::Down(MouseButton::Left),
+                mods,
+                ..
+            }) if mods.alt
+        ));
+        assert!(input.has_active_gesture());
+
+        input.button(WinitButton::Left, ElementState::Released);
+        // Releasing AltLeft actually clears it even inside the IME guard window.
+        input.key(&alt_report(ElementState::Released));
+        input.modifiers_changed_at(
+            ModifiersState::empty().into(),
+            toggled_at + Duration::from_millis(40),
+        );
+        assert!(!input.has_active_gesture());
+        assert!(matches!(
+            input.button(WinitButton::Left, ElementState::Pressed),
+            Some(Input::Pointer {
+                kind: MouseKind::Down(MouseButton::Left),
+                mods,
+                ..
+            }) if !mods.alt
         ));
     }
 }
