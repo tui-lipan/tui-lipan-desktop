@@ -3,15 +3,13 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cosmic_text::fontdb::Database;
 use cosmic_text::harfrust::{Feature, Tag, UnicodeBuffer};
 use lru::LruCache;
 
 use crate::config::{FontConfig, FontError, IconSpan, Ligatures};
-use crate::discovery::{SystemFonts, system_database};
+use crate::discovery::{SystemFontSnapshot, SystemFonts, system_database};
 use crate::face::ShapedGlyph;
 use crate::fit::symbol_rule;
 use crate::geometry::{CellMetrics, PixelOffset, ScaleFactor};
@@ -32,7 +30,7 @@ const RUN_CACHE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 pub struct Fonts {
     config: FontConfig,
     library: Library,
-    discovery_snapshot: Option<Arc<Database>>,
+    discovery_snapshot: Option<SystemFontSnapshot>,
     primary: FaceId,
     target: Target,
     epoch: u64,
@@ -78,16 +76,22 @@ impl Fonts {
         scale: ScaleFactor,
         system_fonts: &SystemFonts,
     ) -> Result<Self, FontError> {
-        let snapshot = system_fonts.snapshot();
-        let library = Library::system(&config, (*snapshot).clone());
-        Self::with_library(config, scale, library, Some(snapshot))
+        Self::with_system_font_snapshot(config, scale, &system_fonts.snapshot())
+    }
+
+    /// Set up fonts from a previously captured system font catalog.
+    pub fn with_system_font_snapshot(
+        config: FontConfig,
+        scale: ScaleFactor,
+        snapshot: &SystemFontSnapshot,
+    ) -> Result<Self, FontError> {
+        let library = Library::system(&config, (*snapshot.0).clone());
+        Self::with_library(config, scale, library, Some(snapshot.clone()))
     }
 
     /// Whether this renderer uses the current discovery snapshot.
     pub fn uses_system_fonts(&self, system_fonts: &SystemFonts) -> bool {
-        self.discovery_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &system_fonts.snapshot()))
+        self.discovery_snapshot.as_ref() == Some(&system_fonts.snapshot())
     }
 
     /// Sets up fonts from font files in memory, and no others, so the result is the same on every
@@ -105,7 +109,7 @@ impl Fonts {
         config: FontConfig,
         scale: ScaleFactor,
         mut library: Library,
-        discovery_snapshot: Option<Arc<Database>>,
+        discovery_snapshot: Option<SystemFontSnapshot>,
     ) -> Result<Self, FontError> {
         let primary = library.primary()?;
         let target = target(&config, scale, &mut library, primary)?;

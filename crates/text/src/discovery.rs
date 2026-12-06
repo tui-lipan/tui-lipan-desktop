@@ -10,6 +10,20 @@ use cosmic_text::fontdb::Database;
 #[derive(Clone, Debug)]
 pub struct SystemFonts(Arc<RwLock<Arc<Database>>>);
 
+/// An immutable view of the installed fonts at one point in time.
+///
+/// Snapshots compare equal when they come from the same discovery pass.
+#[derive(Clone, Debug)]
+pub struct SystemFontSnapshot(pub(crate) Arc<Database>);
+
+impl PartialEq for SystemFontSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SystemFontSnapshot {}
+
 impl SystemFonts {
     /// Discover installed fonts.
     pub fn discover() -> Self {
@@ -31,13 +45,14 @@ impl SystemFonts {
         families
     }
 
-    pub(crate) fn snapshot(&self) -> Arc<Database> {
-        Arc::clone(
+    /// Capture the current discovery so it remains available after a subsequent refresh.
+    pub fn snapshot(&self) -> SystemFontSnapshot {
+        SystemFontSnapshot(Arc::clone(
             &self
                 .0
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        ))
     }
 }
 
@@ -131,22 +146,28 @@ mod tests {
 
     #[test]
     fn newly_discovered_monospace_family_can_be_rendered() -> Result<(), crate::FontError> {
-        let catalog = SystemFonts(Arc::new(RwLock::new(Arc::new(Database::new()))));
+        let mut initial = Database::new();
+        initial.load_font_data(include_bytes!("../tests/fonts/NotoSansCJK.otf").to_vec());
+        let catalog = SystemFonts(Arc::new(RwLock::new(Arc::new(initial.clone()))));
         let renderer_catalog = catalog.clone();
+        let startup_snapshot = catalog.snapshot();
         let config = FontConfig {
-            families: vec!["JetBrains Mono".into()],
+            families: vec!["Noto Sans CJK JP".into(), "JetBrains Mono".into()],
             ..FontConfig::default()
         };
-        let mut discovered = Database::new();
+        let mut discovered = initial;
         discovered
             .load_font_data(include_bytes!("../tests/fonts/JetBrainsMono-Regular.ttf").to_vec());
         discovered.load_font_data(include_bytes!("../tests/fonts/Icons.ttf").to_vec());
 
         let offered = catalog.refresh(discovered);
-        let fonts = Fonts::with_system_fonts(config, ScaleFactor(1.0), &renderer_catalog)?;
+        let fresh = Fonts::with_system_fonts(config.clone(), ScaleFactor(1.0), &renderer_catalog)?;
+        let original =
+            Fonts::with_system_font_snapshot(config, ScaleFactor(1.5), &startup_snapshot)?;
 
         assert_eq!(offered, ["JetBrains Mono"]);
-        assert!(fonts.missing_families().is_empty());
+        assert!(fresh.missing_families().is_empty());
+        assert_eq!(original.missing_families(), ["JetBrains Mono"]);
         Ok(())
     }
 }
