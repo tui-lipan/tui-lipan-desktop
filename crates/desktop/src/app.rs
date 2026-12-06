@@ -465,6 +465,7 @@ where
         options,
         background_opacity,
         system_color_scheme: None,
+        text_scale: 1.0,
         capture_done: false,
         capture_deadline: None,
         capture_exit_pending: false,
@@ -1009,7 +1010,7 @@ struct WindowEntry {
     bridge: ServiceBridge,
     font: WindowFonts,
     scene: FrameScene,
-    scale: ScaleFactor,
+    font_scale: ScaleFactor,
     grid: [u16; 2],
     cell_pixels: [u32; 2],
     initial_logical_size: [f64; 2],
@@ -1094,6 +1095,7 @@ struct DesktopApp {
     options: DesktopOptions,
     background_opacity: f32,
     system_color_scheme: Option<ColorScheme>,
+    text_scale: f64,
     capture_done: bool,
     capture_deadline: Option<Instant>,
     capture_exit_pending: bool,
@@ -1105,6 +1107,26 @@ impl DesktopApp {
         self.options.theme.or(self.system_color_scheme)
     }
 
+    fn effective_font_scale(&self, display_scale: f64) -> ScaleFactor {
+        ScaleFactor(display_scale * self.text_scale)
+    }
+
+    fn set_text_scale(&mut self, scale: f64) -> bool {
+        if !scale.is_finite() || scale <= 0.0 || self.text_scale.to_bits() == scale.to_bits() {
+            return false;
+        }
+        self.text_scale = scale;
+        true
+    }
+
+    fn apply_text_scale_inputs(&mut self, input: &[Input]) {
+        for event in input {
+            if let Input::TextScaleChanged(scale) = *event {
+                self.set_text_scale(scale);
+            }
+        }
+    }
+
     fn execute_window_ops(
         &mut self,
         ops: Vec<WindowOp>,
@@ -1113,7 +1135,11 @@ impl DesktopApp {
         for op in ops {
             match op {
                 WindowOp::Open { request, reply } => {
-                    let cell = self.fonts.get_mut(ScaleFactor(1.0))?.metrics().cell;
+                    let cell = self
+                        .fonts
+                        .get_mut(self.effective_font_scale(1.0))?
+                        .metrics()
+                        .cell;
                     let size_spec = match request.size {
                         Some(WindowSizeHint::Cells { columns, rows }) => {
                             WindowSize::Cells { columns, rows }
@@ -1166,7 +1192,7 @@ impl DesktopApp {
         if requests.is_empty() {
             return Ok(false);
         }
-        let scale = entry.scale;
+        let scale = entry.font_scale;
         let shared = self.fonts.get_mut(scale)?;
         let default = &self.options.font;
         let mut changed = false;
@@ -1206,18 +1232,18 @@ impl DesktopApp {
         viewport: Viewport,
         window: &mut WindowServices<'_>,
     ) -> Result<(), DesktopError> {
-        let scale = ScaleFactor(viewport.scale);
+        let font_scale = self.effective_font_scale(viewport.scale);
         let Some(entry) = self.windows.get_mut(&id) else {
             return Ok(());
         };
-        let scale_changed = entry.scale != scale;
-        let fonts = match entry.font.at_scale(scale, scale_changed)? {
+        let scale_changed = entry.font_scale != font_scale;
+        let fonts = match entry.font.at_scale(font_scale, scale_changed)? {
             Some(fonts) => fonts,
-            None => self.fonts.get_mut(scale)?,
+            None => self.fonts.get_mut(font_scale)?,
         };
         let cell = fonts.metrics().cell;
         if scale_changed {
-            entry.scale = scale;
+            entry.font_scale = font_scale;
             entry.scene.invalidate();
             entry.hosted.request_redraw();
         }
@@ -1453,8 +1479,8 @@ impl WindowApp for DesktopApp {
             self.system_color_scheme = Some(scheme);
         }
 
-        let scale = ScaleFactor(viewport.scale);
-        let cell = self.fonts.get_mut(scale)?.metrics().cell;
+        let font_scale = self.effective_font_scale(viewport.scale);
+        let cell = self.fonts.get_mut(font_scale)?.metrics().cell;
         let effective_scheme = self.effective_color_scheme();
         let palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(palette);
@@ -1519,7 +1545,7 @@ impl WindowApp for DesktopApp {
             bridge,
             font: WindowFonts::default(),
             scene,
-            scale,
+            font_scale,
             grid,
             cell_pixels,
             initial_logical_size: mounted.initial_logical_size,
@@ -1531,7 +1557,12 @@ impl WindowApp for DesktopApp {
             pending_key_at: None,
             is_primary: mounted.is_primary,
         };
-        entry.maybe_request_initial_cell_size(viewport, cell, scale != ScaleFactor(1.0), window);
+        entry.maybe_request_initial_cell_size(
+            viewport,
+            cell,
+            font_scale != ScaleFactor(1.0),
+            window,
+        );
         self.windows.insert(id, entry);
 
         if let Some(reply) = mounted.reply {
@@ -1580,6 +1611,7 @@ impl WindowApp for DesktopApp {
         if self.capture_exit_pending {
             return Ok(Schedule::Exit);
         }
+        self.apply_text_scale_inputs(update.input);
         self.sync_viewport(id, update.viewport, &mut update.window)?;
 
         let mut color_scheme_update = None;
@@ -1682,8 +1714,8 @@ impl WindowApp for DesktopApp {
             }
         }
 
-        let scale = match self.windows.get(&id) {
-            Some(entry) => entry.scale,
+        let font_scale = match self.windows.get(&id) {
+            Some(entry) => entry.font_scale,
             None => return Ok(DrawStatus::Complete),
         };
         let size = PixelSize {
@@ -1696,9 +1728,9 @@ impl WindowApp for DesktopApp {
             let Some(entry) = self.windows.get_mut(&id) else {
                 return Ok(DrawStatus::Complete);
             };
-            let fonts = match entry.font.at_scale(scale, false)? {
+            let fonts = match entry.font.at_scale(font_scale, false)? {
                 Some(fonts) => fonts,
-                None => self.fonts.get_mut(scale)?,
+                None => self.fonts.get_mut(font_scale)?,
             };
             let bridge = &entry.bridge;
             let cell_pixels = entry.cell_pixels;
@@ -2026,6 +2058,67 @@ mod tests {
             insets: [24, 18, 24, 18],
         };
         assert_eq!(grid_for_pixels(viewport.content_size(), [9, 20]), [80, 24]);
+    }
+
+    #[test]
+    fn effective_font_scale_follows_portal_text_scale_and_ignores_invalid() {
+        let options = DesktopOptions::default();
+        let mut app = DesktopApp {
+            initial_mount: None,
+            pending_mounts: HashMap::new(),
+            windows: HashMap::new(),
+            live_windows: Rc::new(RefCell::new(HashSet::new())),
+            fonts: FontPool::new(options.font.clone(), options.strict_fonts),
+            shared_gpu: SharedGpuState::default(),
+            gpu_warmup: Warmup::start(),
+            options,
+            background_opacity: 1.0,
+            system_color_scheme: None,
+            text_scale: 1.0,
+            capture_done: false,
+            capture_deadline: None,
+            capture_exit_pending: false,
+            metrics: MetricsLog::new(None, Instant::now()),
+        };
+
+        assert_eq!(app.effective_font_scale(1.0), ScaleFactor(1.0));
+        assert_eq!(app.effective_font_scale(1.5), ScaleFactor(1.5));
+
+        app.apply_text_scale_inputs(&[window::Input::TextScaleChanged(1.1818)]);
+        assert!((app.effective_font_scale(1.0).0 - 1.1818).abs() < 1e-12);
+        assert!((app.effective_font_scale(1.5).0 - (1.5 * 1.1818)).abs() < 1e-12);
+
+        // Non-finite and non-positive values do not override the current text scale.
+        app.apply_text_scale_inputs(&[
+            window::Input::TextScaleChanged(0.0),
+            window::Input::TextScaleChanged(-1.0),
+            window::Input::TextScaleChanged(f64::NAN),
+            window::Input::TextScaleChanged(f64::INFINITY),
+        ]);
+        assert!((app.effective_font_scale(1.0).0 - 1.1818).abs() < 1e-12);
+
+        // TextScaleChanged is handled at the frontend level and emits no HostEvent.
+        let mut adapter = InputAdapter::default();
+        let mut out = Vec::new();
+        adapter.translate(
+            &window::Input::TextScaleChanged(1.1818),
+            [10, 20],
+            [80, 24],
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        // Fonts scaled by effective_font_scale grow cell metrics relative to 1.0.
+        let base_cell = test_fonts().metrics().cell;
+        let scaled_fonts = Fonts::with_font_data(
+            FontConfig::default(),
+            app.effective_font_scale(1.0),
+            [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
+        )
+        .expect("embedded scaled font");
+        let scaled_cell = scaled_fonts.metrics().cell;
+        assert!(scaled_cell.width > base_cell.width);
+        assert!(scaled_cell.height > base_cell.height);
     }
 
     #[test]

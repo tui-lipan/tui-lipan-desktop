@@ -295,6 +295,7 @@ struct SharedServices {
     notifications: NotificationService,
     color_scheme_watcher: ColorSchemeWatcher,
     system_color_scheme: Option<ColorScheme>,
+    portal_text_scale: f64,
 }
 
 impl SharedServices {
@@ -305,6 +306,7 @@ impl SharedServices {
             notifications: NotificationService::new(app_name, waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
             system_color_scheme: None,
+            portal_text_scale: 1.0,
         }
     }
 }
@@ -657,13 +659,23 @@ impl<A: WindowApp> Host<A> {
     }
 
     fn drain_shared_async_updates(&mut self) {
-        if let Some(update) = self.shared.color_scheme_watcher.poll_latest() {
+        let portal = self.shared.color_scheme_watcher.poll_updates();
+        if let Some(update) = portal.color_scheme {
             self.shared.system_color_scheme = update.0;
             for window in self.windows.values_mut() {
                 if window.services.set_system_color_scheme(update.0) {
                     window.enqueue(Input::ColorSchemeChanged(update.0));
                     window.update_pending = true;
                 }
+            }
+        }
+        if let Some(scale) = portal.text_scale
+            && self.shared.portal_text_scale.to_bits() != scale.to_bits()
+        {
+            self.shared.portal_text_scale = scale;
+            for window in self.windows.values_mut() {
+                window.enqueue(Input::TextScaleChanged(scale));
+                window.update_pending = true;
             }
         }
         let clipboard = self.shared.clipboard.drain_events();
@@ -748,6 +760,9 @@ impl<A: WindowApp> Host<A> {
             self.shared.system_color_scheme,
             event_loop.owned_display_handle(),
         );
+        if self.shared.portal_text_scale.to_bits() != 1.0_f64.to_bits() {
+            open.enqueue(Input::TextScaleChanged(self.shared.portal_text_scale));
+        }
         let waker = self.waker.for_window(id);
         let mut services = open.services(&self.shared, &mut self.commands);
         self.app

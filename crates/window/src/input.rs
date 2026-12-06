@@ -223,6 +223,7 @@ pub enum Input {
     },
     Focused(bool),
     ColorSchemeChanged(Option<ColorScheme>),
+    TextScaleChanged(f64),
     Clipboard(ClipboardEvent),
     DragDrop(DragDrop),
     UrlOpened(UrlEvent),
