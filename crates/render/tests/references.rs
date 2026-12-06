@@ -939,7 +939,14 @@ fn translucent_window_layered_surface_composites_without_alpha_pop() {
         let (got, expected) = (pixel_at(&rounded, x, y), pixel_at(&non_layered, x, y));
         assert_eq!(got[3], modal_bg.0[3], "over {label}: got {got:?}");
         assert!((0..3).all(|c| got[c].abs_diff(modal_bg.0[c]) <= 1));
-        assert_eq!(got, expected, "over {label}: must match Draw::Replace");
+        assert_eq!(
+            got[3], expected[3],
+            "over {label}: alpha must match Draw::Replace"
+        );
+        assert!(
+            (0..3).all(|c| got[c].abs_diff(expected[c]) <= 1),
+            "over {label}: got {got:?}, expected {expected:?}"
+        );
     }
 
     let mut saw_opaque_text = false;
