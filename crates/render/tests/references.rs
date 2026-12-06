@@ -857,3 +857,109 @@ fn rounded_clip_and_soft_shadow_match_full_redraw_across_partial_motion() {
         "editing a lower cell inside the shadow halo must re-blend the shadow identically"
     );
 }
+
+fn pixel_at(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
+    let w = usize::try_from(pixels.size.width).unwrap_or(0);
+    let at = (usize::try_from(y).unwrap_or(0) * w + usize::try_from(x).unwrap_or(0)) * 4;
+    [
+        pixels.rgba[at],
+        pixels.rgba[at + 1],
+        pixels.rgba[at + 2],
+        pixels.rgba[at + 3],
+    ]
+}
+
+/// On a translucent window, compositing a layered overlay (opacity < 1.0 or rounded corners)
+/// preserves window alpha without double-blending, blocks opaque elements beneath covered cells at
+/// full opacity (matching non-layered `Draw::Replace`), keeps text opaque, and leaves pixels
+/// outside rounded corners untouched.
+#[test]
+fn translucent_window_layered_surface_composites_without_alpha_pop() {
+    let mut fonts = fonts(1.0);
+    let base_bg = Rgba([24, 28, 40, 179]);
+    let border = Rgba([220, 40, 40, 255]);
+    let modal_bg = Rgba([44, 56, 84, 179]);
+    let mut scene = scene(&fonts, 20, 8, base_bg);
+    let base_rows = (0..8)
+        .map(|_| {
+            Line::default()
+                .background(0..8, base_bg)
+                .background(8..10, border)
+                .background(10..20, base_bg)
+        })
+        .collect();
+    add(&mut scene, 1, (0.0, 0.0), 20, base_rows);
+
+    let (cw, ch) = (scene.metrics.cell.width, scene.metrics.cell.height);
+    let as_f32 = |v: u32| f32::from(u16::try_from(v).expect("small test pixel"));
+    let (modal_x, modal_y, modal_cols, modal_rows) = (4 * cw, 2 * ch, 12u16, 4u32);
+    let (modal_right, modal_bottom) = (
+        modal_x + u32::from(modal_cols) * cw,
+        modal_y + modal_rows * ch,
+    );
+    let overlay_lines = (0..modal_rows)
+        .map(|row| {
+            let line = Line::default().background(0..modal_cols, modal_bg);
+            if row == 2 {
+                line.text(&mut fonts, 1, 1, FaceStyle::Bold, "MMM", rgb(0x00ff_ffff))
+            } else {
+                line
+            }
+        })
+        .collect();
+    add(
+        &mut scene,
+        2,
+        (as_f32(modal_x), as_f32(modal_y)),
+        modal_cols,
+        overlay_lines,
+    );
+
+    let over_base = (6 * cw + cw / 2, 3 * ch + ch / 2);
+    let over_border = (9 * cw + cw / 2, 3 * ch + ch / 2);
+
+    // 1. Mid-fade (opacity = 0.5): alpha over translucent base stays ~179 (never double-blended).
+    scene.surfaces[1].opacity = 0.5;
+    let faded = draw(&mut renderer(), &mut fonts, &scene);
+    let faded_px = pixel_at(&faded, over_base.0, over_base.1);
+    assert!(faded_px[3].abs_diff(179) <= 1, "got {faded_px:?}");
+    assert!(
+        faded_px[2] > base_bg.0[2] && faded_px[2] < modal_bg.0[2],
+        "got {faded_px:?}"
+    );
+
+    // 2. Full opacity with rounded corners (layered) vs non-layered Draw::Replace.
+    scene.surfaces[1].opacity = 1.0;
+    scene.surfaces[1].corner_radius = 4.0;
+    let rounded = draw(&mut renderer(), &mut fonts, &scene);
+    scene.surfaces[1].corner_radius = 0.0;
+    let non_layered = draw(&mut renderer(), &mut fonts, &scene);
+
+    for (label, (x, y)) in [("base", over_base), ("red border", over_border)] {
+        let (got, expected) = (pixel_at(&rounded, x, y), pixel_at(&non_layered, x, y));
+        assert_eq!(got[3], modal_bg.0[3], "over {label}: got {got:?}");
+        assert!((0..3).all(|c| got[c].abs_diff(modal_bg.0[c]) <= 1));
+        assert_eq!(got, expected, "over {label}: must match Draw::Replace");
+    }
+
+    let mut saw_opaque_text = false;
+    for y in (modal_y + 6)..(modal_bottom - 6) {
+        for x in (modal_x + 6)..(modal_right - 6) {
+            let (got, expected) = (pixel_at(&rounded, x, y), pixel_at(&non_layered, x, y));
+            saw_opaque_text |= got[3] == 255;
+            assert!(got[3].abs_diff(expected[3]) <= 1, "({x}, {y})");
+            assert!((0..3).all(|c| got[c].abs_diff(expected[c]) <= TOLERANCE));
+        }
+    }
+    assert!(saw_opaque_text, "overlay text must remain opaque");
+
+    // 3. Outside the rounded corners (mask == 0): underlying base pixels stay untouched.
+    for (x, y) in [
+        (modal_x, modal_y),
+        (modal_right - 1, modal_y),
+        (modal_x, modal_bottom - 1),
+        (modal_right - 1, modal_bottom - 1),
+    ] {
+        assert_eq!(pixel_at(&rounded, x, y), base_bg.0, "corner ({x}, {y})");
+    }
+}

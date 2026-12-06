@@ -339,6 +339,8 @@ struct Pipelines {
     replace_target: wgpu::RenderPipeline,
     layer: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
+    composite_punch: wgpu::RenderPipeline,
+    composite_add: wgpu::RenderPipeline,
     image_target: wgpu::RenderPipeline,
     image_layer: wgpu::RenderPipeline,
 }
@@ -357,6 +359,10 @@ pub(crate) enum Draw {
     /// Overwrites target pixels without alpha blending (used for translucent window backgrounds).
     Replace,
     Composite,
+    /// Attenuates target pixels before [`Draw::CompositeAdd`] on translucent windows.
+    CompositePunch,
+    /// Adds a premultiplied layered surface onto a punched translucent target.
+    CompositeAdd,
     /// Image quads, which are counted apart from the others.
     Image(ImageId),
 }
@@ -599,6 +605,16 @@ impl Gpu {
                         commands.set_bind_group(1, &layer.bindings, &[]);
                         commands.set_vertex_buffer(0, self.quads.slice(..));
                     }
+                    (Draw::CompositePunch, Some(layer)) => {
+                        commands.set_pipeline(&self.pipelines.composite_punch);
+                        commands.set_bind_group(1, &layer.bindings, &[]);
+                        commands.set_vertex_buffer(0, self.quads.slice(..));
+                    }
+                    (Draw::CompositeAdd, Some(layer)) => {
+                        commands.set_pipeline(&self.pipelines.composite_add);
+                        commands.set_bind_group(1, &layer.bindings, &[]);
+                        commands.set_vertex_buffer(0, self.quads.slice(..));
+                    }
                     (Draw::Image(image), _) => {
                         let Some(texture) = self.textures.get(target_id, *image) else {
                             continue;
@@ -608,7 +624,9 @@ impl Gpu {
                         commands.set_bind_group(2, &self.recolors.bindings, &[]);
                         commands.set_vertex_buffer(0, self.image_quads.slice(..));
                     }
-                    (Draw::Composite, None) => continue,
+                    (Draw::Composite | Draw::CompositePunch | Draw::CompositeAdd, None) => {
+                        continue;
+                    }
                 }
                 commands.draw(0..4, range.clone());
             }
@@ -671,6 +689,30 @@ fn build_quad_pipeline(
         cache: None,
     })
 }
+
+const COMPOSITE_PUNCH_BLEND: wgpu::BlendState = {
+    let component = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState {
+        color: component,
+        alpha: component,
+    }
+};
+
+const COMPOSITE_ADD_BLEND: wgpu::BlendState = {
+    let component = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState {
+        color: component,
+        alpha: component,
+    }
+};
 
 impl Pipelines {
     fn new(device: &wgpu::Device, recolors: &wgpu::BindGroupLayout) -> Self {
@@ -737,6 +779,22 @@ impl Pipelines {
                 "composite",
                 TARGET_FORMAT,
                 premul,
+            ),
+            composite_punch: build(
+                &module,
+                &cells,
+                &composite_layout,
+                "composite_punch",
+                TARGET_FORMAT,
+                COMPOSITE_PUNCH_BLEND,
+            ),
+            composite_add: build(
+                &module,
+                &cells,
+                &composite_layout,
+                "composite",
+                TARGET_FORMAT,
+                COMPOSITE_ADD_BLEND,
             ),
             image_target: build(
                 &image_module,

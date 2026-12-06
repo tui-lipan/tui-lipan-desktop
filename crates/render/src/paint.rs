@@ -313,23 +313,43 @@ impl<'a> Painter<'a> {
             }
         }
         if layered {
-            self.switch(new_pass(Into::Target, false));
-            let surface_box = layout::surface_box(surface, &self.scene.metrics);
-            let corner_radius = layout::corner_radius(surface);
-            for area in areas {
-                let area = area.intersect(bounds);
-                if !area.is_empty() {
-                    let quad = Quad {
-                        area,
-                        color: Rgba([0; 4]),
-                        paint: Paint::Layer {
-                            opacity,
-                            bounds: surface_box,
-                            corner_radius,
-                        },
-                    };
-                    self.push(Draw::Composite, &quad);
-                }
+            self.composite_layer(surface, bounds, opacity, areas);
+        }
+    }
+
+    fn composite_layer(&mut self, surface: &Surface, bounds: Area, opacity: f32, areas: &[Area]) {
+        self.switch(new_pass(Into::Target, false));
+        let surface_box = layout::surface_box(surface, &self.scene.metrics);
+        let corner_radius = layout::corner_radius(surface);
+        let translucent = self.scene.background.0[3] < u8::MAX;
+        let color = if translucent {
+            self.scene.background
+        } else {
+            Rgba([0; 4])
+        };
+        let start = u32::try_from(self.batch.quads.len() as u64 / STRIDE).unwrap_or(u32::MAX);
+        for area in areas {
+            let area = area.intersect(bounds);
+            if !area.is_empty() {
+                let quad = Quad {
+                    area,
+                    color,
+                    paint: Paint::Layer {
+                        opacity,
+                        bounds: surface_box,
+                        corner_radius,
+                    },
+                };
+                quad.encode(&mut self.batch.quads);
+            }
+        }
+        let end = u32::try_from(self.batch.quads.len() as u64 / STRIDE).unwrap_or(u32::MAX);
+        if start < end {
+            if translucent {
+                self.pass.draws.push((Draw::CompositePunch, start..end));
+                self.pass.draws.push((Draw::CompositeAdd, start..end));
+            } else {
+                self.pass.draws.push((Draw::Composite, start..end));
             }
         }
     }
