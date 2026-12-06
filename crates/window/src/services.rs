@@ -6,17 +6,17 @@ use std::time::Instant;
 use thiserror::Error;
 use tui_lipan::PointerShape;
 use tui_lipan::automation::SemanticTree;
-use tui_lipan::host::{ActivationOutcome, ActivationToken, HostWindowId, Reply};
+use tui_lipan::host::{ActivationOutcome, ActivationToken, HostWindowId, Reply, WindowFullscreen};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::OwnedDisplayHandle;
-use winit::window::{CursorIcon, Theme, UserAttentionType, Window};
+use winit::window::{CursorIcon, Fullscreen, Theme, UserAttentionType, Window};
 
 use crate::accessibility::AccessibilityAdapter;
 use crate::activation::Activation;
 use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::drag_drop::{DragDropSupport, detect_support};
-use crate::host::{Viewport, WindowOptions};
+use crate::host::{Viewport, WindowOptions, combine_insets};
 use crate::notification::NotificationService;
 use crate::url::UrlOpener;
 
@@ -197,9 +197,11 @@ pub(crate) struct WindowServiceState {
     color_scheme: Option<ColorScheme>,
     theme_override: Option<ColorScheme>,
     chrome: ChromeState,
+    window_padding: [u16; 2],
 }
 
 impl WindowServiceState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         title: String,
         theme_override: Option<ColorScheme>,
@@ -208,6 +210,7 @@ impl WindowServiceState {
         display: OwnedDisplayHandle,
         titlebar: MacosTitlebar,
         transparent: bool,
+        window_padding: [u16; 2],
     ) -> Self {
         Self {
             title,
@@ -224,7 +227,12 @@ impl WindowServiceState {
                 transparent,
                 background: None,
             },
+            window_padding,
         }
+    }
+
+    pub(crate) fn window_padding(&self) -> [u16; 2] {
+        self.window_padding
     }
 
     pub(crate) fn sync_ime_allowed(&mut self, window: &Window, origin: [u32; 2]) -> bool {
@@ -440,6 +448,54 @@ impl<'a> WindowServices<'a> {
                 self.state.chrome.transparent,
             );
         }
+    }
+
+    /// Update whether this window requests compositor transparency and re-apply chrome tinting.
+    pub fn set_transparent(&mut self, transparent: bool) {
+        if self.state.chrome.transparent != transparent {
+            self.state.chrome.transparent = transparent;
+            self.window.set_transparent(transparent);
+            if let Some(background) = self.state.chrome.background {
+                chrome::update(
+                    self.window,
+                    self.state.chrome.titlebar,
+                    background,
+                    transparent,
+                );
+            }
+        }
+    }
+
+    /// Update logical-pixel padding `[horizontal, vertical]` around the content grid and return
+    /// the updated viewport.
+    pub fn set_window_padding(&mut self, padding: [u16; 2]) -> Viewport {
+        if self.state.window_padding != padding {
+            self.state.window_padding = padding;
+            self.viewport.insets = combine_insets(
+                chrome::insets(self.window, self.state.chrome.titlebar, self.viewport.scale),
+                padding,
+                self.viewport.scale,
+            );
+            self.state
+                .sync_ime_caret(self.window, self.viewport.content_origin(), true);
+        }
+        self.viewport
+    }
+
+    /// Update this window's fullscreen state.
+    pub fn set_fullscreen(&mut self, fullscreen: WindowFullscreen) {
+        let target = match fullscreen {
+            WindowFullscreen::Enter => Some(Fullscreen::Borderless(None)),
+            WindowFullscreen::Exit => None,
+            WindowFullscreen::Toggle => {
+                if self.window.fullscreen().is_some() {
+                    None
+                } else {
+                    Some(Fullscreen::Borderless(None))
+                }
+            }
+        };
+        self.window.set_fullscreen(target);
     }
 
     /// Current window title.

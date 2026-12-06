@@ -25,7 +25,9 @@ logical-pixel padding around the cell grid, filled with the frame background; in
 windows (`with_cells`) expand to include the padding. Use `with_background_opacity` to make the
 default window background translucent, and `with_background_opacity_cells(true)` (or
 `background_opacity_cells`) to apply that opacity to explicit non-default cell backgrounds as well
-while keeping foreground text and reversed cells opaque.
+while keeping foreground text and reversed cells opaque. Apps can also update background opacity,
+window padding, and fullscreen state at runtime through `tui_lipan::host::HostHandle`
+(`set_background_opacity`, `set_window_padding`, `set_fullscreen`).
 
 Use `render_offscreen` / `render_offscreen_with_props` to render a component's first frame to PNG
 bytes without opening a window.

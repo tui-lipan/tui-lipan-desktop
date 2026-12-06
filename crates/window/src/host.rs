@@ -360,7 +360,6 @@ struct OpenWindow {
     window: Arc<Window>,
     viewport: Viewport,
     titlebar: MacosTitlebar,
-    window_padding: [u16; 2],
     services: WindowServiceState,
     accessibility: AccessibilityAdapter,
     drag_drop: DragDropBatcher,
@@ -396,6 +395,7 @@ impl OpenWindow {
             display,
             options.macos_titlebar,
             options.transparent,
+            options.window_padding,
         );
         Self {
             id,
@@ -409,7 +409,6 @@ impl OpenWindow {
                 ),
             },
             titlebar: options.macos_titlebar,
-            window_padding: options.window_padding,
             drag_drop: DragDropBatcher::default(),
             window,
             services,
@@ -568,7 +567,7 @@ impl OpenWindow {
             scale,
             insets: combine_insets(
                 chrome::insets(&self.window, self.titlebar, scale),
-                self.window_padding,
+                self.services.window_padding(),
                 scale,
             ),
         });
@@ -614,6 +613,7 @@ impl OpenWindow {
                 ),
             },
         )?;
+        self.sync_viewport_from_window();
         if self.services.take_ime_toggled() {
             self.translator.note_ime_toggled(Instant::now());
         }
@@ -768,6 +768,7 @@ impl<A: WindowApp> Host<A> {
         self.app
             .window_opened(id, target, &mut services, waker)
             .map_err(WindowError::App)?;
+        open.sync_viewport_from_window();
         self.by_winit_id.insert(winit_id, id);
         self.windows.insert(id, open);
         self.order.push(id);
@@ -1105,7 +1106,7 @@ fn logical_padding_to_physical(logical: u16, scale: f64) -> u32 {
 /// The top inset adds padding below the chrome title bar so native controls (such as macOS traffic
 /// lights) are never overlapped. Left, right, and bottom take the maximum of chrome clearance
 /// (e.g. rounded window corners) and user padding.
-fn combine_insets(chrome: [u32; 4], padding: [u16; 2], scale: f64) -> [u32; 4] {
+pub(crate) fn combine_insets(chrome: [u32; 4], padding: [u16; 2], scale: f64) -> [u32; 4] {
     let pad_x = logical_padding_to_physical(padding[0], scale);
     let pad_y = logical_padding_to_physical(padding[1], scale);
     [
