@@ -33,7 +33,9 @@ use crate::font::{WindowFonts, font_config};
 use crate::input::{InputAdapter, grid_for_pixels, host_resize};
 use crate::palette::Palette;
 use crate::scene::FrameScene;
-use crate::services::{FontRequest, ServiceBridge, WindowOp, to_host_color_scheme};
+use crate::services::{
+    AppearanceRequest, FontRequest, ServiceBridge, WindowOp, to_host_color_scheme,
+};
 
 /// Environment variable read by [`CaptureOptions::from_env`] for the output PNG path.
 pub const CAPTURE_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE";
@@ -1298,6 +1300,55 @@ impl DesktopApp {
         Ok(changed)
     }
 
+    fn apply_appearance_requests(
+        &mut self,
+        id: HostWindowId,
+        window: &mut WindowServices<'_>,
+    ) -> Result<bool, DesktopError> {
+        let Some(entry) = self.windows.get_mut(&id) else {
+            return Ok(false);
+        };
+        let requests = entry.bridge.take_appearance_requests();
+        if requests.is_empty() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        let mut viewport_changed = false;
+        for request in requests {
+            match request {
+                AppearanceRequest::BackgroundOpacity(opacity) => {
+                    let opacity = if opacity.is_finite() {
+                        opacity.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if entry.scene.set_background_opacity(opacity) {
+                        window.set_transparent(opacity < 1.0);
+                        changed = true;
+                    }
+                }
+                AppearanceRequest::WindowPadding(padding) => {
+                    let prev = window.viewport();
+                    let next = window.set_window_padding(padding);
+                    if next != prev {
+                        entry.cell_size_target = None;
+                        viewport_changed = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            entry.scene.invalidate();
+            entry.presentation.set_frame_ready(false);
+            entry.hosted.request_redraw();
+        }
+        if viewport_changed {
+            self.sync_viewport(id, window.viewport(), window)?;
+        }
+        Ok(changed)
+    }
+
     fn sync_viewport(
         &mut self,
         id: HostWindowId,
@@ -1641,6 +1692,7 @@ impl WindowApp for DesktopApp {
         if let Some(reply) = mounted.reply {
             reply.answer(Ok(id));
         }
+        self.apply_appearance_requests(id, window)?;
         self.execute_window_ops(ops, window)?;
         Ok(())
     }
@@ -1747,8 +1799,13 @@ impl WindowApp for DesktopApp {
 
         self.execute_window_ops(ops, &mut update.window)?;
 
-        let wait = if !matches!(wait, Wait::Exit) && self.apply_font_requests(id)? {
-            self.sync_viewport(id, update.viewport, &mut update.window)?;
+        let font_changed = !matches!(wait, Wait::Exit) && self.apply_font_requests(id)?;
+        let appearance_changed = !matches!(wait, Wait::Exit)
+            && self.apply_appearance_requests(id, &mut update.window)?;
+        let wait = if font_changed || appearance_changed {
+            if font_changed {
+                self.sync_viewport(id, update.window.viewport(), &mut update.window)?;
+            }
             let Some(entry) = self.windows.get_mut(&id) else {
                 return Ok(Schedule::Wait);
             };

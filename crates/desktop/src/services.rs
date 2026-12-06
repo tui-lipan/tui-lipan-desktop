@@ -7,7 +7,7 @@ use tui_lipan::host::{
     ActivationOutcome, ActivationToken, ClipboardFormat as HostClipboardFormat,
     ClipboardSelection as HostClipboardSelection, HostServices, HostWindowId,
     Notification as HostNotification, Reply, ServiceError as HostServiceError, ServiceResult,
-    WindowFont, WindowRequest, WindowZoom,
+    WindowFont, WindowFullscreen, WindowRequest, WindowZoom,
 };
 use tui_lipan::style::{
     ColorScheme as HostColorScheme, HostTerminalColors, PointerShape, Rect as CellRect,
@@ -39,12 +39,20 @@ pub(crate) enum FontRequest {
     Zoom(WindowZoom),
 }
 
+/// Live window appearance changes applied before the host's next layout and frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AppearanceRequest {
+    BackgroundOpacity(f32),
+    WindowPadding([u16; 2]),
+}
+
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
 enum WindowAction {
     SetTitle(String),
     Activate(Option<ActivationToken>, Reply<ActivationOutcome>),
     SetPointer(PointerCursor),
     SetCaretArea(Option<CellRect>),
+    SetFullscreen(WindowFullscreen),
     Notify {
         notification: Notification,
         reply: Reply,
@@ -64,6 +72,7 @@ struct BridgeState {
     palette: HostTerminalColors,
     actions: Vec<WindowAction>,
     fonts: Vec<FontRequest>,
+    appearance: Vec<AppearanceRequest>,
     pending_clipboard_reads: HashMap<ClipboardRequestId, Reply<Option<LipanClipboardContent>>>,
     pending_clipboard_writes: HashMap<ClipboardRequestId, Reply>,
     pending_urls: HashMap<UrlOpenId, Reply>,
@@ -92,6 +101,7 @@ impl ServiceBridge {
                 palette: palette.to_host_colors(),
                 actions: Vec::new(),
                 fonts: Vec::new(),
+                appearance: Vec::new(),
                 pending_clipboard_reads: HashMap::new(),
                 pending_clipboard_writes: HashMap::new(),
                 pending_urls: HashMap::new(),
@@ -108,6 +118,10 @@ impl ServiceBridge {
 
     pub(crate) fn take_font_requests(&self) -> Vec<FontRequest> {
         std::mem::take(&mut self.state.borrow_mut().fonts)
+    }
+
+    pub(crate) fn take_appearance_requests(&self) -> Vec<AppearanceRequest> {
+        std::mem::take(&mut self.state.borrow_mut().appearance)
     }
 
     pub(crate) fn set_color_scheme(&self, scheme: Option<ColorScheme>) {
@@ -138,6 +152,9 @@ impl ServiceBridge {
                 }
                 WindowAction::SetCaretArea(None) => {
                     window.set_ime_allowed(false);
+                }
+                WindowAction::SetFullscreen(fullscreen) => {
+                    window.set_fullscreen(fullscreen);
                 }
                 WindowAction::Notify {
                     notification,
@@ -248,6 +265,30 @@ impl HostServices for DesktopHostServices {
 
     fn zoom_window(&mut self, zoom: WindowZoom) -> ServiceResult {
         self.state.borrow_mut().fonts.push(FontRequest::Zoom(zoom));
+        Ok(())
+    }
+
+    fn set_background_opacity(&mut self, opacity: f32) -> ServiceResult {
+        self.state
+            .borrow_mut()
+            .appearance
+            .push(AppearanceRequest::BackgroundOpacity(opacity));
+        Ok(())
+    }
+
+    fn set_window_padding(&mut self, horizontal: u16, vertical: u16) -> ServiceResult {
+        self.state
+            .borrow_mut()
+            .appearance
+            .push(AppearanceRequest::WindowPadding([horizontal, vertical]));
+        Ok(())
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: WindowFullscreen) -> ServiceResult {
+        self.state
+            .borrow_mut()
+            .actions
+            .push(WindowAction::SetFullscreen(fullscreen));
         Ok(())
     }
 
@@ -670,5 +711,31 @@ mod tests {
                 height: 18,
             }
         );
+    }
+
+    #[test]
+    fn host_services_queues_live_window_controls() {
+        let bridge = ServiceBridge::new(
+            None,
+            Rc::new(RefCell::new(HashSet::new())),
+            None,
+            &Palette::dark(),
+        );
+        let mut services = bridge.host_services();
+        services.set_background_opacity(0.75).unwrap();
+        services.set_window_padding(12, 8).unwrap();
+        services.set_fullscreen(WindowFullscreen::Toggle).unwrap();
+
+        assert_eq!(
+            bridge.take_appearance_requests(),
+            vec![
+                AppearanceRequest::BackgroundOpacity(0.75),
+                AppearanceRequest::WindowPadding([12, 8]),
+            ]
+        );
+        assert!(matches!(
+            bridge.state.borrow().actions.as_slice(),
+            [WindowAction::SetFullscreen(WindowFullscreen::Toggle)]
+        ));
     }
 }
