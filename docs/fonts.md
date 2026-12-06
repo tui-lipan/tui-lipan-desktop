@@ -37,3 +37,8 @@ bounds the cell height to half through twice its natural height.
 preserves the window's pixel dimensions and sends the app a resize when the grid or its
 cell dimensions change. Window zoom moves in one-point steps and resets to the configured
 size. Changing the base font also resets zoom in that window.
+
+
+Apps with a font picker can share a catalog with the renderer using
+`DesktopOptions::with_system_fonts`. Call `SystemFonts::refresh_monospace_families` when opening
+the picker, then apply the selection with the window font service.

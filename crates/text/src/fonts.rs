@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cosmic_text::fontdb::Database;
 use cosmic_text::harfrust::{Feature, Tag, UnicodeBuffer};
 use lru::LruCache;
 
 use crate::config::{FontConfig, FontError, IconSpan, Ligatures};
+use crate::discovery::{SystemFonts, system_database};
 use crate::face::ShapedGlyph;
 use crate::fit::symbol_rule;
 use crate::geometry::{CellMetrics, PixelOffset, ScaleFactor};
@@ -29,6 +32,7 @@ const RUN_CACHE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 pub struct Fonts {
     config: FontConfig,
     library: Library,
+    discovery_snapshot: Option<Arc<Database>>,
     primary: FaceId,
     target: Target,
     epoch: u64,
@@ -64,8 +68,26 @@ struct Part {
 impl Fonts {
     /// Sets up the configured fonts, with the ones installed on the system behind them.
     pub fn new(config: FontConfig, scale: ScaleFactor) -> Result<Self, FontError> {
-        let library = Library::system(&config);
-        Self::with_library(config, scale, library)
+        let library = Library::system(&config, system_database());
+        Self::with_library(config, scale, library, None)
+    }
+
+    /// Set up fonts using the system faces discovered by a shared catalog.
+    pub fn with_system_fonts(
+        config: FontConfig,
+        scale: ScaleFactor,
+        system_fonts: &SystemFonts,
+    ) -> Result<Self, FontError> {
+        let snapshot = system_fonts.snapshot();
+        let library = Library::system(&config, (*snapshot).clone());
+        Self::with_library(config, scale, library, Some(snapshot))
+    }
+
+    /// Whether this renderer uses the current discovery snapshot.
+    pub fn uses_system_fonts(&self, system_fonts: &SystemFonts) -> bool {
+        self.discovery_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &system_fonts.snapshot()))
     }
 
     /// Sets up fonts from font files in memory, and no others, so the result is the same on every
@@ -76,13 +98,14 @@ impl Fonts {
         fonts: impl IntoIterator<Item = Vec<u8>>,
     ) -> Result<Self, FontError> {
         let library = Library::given(&config, fonts);
-        Self::with_library(config, scale, library)
+        Self::with_library(config, scale, library, None)
     }
 
     fn with_library(
         config: FontConfig,
         scale: ScaleFactor,
         mut library: Library,
+        discovery_snapshot: Option<Arc<Database>>,
     ) -> Result<Self, FontError> {
         let primary = library.primary()?;
         let target = target(&config, scale, &mut library, primary)?;
@@ -94,6 +117,7 @@ impl Fonts {
         Ok(Self {
             config,
             library,
+            discovery_snapshot,
             primary,
             target,
             epoch: next_epoch(),
@@ -110,7 +134,7 @@ impl Fonts {
     /// Create an independent font configuration using the same discovered faces.
     pub fn reconfigured(&self, config: FontConfig, scale: ScaleFactor) -> Result<Self, FontError> {
         let library = self.library.reconfigured(&config);
-        Self::with_library(config, scale, library)
+        Self::with_library(config, scale, library, self.discovery_snapshot.clone())
     }
 
     /// The current em size in logical pixels.

@@ -1,7 +1,7 @@
 use tui_lipan::host::{WindowFont, WindowZoom};
 use tui_lipan_desktop_text::{
     FontConfig, FontError, FontFeature, FontVariation, Fonts, Hinting, IconSpan, Ligatures,
-    LogicalPx, ScaleFactor,
+    LogicalPx, ScaleFactor, SystemFonts,
 };
 
 const PIXELS_PER_POINT: f32 = 4.0 / 3.0;
@@ -52,15 +52,27 @@ impl WindowFonts {
         config: FontConfig,
         default: &FontConfig,
         shared: &Fonts,
+        system_fonts: &SystemFonts,
         scale: ScaleFactor,
     ) -> Result<(bool, Vec<String>), FontError> {
-        let changed = self.base.as_ref().unwrap_or(default) != &config;
+        let current = self.custom.as_ref().unwrap_or(shared);
+        let config_changed = self.base.as_ref().unwrap_or(default) != &config;
+        let changed = config_changed || !current.uses_system_fonts(system_fonts);
         if changed {
-            if &config == default {
+            let mut effective = config.clone();
+            if !config_changed {
+                effective.size = current.size();
+            }
+            if &effective == default && shared.uses_system_fonts(system_fonts) {
                 self.custom = None;
                 self.base = None;
             } else {
-                self.custom = Some(shared.reconfigured(config.clone(), scale)?);
+                let fonts = if shared.uses_system_fonts(system_fonts) {
+                    shared.reconfigured(effective, scale)?
+                } else {
+                    Fonts::with_system_fonts(effective, scale, system_fonts)?
+                };
+                self.custom = Some(fonts);
                 self.base = Some(config);
             }
         }

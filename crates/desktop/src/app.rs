@@ -20,7 +20,7 @@ use tui_lipan_desktop_render::{
     AdapterChoice, GpuContext, Outcome, RenderError, Renderer, Scene, Skip, Warmup, WarmupStatus,
     WindowTarget,
 };
-use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor};
+use tui_lipan_desktop_text::{FontConfig, FontError, Fonts, PixelSize, ScaleFactor, SystemFonts};
 use tui_lipan_desktop_window::{
     self as window, ColorScheme, DrawStatus, Input, Schedule, SurfaceTarget, Update, Viewport,
     Waker, WindowApp, WindowError, WindowOptions, WindowServices,
@@ -190,6 +190,8 @@ pub struct DesktopOptions {
     /// Inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
     pub window_padding: [u16; 2],
     pub font: FontConfig,
+    /// A font catalog also available to the application, if it lists installed fonts.
+    pub system_fonts: Option<SystemFonts>,
     pub palette: ThemePalette,
     /// Optional window-chrome and color-scheme override (`None` follows the system).
     pub theme: Option<ColorScheme>,
@@ -222,6 +224,7 @@ impl Default for DesktopOptions {
             size: WindowSize::default(),
             window_padding: [0, 0],
             font: FontConfig::default(),
+            system_fonts: None,
             palette: ThemePalette::default(),
             theme: None,
             capture: None,
@@ -317,6 +320,13 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_font(mut self, font: FontConfig) -> Self {
         self.font = font;
+        self
+    }
+
+    /// Share a system font catalog with the application.
+    #[must_use]
+    pub fn with_system_fonts(mut self, fonts: SystemFonts) -> Self {
+        self.system_fonts = Some(fonts);
         self
     }
 
@@ -422,7 +432,7 @@ where
     // with font loading and window setup and never stalls the native event loop.
     let gpu_warmup = Warmup::start();
     let initial_scale = ScaleFactor(1.0);
-    let mut fonts = FontPool::new(options.font.clone(), options.strict_fonts);
+    let mut fonts = FontPool::new(&options);
     let initial_cell = fonts.get_mut(initial_scale)?.metrics().cell;
     let (logical_size, cell_size_target) =
         resolve_window_size(options.size, initial_cell, options.window_padding);
@@ -505,7 +515,10 @@ where
     C::Properties: 'static,
 {
     let _gpu_warmup = Warmup::start();
-    let mut fonts = build_fonts(&options.font, options.scale, options.strict_fonts)?;
+    let mut fonts = validate_fonts(
+        Fonts::new(options.font.clone(), options.scale)?,
+        options.strict_fonts,
+    )?;
     let cell = fonts.metrics().cell;
     let columns = options.columns.max(1);
     let rows = options.rows.max(1);
@@ -553,12 +566,7 @@ where
         .map_err(|err| DesktopError::Capture(io::Error::other(err)))
 }
 
-fn build_fonts(
-    config: &FontConfig,
-    scale: ScaleFactor,
-    strict: bool,
-) -> Result<Fonts, DesktopError> {
-    let fonts = Fonts::new(config.clone(), scale)?;
+fn validate_fonts(fonts: Fonts, strict: bool) -> Result<Fonts, DesktopError> {
     if strict && let Some(family) = fonts.missing_families().first() {
         return Err(DesktopError::MissingFontFamily(family.clone()));
     }
@@ -600,15 +608,20 @@ fn resolve_window_size(
 /// scale produce identical glyph keys and hit the single shared GPU glyph atlas.
 struct FontPool {
     config: FontConfig,
+    system_fonts: SystemFonts,
     strict: bool,
     by_scale: HashMap<u64, Fonts>,
 }
 
 impl FontPool {
-    fn new(config: FontConfig, strict: bool) -> Self {
+    fn new(options: &DesktopOptions) -> Self {
         Self {
-            config,
-            strict,
+            config: options.font.clone(),
+            system_fonts: options
+                .system_fonts
+                .clone()
+                .unwrap_or_else(SystemFonts::discover),
+            strict: options.strict_fonts,
             by_scale: HashMap::new(),
         }
     }
@@ -618,7 +631,9 @@ impl FontPool {
         match self.by_scale.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                Ok(entry.insert(build_fonts(&self.config, scale, self.strict)?))
+                let fonts =
+                    Fonts::with_system_fonts(self.config.clone(), scale, &self.system_fonts)?;
+                Ok(entry.insert(validate_fonts(fonts, self.strict)?))
             }
         }
     }
@@ -1193,15 +1208,20 @@ impl DesktopApp {
             return Ok(false);
         }
         let scale = entry.font_scale;
+        let system_fonts = self.fonts.system_fonts.clone();
         let shared = self.fonts.get_mut(scale)?;
         let default = &self.options.font;
         let mut changed = false;
         for request in requests {
             match request {
                 FontRequest::Set(font, reply) => {
-                    let result = entry
-                        .font
-                        .set_base(font_config(font), default, shared, scale);
+                    let result = entry.font.set_base(
+                        font_config(font),
+                        default,
+                        shared,
+                        &system_fonts,
+                        scale,
+                    );
                     match result {
                         Ok((updated, missing)) => {
                             changed |= updated;
@@ -2068,7 +2088,7 @@ mod tests {
             pending_mounts: HashMap::new(),
             windows: HashMap::new(),
             live_windows: Rc::new(RefCell::new(HashSet::new())),
-            fonts: FontPool::new(options.font.clone(), options.strict_fonts),
+            fonts: FontPool::new(&options),
             shared_gpu: SharedGpuState::default(),
             gpu_warmup: Warmup::start(),
             options,
