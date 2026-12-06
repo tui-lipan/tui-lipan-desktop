@@ -32,6 +32,8 @@ opaque and linear-corrected, and keeping distinct cell backgrounds, cards, modal
 opaque. Set `DesktopOptions::background_opacity_cells` (`false` by default;
 `DesktopOptions::with_background_opacity_cells`) to apply `background_opacity` to explicit
 non-default cell backgrounds as well while keeping foreground text and reversed cells opaque.
+Painted overlay backgrounds still cover the application's lower layers at zero background opacity.
+An overlay fade gradually reveals the lower layers.
 Translucency requires a compositing display server (Wayland, or X11 with a running
 compositor such as picom/KWin/Mutter); uncomposited X11 or adapters exposing only
 `CompositeAlphaMode::Opaque` present opaque. Background blur is compositor-owned.

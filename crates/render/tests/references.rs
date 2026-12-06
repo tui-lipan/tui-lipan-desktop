@@ -970,3 +970,42 @@ fn translucent_window_layered_surface_composites_without_alpha_pop() {
         assert_eq!(pixel_at(&rounded, x, y), base_bg.0, "corner ({x}, {y})");
     }
 }
+
+#[test]
+fn zero_alpha_layer_replaces_painted_cells_and_keeps_holes() {
+    let mut fonts = fonts(1.0);
+    let clear = Rgba([0; 4]);
+    let ink = rgb(0x00ff_ffff);
+    let mut scene = scene(&fonts, 6, 3, clear);
+    let base_rows = (0..3)
+        .map(|_| Line::default().background(0..6, ink))
+        .collect();
+    add(&mut scene, 1, (0.0, 0.0), 6, base_rows);
+    let overlay_rows = (0..3)
+        .map(|_| Line::default().background(0..4, clear))
+        .collect();
+    add(&mut scene, 2, (0.0, 0.0), 6, overlay_rows);
+
+    let (cw, ch) = (scene.metrics.cell.width, scene.metrics.cell.height);
+    let mut renderer = renderer();
+    let square = draw(&mut renderer, &mut fonts, &scene);
+    let samples = |pixels: &Pixels| {
+        [
+            pixel_at(pixels, cw, ch),
+            pixel_at(pixels, 5 * cw, ch),
+            pixel_at(pixels, 0, 0),
+        ]
+    };
+    assert_eq!(samples(&square), [clear.0, ink.0, clear.0]);
+
+    scene.surfaces[1].corner_radius = 4.0;
+    let rounded = draw(&mut renderer, &mut fonts, &scene);
+    assert_eq!(samples(&rounded), [clear.0, ink.0, ink.0]);
+
+    scene.surfaces[1].opacity = 0.5;
+    let fading = draw(&mut renderer, &mut fonts, &scene);
+    let [painted, hole, corner] = samples(&fading);
+    assert!(painted[3].abs_diff(128) <= 1, "got {painted:?}");
+    assert_eq!(hole, ink.0);
+    assert_eq!(corner, ink.0);
+}

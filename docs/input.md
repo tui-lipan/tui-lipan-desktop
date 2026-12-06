@@ -13,7 +13,8 @@ The desktop frontend translates platform input into `tui_lipan::host::HostEvent`
   caret, the clause it converts highlighted as selected text, and its candidate window opens beside
   it. In an input the rest of the line moves aside; in a pane the composition covers what follows,
   as in a terminal. Only committed text is typed or reaches a pane's program. The input method is
-  enabled while the focused widget has a caret. On sway, a window that opened before the seat had
+  enabled while the focused widget has a caret. Enabling or disabling it waits until any held
+  mouse buttons and shortcut modifiers are released. On sway, a window that opened before the seat had
   any keyboard gets no input method until its focus moves away and back (a sway bug).
 - **Pointer**: cell coordinates, sub-cell physical pixel offsets, button press/release/drag, motion,
   and pointer leave.

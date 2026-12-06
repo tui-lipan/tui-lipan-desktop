@@ -304,6 +304,20 @@ impl<'a> Painter<'a> {
                 };
                 self.part(&ink, part);
             }
+            if part == Part::Backgrounds && layered && self.scene.background.0[3] < u8::MAX {
+                // Use the same clipped background quads for color and replacement coverage.
+                self.batch.passes.push(Pass {
+                    into: Into::Coverage,
+                    clear: true,
+                    draws: self
+                        .pass
+                        .draws
+                        .iter()
+                        .filter(|(draw, _)| *draw == Draw::LayerBackground)
+                        .map(|(_, range)| (Draw::Cells, range.clone()))
+                        .collect(),
+                });
+            }
         }
         if let Some(cursor) = &self.scene.cursor
             && cursor.surface == surface.id
@@ -322,18 +336,13 @@ impl<'a> Painter<'a> {
         let surface_box = layout::surface_box(surface, &self.scene.metrics);
         let corner_radius = layout::corner_radius(surface);
         let translucent = self.scene.background.0[3] < u8::MAX;
-        let color = if translucent {
-            self.scene.background
-        } else {
-            Rgba([0; 4])
-        };
         let start = u32::try_from(self.batch.quads.len() as u64 / STRIDE).unwrap_or(u32::MAX);
         for area in areas {
             let area = area.intersect(bounds);
             if !area.is_empty() {
                 let quad = Quad {
                     area,
-                    color,
+                    color: Rgba([0; 4]),
                     paint: Paint::Layer {
                         opacity,
                         bounds: surface_box,
@@ -354,37 +363,47 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn backgrounds(&mut self, ink: &Ink<'a>) {
+        let window_bg = self.scene.background;
+        for (index, row) in ink.rows() {
+            for run in &row.backgrounds {
+                let area = layout::cells(ink.surface, index, &run.columns, &self.scene.metrics)
+                    .intersect(ink.clip);
+                if area.is_empty() {
+                    continue;
+                }
+                let color = blend::apply_backdrops(self.scene, Some(ink.index), run.color);
+                if window_bg.0[3] < u8::MAX && run.color.0[3] == window_bg.0[3] {
+                    if ink.layered {
+                        self.push(
+                            Draw::LayerBackground,
+                            &Quad {
+                                area,
+                                color,
+                                paint: Paint::Fill,
+                            },
+                        );
+                    } else if ink.index != 0 || run.color != window_bg {
+                        self.replace(area, area, color);
+                    }
+                } else {
+                    self.fill(area, area, color);
+                }
+            }
+        }
+    }
+
     fn part(&mut self, ink: &Ink<'a>, part: Part) {
         if let Part::Images(plane) = part {
             self.images(ink, plane);
             return;
         }
+        if part == Part::Backgrounds {
+            self.backgrounds(ink);
+            return;
+        }
         for (index, row) in ink.rows() {
             match part {
-                Part::Backgrounds => {
-                    let translucent_window = self.scene.background.0[3] < u8::MAX;
-                    for run in &row.backgrounds {
-                        if translucent_window
-                            && !ink.layered
-                            && run.color.0[3] == self.scene.background.0[3]
-                        {
-                            if ink.index == 0 && run.color == self.scene.background {
-                                // Already replaced by the frame background fill.
-                                continue;
-                            }
-                            let metrics = &self.scene.metrics;
-                            let area = layout::cells(ink.surface, index, &run.columns, metrics);
-                            let color =
-                                blend::apply_backdrops(self.scene, Some(ink.index), run.color);
-                            self.replace(area, ink.clip, color);
-                            continue;
-                        }
-                        let metrics = &self.scene.metrics;
-                        let area = layout::cells(ink.surface, index, &run.columns, metrics);
-                        let color = blend::apply_backdrops(self.scene, Some(ink.index), run.color);
-                        self.fill(area, ink.clip, color);
-                    }
-                }
                 Part::Underlines | Part::Strikethroughs => {
                     let over = part == Part::Strikethroughs;
                     for decoration in &row.decorations {
@@ -398,7 +417,7 @@ impl<'a> Painter<'a> {
                         self.glyph(ink, index, glyph);
                     }
                 }
-                Part::Images(_) => {}
+                Part::Backgrounds | Part::Images(_) => {}
             }
         }
     }

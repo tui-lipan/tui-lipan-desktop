@@ -261,10 +261,18 @@ impl MacosOptionAsAlt {
 /// fcitx5) may emit a synthetic `ModifiersChanged(empty)` while a modifier key is still held.
 const IME_MODIFIER_RESET_WINDOW: Duration = Duration::from_millis(150);
 
+const MODIFIER_FLAGS: [ModifiersState; 4] = [
+    ModifiersState::SHIFT,
+    ModifiersState::CONTROL,
+    ModifiersState::ALT,
+    ModifiersState::SUPER,
+];
+
 #[derive(Default)]
 pub struct InputTranslator {
     macos_option_as_alt: Option<MacosOptionAsAlt>,
     modifiers: ModifiersReport,
+    preserved_modifiers: ModifiersState,
     /// Modifier keys seen held, by side, for platforms that do not report sides themselves.
     held: [[bool; 2]; 4],
     position: Option<Pointer>,
@@ -288,7 +296,7 @@ impl InputTranslator {
     /// gesture is active causes Wayland input methods (such as fcitx5) to swap keymaps and
     /// emit a synthetic `wl_keyboard.modifiers(0)` mid-gesture.
     pub(crate) fn has_active_gesture(&self) -> bool {
-        let state = self.modifiers.state;
+        let state = self.modifier_state();
         !self.buttons.is_empty()
             || state.alt_key()
             || state.control_key()
@@ -313,31 +321,27 @@ impl InputTranslator {
         self.apply_modifiers(modifiers, preserve_held);
     }
 
-    fn apply_modifiers(&mut self, mut modifiers: ModifiersReport, preserve_held: bool) {
-        let mut state = modifiers.state;
-        for (index, flag) in [
-            ModifiersState::SHIFT,
-            ModifiersState::CONTROL,
-            ModifiersState::ALT,
-            ModifiersState::SUPER,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if !state.contains(flag) {
-                if preserve_held && self.held[index].iter().any(|&held| held) {
-                    state.insert(flag);
-                } else {
-                    self.held[index] = [false; 2];
-                }
+    fn apply_modifiers(&mut self, modifiers: ModifiersReport, preserve_held: bool) {
+        self.modifiers = modifiers;
+        self.preserved_modifiers = ModifiersState::empty();
+        for (index, flag) in MODIFIER_FLAGS.into_iter().enumerate() {
+            if modifiers.state.contains(flag) {
+                continue;
+            }
+            if preserve_held && self.held[index].contains(&true) {
+                self.preserved_modifiers.insert(flag);
+            } else {
+                self.held[index] = [false; 2];
             }
         }
-        modifiers.state = state;
-        self.modifiers = modifiers;
+    }
+
+    fn modifier_state(&self) -> ModifiersState {
+        self.modifiers.state | self.preserved_modifiers
     }
 
     fn mods(&self) -> KeyMods {
-        let state = self.modifiers.state;
+        let state = self.modifier_state();
         KeyMods {
             ctrl: state.control_key(),
             alt: state.alt_key(),
@@ -348,7 +352,7 @@ impl InputTranslator {
     }
 
     fn sides(&self) -> ModifierSides {
-        let state = self.modifiers.state;
+        let state = self.modifier_state();
         let side = |index: usize, down: bool| {
             if !down {
                 return ModifierSide::Unknown;
@@ -391,21 +395,25 @@ impl InputTranslator {
     /// Translate a key. Modifier keys update the sides held before the event is made, so a
     /// modifier's own press carries its side.
     pub fn key(&mut self, report: &KeyReport) -> Input {
-        let held = report.state.is_pressed();
+        let mut modifier_down = report.state.is_pressed();
         if let WinitPhysical::Code(code) = report.physical_key
             && let Some((index, side)) = modifier_slot(code)
         {
-            self.held[index][side] = held;
+            self.held[index][side] = modifier_down;
+            modifier_down = self.held[index].contains(&true);
+            if !modifier_down {
+                self.preserved_modifiers.remove(MODIFIER_FLAGS[index]);
+            }
         }
         let mut mods = self.mods();
-        // A platform tells of a modifier's own press or release after the key: a modifier key
-        // carries the state it leaves, as the Kitty keyboard protocol reports it.
+        // A platform reports modifier changes after the key. A modifier's own event carries the
+        // state it leaves, as the Kitty keyboard protocol reports it.
         if let Key::Named(named) = &report.logical_key {
             match named {
-                NamedKey::Shift => mods.shift = held,
-                NamedKey::Control => mods.ctrl = held,
-                NamedKey::Alt => mods.alt = held,
-                NamedKey::Super | NamedKey::Meta => mods.super_key = held,
+                NamedKey::Shift => mods.shift = modifier_down,
+                NamedKey::Control => mods.ctrl = modifier_down,
+                NamedKey::Alt => mods.alt = modifier_down,
+                NamedKey::Super | NamedKey::Meta => mods.super_key = modifier_down,
                 _ => {}
             }
         }
@@ -1140,25 +1148,28 @@ mod tests {
     #[test]
     fn ime_toggle_modifier_reset_preserves_physically_held_alt_until_release() {
         let mut input = InputTranslator::default();
-        let alt_report = |state| KeyReport {
-            physical_key: WinitPhysical::Code(WinitCode::AltLeft),
+        let alt_report = |code, location, state| KeyReport {
+            physical_key: WinitPhysical::Code(code),
             logical_key: Key::Named(NamedKey::Alt),
             text: None,
-            location: KeyLocation::Left,
+            location,
             state,
             repeat: false,
             key_without_modifiers: Key::Named(NamedKey::Alt),
         };
         assert!(!input.has_active_gesture());
 
-        input.key(&alt_report(ElementState::Pressed));
+        let left = |state| alt_report(WinitCode::AltLeft, KeyLocation::Left, state);
+        let right = |state| alt_report(WinitCode::AltRight, KeyLocation::Right, state);
+        input.key(&left(ElementState::Pressed));
+        input.key(&right(ElementState::Pressed));
         input.modifiers_changed(ModifiersState::ALT.into());
         assert!(input.has_active_gesture());
 
         let toggled_at = Instant::now();
         input.note_ime_toggled(toggled_at);
         // Simulate Hyprland/fcitx5 emitting a synthetic `modifiers(0)` after keymap swap while
-        // AltLeft is still physically held down.
+        // both Alt keys are still physically held down.
         input.modifiers_changed_at(
             ModifiersState::empty().into(),
             toggled_at + Duration::from_millis(15),
@@ -1175,12 +1186,17 @@ mod tests {
         assert!(input.has_active_gesture());
 
         input.button(WinitButton::Left, ElementState::Released);
-        // Releasing AltLeft actually clears it even inside the IME guard window.
-        input.key(&alt_report(ElementState::Released));
-        input.modifiers_changed_at(
-            ModifiersState::empty().into(),
-            toggled_at + Duration::from_millis(40),
+        // The compositor already reported empty and sends no event on physical release.
+        let key = character(WinitCode::KeyX, "x", "x");
+        assert!(
+            translated(&mut input, &left(ElementState::Released))
+                .mods
+                .alt
         );
+        assert!(translated(&mut input, &key).mods.alt);
+        assert!(input.has_active_gesture());
+        input.key(&right(ElementState::Released));
+        assert!(!translated(&mut input, &key).mods.alt);
         assert!(!input.has_active_gesture());
         assert!(matches!(
             input.button(WinitButton::Left, ElementState::Pressed),

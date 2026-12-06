@@ -200,6 +200,12 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
 
 // A finished surface, drawn with its opacity and optional rounded-rectangle clip.
 @group(1) @binding(0) var layer: texture_2d<f32>;
+@group(2) @binding(0) var layer_coverage: texture_2d<f32>;
+
+@fragment
+fn mark_coverage(in: Fragment) -> @location(0) f32 {
+    return 1.0;
+}
 
 fn layer_mask(position: vec2<f32>, anchor: vec2<i32>, info: vec4<u32>) -> f32 {
     let radius = bitcast<f32>(info.z);
@@ -224,9 +230,12 @@ fn composite(in: Fragment) -> @location(0) vec4<f32> {
 // the layer, so covered cells replace target alpha instead of double-blending it.
 @fragment
 fn composite_punch(in: Fragment) -> @location(0) vec4<f32> {
-    let texel = textureLoad(layer, vec2<i32>(floor(in.position.xy)), 0);
+    let pixel = vec2<i32>(floor(in.position.xy));
+    let alpha = textureLoad(layer, pixel, 0).a;
+    let replaces = textureLoad(layer_coverage, pixel, 0).r;
     let opacity = bitcast<f32>(in.info.w);
-    let coverage = clamp(texel.a / max(in.color.a, 0.001), 0.0, 1.0);
+    // Pixels without a replacement background use ordinary source-over blending.
+    let coverage = max(replaces, alpha);
     return vec4(
         0.0,
         0.0,

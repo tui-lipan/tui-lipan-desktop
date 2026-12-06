@@ -20,6 +20,7 @@ use crate::{
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// A surface drawn on its own, linear and premultiplied. Half floats keep faint edges smooth.
 const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Which GPU to draw with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -305,17 +306,19 @@ pub(crate) struct Gpu {
     image_quads: wgpu::Buffer,
 }
 
-/// Per-window offscreen scene target and optional translucency layer.
+/// Per-window scene target and optional layer targets.
 #[derive(Default)]
 pub(crate) struct SurfaceBuffers {
     pub(crate) target: Option<Target>,
-    layer: Option<Layer>,
+    layer: Option<SampledTarget>,
+    coverage: Option<SampledTarget>,
 }
 
 impl SurfaceBuffers {
-    /// Frees the layer target once nothing on screen needs it.
+    /// Frees the layer targets once nothing on screen needs them.
     pub(crate) fn drop_layer(&mut self) {
         self.layer = None;
+        self.coverage = None;
     }
 }
 
@@ -326,7 +329,7 @@ pub(crate) struct Target {
     pub(crate) view: wgpu::TextureView,
 }
 
-struct Layer {
+struct SampledTarget {
     view: wgpu::TextureView,
     bindings: wgpu::BindGroup,
 }
@@ -338,6 +341,7 @@ struct Pipelines {
     target: wgpu::RenderPipeline,
     replace_target: wgpu::RenderPipeline,
     layer: wgpu::RenderPipeline,
+    coverage: wgpu::RenderPipeline,
     composite: wgpu::RenderPipeline,
     composite_punch: wgpu::RenderPipeline,
     composite_add: wgpu::RenderPipeline,
@@ -351,6 +355,8 @@ pub(crate) enum Into {
     Target,
     /// A surface with its own opacity, until it is composited.
     Layer,
+    /// A mask of layer backgrounds that replace the destination.
+    Coverage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +364,8 @@ pub(crate) enum Draw {
     Cells,
     /// Overwrites target pixels without alpha blending (used for translucent window backgrounds).
     Replace,
+    /// Layer background quads that also draw into the replacement mask.
+    LayerBackground,
     Composite,
     /// Attenuates target pixels before [`Draw::CompositeAdd`] on translucent windows.
     CompositePunch,
@@ -492,7 +500,7 @@ impl Gpu {
         }
         // Freed first, so a resize never needs room for both.
         buffers.target = None;
-        buffers.layer = None;
+        buffers.drop_layer();
         let texture = self.device.create_texture(&texture_descriptor(
             "target",
             size,
@@ -555,100 +563,136 @@ impl Gpu {
             self.queue.write_buffer(buffer, 0, bytes);
         }
         let passes = &batch.passes;
-        if passes.iter().any(|pass| pass.into == Into::Layer) && buffers.layer.is_none() {
-            buffers.layer = buffers
-                .target
-                .as_ref()
-                .map(|target| self.new_layer(target.size));
-        }
         let Some(target) = &buffers.target else {
             return;
         };
+        if buffers.layer.is_none() && passes.iter().any(|pass| pass.into == Into::Layer) {
+            buffers.layer = Some(self.sampled_target("layer", target.size, LAYER_FORMAT));
+        }
+        if buffers.coverage.is_none() && passes.iter().any(|pass| pass.into == Into::Coverage) {
+            buffers.coverage =
+                Some(self.sampled_target("layer coverage", target.size, COVERAGE_FORMAT));
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("scene"),
             });
         for pass in passes {
-            let (view, cells, images) = match (pass.into, &buffers.layer) {
-                (Into::Target, _) => (
-                    &target.view,
-                    &self.pipelines.target,
-                    &self.pipelines.image_target,
-                ),
-                (Into::Layer, Some(layer)) => (
-                    &layer.view,
-                    &self.pipelines.layer,
-                    &self.pipelines.image_layer,
-                ),
-                (Into::Layer, None) => continue,
-            };
-            let load = if pass.clear {
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-            } else {
-                wgpu::LoadOp::Load
-            };
-            let mut commands = begin_pass(&mut encoder, view, load);
-            commands.set_bind_group(0, &self.frame_bindings, &[]);
-            for (draw, range) in &pass.draws {
-                match (draw, &buffers.layer) {
-                    (Draw::Cells, _) => {
-                        commands.set_pipeline(cells);
-                        commands.set_vertex_buffer(0, self.quads.slice(..));
-                    }
-                    (Draw::Replace, _) => {
-                        commands.set_pipeline(&self.pipelines.replace_target);
-                        commands.set_vertex_buffer(0, self.quads.slice(..));
-                    }
-                    (Draw::Composite, Some(layer)) => {
-                        commands.set_pipeline(&self.pipelines.composite);
-                        commands.set_bind_group(1, &layer.bindings, &[]);
-                        commands.set_vertex_buffer(0, self.quads.slice(..));
-                    }
-                    (Draw::CompositePunch, Some(layer)) => {
-                        commands.set_pipeline(&self.pipelines.composite_punch);
-                        commands.set_bind_group(1, &layer.bindings, &[]);
-                        commands.set_vertex_buffer(0, self.quads.slice(..));
-                    }
-                    (Draw::CompositeAdd, Some(layer)) => {
-                        commands.set_pipeline(&self.pipelines.composite_add);
-                        commands.set_bind_group(1, &layer.bindings, &[]);
-                        commands.set_vertex_buffer(0, self.quads.slice(..));
-                    }
-                    (Draw::Image(image), _) => {
-                        let Some(texture) = self.textures.get(target_id, *image) else {
-                            continue;
-                        };
-                        commands.set_pipeline(images);
-                        commands.set_bind_group(1, &texture.bindings, &[]);
-                        commands.set_bind_group(2, &self.recolors.bindings, &[]);
-                        commands.set_vertex_buffer(0, self.image_quads.slice(..));
-                    }
-                    (Draw::Composite | Draw::CompositePunch | Draw::CompositeAdd, None) => {
-                        continue;
-                    }
-                }
-                commands.draw(0..4, range.clone());
-            }
+            self.draw_pass(&mut encoder, buffers, target, target_id, pass);
         }
         self.queue.submit([encoder.finish()]);
+    }
+
+    fn draw_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &SurfaceBuffers,
+        target: &Target,
+        target_id: u64,
+        pass: &Pass,
+    ) {
+        let (view, cells, images) = match pass.into {
+            Into::Target => (
+                &target.view,
+                &self.pipelines.target,
+                Some(&self.pipelines.image_target),
+            ),
+            Into::Layer => {
+                let Some(layer) = &buffers.layer else { return };
+                (
+                    &layer.view,
+                    &self.pipelines.layer,
+                    Some(&self.pipelines.image_layer),
+                )
+            }
+            Into::Coverage => {
+                let Some(coverage) = &buffers.coverage else {
+                    return;
+                };
+                (&coverage.view, &self.pipelines.coverage, None)
+            }
+        };
+        let load = if pass.clear {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut commands = begin_pass(encoder, view, load);
+        commands.set_bind_group(0, &self.frame_bindings, &[]);
+        for (draw, range) in &pass.draws {
+            let pipeline = match draw {
+                Draw::Cells | Draw::LayerBackground => cells,
+                Draw::Replace => &self.pipelines.replace_target,
+                Draw::Composite | Draw::CompositePunch | Draw::CompositeAdd => {
+                    let Some(layer) = &buffers.layer else {
+                        continue;
+                    };
+                    commands.set_bind_group(1, &layer.bindings, &[]);
+                    match draw {
+                        Draw::CompositePunch => {
+                            let Some(coverage) = &buffers.coverage else {
+                                continue;
+                            };
+                            commands.set_bind_group(2, &coverage.bindings, &[]);
+                            &self.pipelines.composite_punch
+                        }
+                        Draw::CompositeAdd => &self.pipelines.composite_add,
+                        _ => &self.pipelines.composite,
+                    }
+                }
+                Draw::Image(image) => {
+                    let Some((pipeline, texture)) =
+                        images.zip(self.textures.get(target_id, *image))
+                    else {
+                        continue;
+                    };
+                    commands.set_pipeline(pipeline);
+                    commands.set_bind_group(1, &texture.bindings, &[]);
+                    commands.set_bind_group(2, &self.recolors.bindings, &[]);
+                    commands.set_vertex_buffer(0, self.image_quads.slice(..));
+                    commands.draw(0..4, range.clone());
+                    continue;
+                }
+            };
+            commands.set_pipeline(pipeline);
+            commands.set_vertex_buffer(0, self.quads.slice(..));
+            commands.draw(0..4, range.clone());
+        }
     }
 
     fn bind(&mut self) {
         self.frame_bindings = (self.pipelines).bind_frame(&self.device, &self.frame, &self.glyphs);
     }
 
-    fn new_layer(&self, size: PixelSize) -> Layer {
+    fn sampled_target(
+        &self,
+        label: &'static str,
+        size: PixelSize,
+        format: wgpu::TextureFormat,
+    ) -> SampledTarget {
         let texture = self.device.create_texture(&texture_descriptor(
-            "layer",
+            label,
             size,
-            LAYER_FORMAT,
+            format,
             wgpu::TextureUsages::empty(),
         ));
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bindings = bind_texture(&self.device, &self.pipelines.texture_layout, &view);
-        Layer { view, bindings }
+        SampledTarget { view, bindings }
     }
+}
+
+fn pipeline_layout(
+    device: &wgpu::Device,
+    label: &str,
+    bindings: &[Option<&wgpu::BindGroupLayout>],
+) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: bindings,
+        immediate_size: 0,
+    })
 }
 
 fn build_quad_pipeline(
@@ -719,21 +763,26 @@ impl Pipelines {
         let module = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
         let frame_layout = frame_layout(device);
         let texture_layout = texture_layout(device);
-        let cells_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cells"),
-            bind_group_layouts: &[Some(&frame_layout)],
-            immediate_size: 0,
-        });
-        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("composite"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout)],
-            immediate_size: 0,
-        });
-        let images_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("images"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&texture_layout), Some(recolors)],
-            immediate_size: 0,
-        });
+        let cells_layout = pipeline_layout(device, "cells", &[Some(&frame_layout)]);
+        let composite_layout = pipeline_layout(
+            device,
+            "composite",
+            &[Some(&frame_layout), Some(&texture_layout)],
+        );
+        let punch_layout = pipeline_layout(
+            device,
+            "composite punch",
+            &[
+                Some(&frame_layout),
+                Some(&texture_layout),
+                Some(&texture_layout),
+            ],
+        );
+        let images_layout = pipeline_layout(
+            device,
+            "images",
+            &[Some(&frame_layout), Some(&texture_layout), Some(recolors)],
+        );
         let image_module = device.create_shader_module(wgpu::include_wgsl!("images.wgsl"));
         let cells = wgpu::VertexBufferLayout {
             array_stride: STRIDE,
@@ -746,72 +795,50 @@ impl Pipelines {
             attributes: &IMAGE_ATTRIBUTES,
         };
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
-        let build = |m, q, l, e, f, b| build_quad_pipeline(device, m, q, l, e, f, b);
-        Self {
-            target: build(
-                &module,
-                &cells,
-                &cells_layout,
+        let cell_pipeline = |layout, entry, format, blend| {
+            build_quad_pipeline(device, &module, &cells, layout, entry, format, blend)
+        };
+        let image_pipeline = |format| {
+            build_quad_pipeline(
+                device,
+                &image_module,
+                &images,
+                &images_layout,
                 "fragment",
-                TARGET_FORMAT,
+                format,
                 premul,
-            ),
-            replace_target: build(
-                &module,
-                &cells,
+            )
+        };
+        Self {
+            target: cell_pipeline(&cells_layout, "fragment", TARGET_FORMAT, premul),
+            replace_target: cell_pipeline(
                 &cells_layout,
                 "fragment",
                 TARGET_FORMAT,
                 wgpu::BlendState::REPLACE,
             ),
-            layer: build(
-                &module,
-                &cells,
+            layer: cell_pipeline(&cells_layout, "fragment", LAYER_FORMAT, premul),
+            coverage: cell_pipeline(
                 &cells_layout,
-                "fragment",
-                LAYER_FORMAT,
-                premul,
+                "mark_coverage",
+                COVERAGE_FORMAT,
+                wgpu::BlendState::REPLACE,
             ),
-            composite: build(
-                &module,
-                &cells,
-                &composite_layout,
-                "composite",
-                TARGET_FORMAT,
-                premul,
-            ),
-            composite_punch: build(
-                &module,
-                &cells,
-                &composite_layout,
+            composite: cell_pipeline(&composite_layout, "composite", TARGET_FORMAT, premul),
+            composite_punch: cell_pipeline(
+                &punch_layout,
                 "composite_punch",
                 TARGET_FORMAT,
                 COMPOSITE_PUNCH_BLEND,
             ),
-            composite_add: build(
-                &module,
-                &cells,
+            composite_add: cell_pipeline(
                 &composite_layout,
                 "composite",
                 TARGET_FORMAT,
                 COMPOSITE_ADD_BLEND,
             ),
-            image_target: build(
-                &image_module,
-                &images,
-                &images_layout,
-                "fragment",
-                TARGET_FORMAT,
-                premul,
-            ),
-            image_layer: build(
-                &image_module,
-                &images,
-                &images_layout,
-                "fragment",
-                LAYER_FORMAT,
-                premul,
-            ),
+            image_target: image_pipeline(TARGET_FORMAT),
+            image_layer: image_pipeline(LAYER_FORMAT),
             frame_layout,
             texture_layout,
         }
