@@ -187,6 +187,8 @@ pub struct DesktopOptions {
     pub app_id: Option<String>,
     pub title: String,
     pub size: WindowSize,
+    /// Inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
+    pub window_padding: [u16; 2],
     pub font: FontConfig,
     pub palette: ThemePalette,
     /// Optional window-chrome and color-scheme override (`None` follows the system).
@@ -216,6 +218,7 @@ impl Default for DesktopOptions {
             activation_token: None,
             app_id: None,
             size: WindowSize::default(),
+            window_padding: [0, 0],
             font: FontConfig::default(),
             palette: ThemePalette::default(),
             theme: None,
@@ -298,6 +301,13 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_logical_size(mut self, width: f64, height: f64) -> Self {
         self.size = WindowSize::Logical { width, height };
+        self
+    }
+
+    /// Add inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
+    #[must_use]
+    pub fn with_window_padding(mut self, horizontal: u16, vertical: u16) -> Self {
+        self.window_padding = [horizontal, vertical];
         self
     }
 
@@ -404,7 +414,8 @@ where
     let initial_scale = ScaleFactor(1.0);
     let mut fonts = FontPool::new(options.font.clone(), options.strict_fonts);
     let initial_cell = fonts.get_mut(initial_scale)?.metrics().cell;
-    let (logical_size, cell_size_target) = resolve_window_size(options.size, initial_cell);
+    let (logical_size, cell_size_target) =
+        resolve_window_size(options.size, initial_cell, options.window_padding);
 
     let metrics = MetricsLog::new(options.metrics.clone(), started_at);
     let background_opacity = if options.background_opacity.is_finite() {
@@ -417,6 +428,7 @@ where
         app_id: options.app_id.clone(),
         title: options.title.clone(),
         logical_size,
+        window_padding: options.window_padding,
         theme: options.theme,
         transparent: background_opacity < 1.0,
         macos_option_as_alt: options.macos_option_as_alt,
@@ -542,16 +554,30 @@ fn build_fonts(
     Ok(fonts)
 }
 
-fn resolve_window_size(size: WindowSize, cell: PixelSize) -> ([f64; 2], Option<[u16; 2]>) {
+fn resolve_window_size(
+    size: WindowSize,
+    cell: PixelSize,
+    padding: [u16; 2],
+) -> ([f64; 2], Option<[u16; 2]>) {
     match size {
         WindowSize::Logical { width, height } => ([width.max(1.0), height.max(1.0)], None),
         WindowSize::Cells { columns, rows } => {
             let cols = columns.max(1);
             let rows = rows.max(1);
+            let pad_x = u32::from(padding[0]).saturating_mul(2);
+            let pad_y = u32::from(padding[1]).saturating_mul(2);
             (
                 [
-                    f64::from(u32::from(cols).saturating_mul(cell.width)),
-                    f64::from(u32::from(rows).saturating_mul(cell.height)),
+                    f64::from(
+                        u32::from(cols)
+                            .saturating_mul(cell.width)
+                            .saturating_add(pad_x),
+                    ),
+                    f64::from(
+                        u32::from(rows)
+                            .saturating_mul(cell.height)
+                            .saturating_add(pad_y),
+                    ),
                 ],
                 Some([cols, rows]),
             )
@@ -1087,7 +1113,8 @@ impl DesktopApp {
                         }
                         None => self.options.size,
                     };
-                    let (logical_size, cell_size_target) = resolve_window_size(size_spec, cell);
+                    let (logical_size, cell_size_target) =
+                        resolve_window_size(size_spec, cell, self.options.window_padding);
                     let win_opts = WindowOptions {
                         activation_token: None,
                         app_id: self.options.app_id.clone(),
@@ -1096,6 +1123,7 @@ impl DesktopApp {
                             .clone()
                             .unwrap_or_else(|| self.options.title.clone()),
                         logical_size,
+                        window_padding: self.options.window_padding,
                         theme: self.options.theme,
                         transparent: self.background_opacity < 1.0,
                         macos_option_as_alt: self.options.macos_option_as_alt,
@@ -1943,6 +1971,49 @@ mod tests {
         let opts = DesktopOptions::default();
         assert!(opts.capture.is_none());
         assert!(opts.metrics.is_none());
+        assert_eq!(opts.window_padding, [0, 0]);
+    }
+
+    #[test]
+    fn window_padding_expands_cell_window_size_and_preserves_grid() {
+        let options = DesktopOptions::default().with_window_padding(16, 12);
+        assert_eq!(options.window_padding, [16, 12]);
+
+        let cell = PixelSize {
+            width: 9,
+            height: 20,
+        };
+        let (logical_size, target) = resolve_window_size(
+            WindowSize::Cells {
+                columns: 80,
+                rows: 24,
+            },
+            cell,
+            options.window_padding,
+        );
+        assert!((logical_size[0] - 752.0).abs() < 1e-12);
+        assert!((logical_size[1] - 504.0).abs() < 1e-12);
+        assert_eq!(target, Some([80, 24]));
+
+        let (explicit_size, explicit_target) = resolve_window_size(
+            WindowSize::Logical {
+                width: 800.0,
+                height: 600.0,
+            },
+            cell,
+            options.window_padding,
+        );
+        assert!((explicit_size[0] - 800.0).abs() < 1e-12);
+        assert!((explicit_size[1] - 600.0).abs() < 1e-12);
+        assert_eq!(explicit_target, None);
+
+        // At 1.5x scale, 16x12 logical padding becomes 24x18 physical insets on each side.
+        let viewport = Viewport {
+            physical_size: [720 + 48, 480 + 36],
+            scale: 1.5,
+            insets: [24, 18, 24, 18],
+        };
+        assert_eq!(grid_for_pixels(viewport.content_size(), [9, 20]), [80, 24]);
     }
 
     #[test]
