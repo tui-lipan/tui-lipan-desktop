@@ -104,7 +104,8 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
     };
     let own = top.rows.get(row).and_then(|row| row.background(column));
     if let Some(color) = own
-        && color.0[3] == u8::MAX
+        && (color.0[3] == u8::MAX
+            || (scene.background.0[3] < u8::MAX && color.0[3] == scene.background.0[3]))
     {
         return apply_backdrops(scene, Some(surface), color);
     }

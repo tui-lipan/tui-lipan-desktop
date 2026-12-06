@@ -48,6 +48,7 @@ pub struct FrameScene {
     retained: Option<RetainedFrame>,
     focused: bool,
     background_opacity: f32,
+    background_opacity_cells: bool,
     content_origin: PixelOffset,
     last_converted_rows: usize,
     last_converted_cells: usize,
@@ -63,6 +64,7 @@ impl FrameScene {
             retained: None,
             focused: true,
             background_opacity: 1.0,
+            background_opacity_cells: false,
             content_origin: PixelOffset { x: 0, y: 0 },
             last_converted_rows: 0,
             last_converted_cells: 0,
@@ -104,6 +106,17 @@ impl FrameScene {
             return false;
         }
         self.background_opacity = clamped;
+        self.invalidate();
+        true
+    }
+
+    /// Controls whether [`Self::set_background_opacity`] also applies to cells with explicit
+    /// non-default backgrounds.
+    pub fn set_background_opacity_cells(&mut self, apply: bool) -> bool {
+        if self.background_opacity_cells == apply {
+            return false;
+        }
+        self.background_opacity_cells = apply;
         self.invalidate();
         true
     }
@@ -375,6 +388,7 @@ impl FrameScene {
                     &self.palette,
                     frame_bg,
                     background_alpha,
+                    self.background_opacity_cells,
                     allow_transparency,
                     fonts,
                 );
@@ -406,6 +420,7 @@ impl FrameScene {
                 &self.palette,
                 frame_bg,
                 background_alpha,
+                self.background_opacity_cells,
                 allow_transparency,
                 fonts,
             );
@@ -708,6 +723,7 @@ fn convert_row(
     palette: &Palette,
     frame_bg: [u8; 3],
     background_alpha: u8,
+    background_opacity_cells: bool,
     allow_transparency: bool,
     fonts: &mut Fonts,
 ) -> (Row, Vec<HyperlinkRun>) {
@@ -734,8 +750,12 @@ fn convert_row(
         let columns = current_col..current_col.saturating_add(width_u16);
         let mods = cell.modifiers();
         let colors = palette.cell_ref(cell, frame_bg);
-        let bg = if background_alpha < u8::MAX && !mods.reverse && colors.bg[..3] == frame_bg {
-            Rgba(with_alpha(frame_bg, background_alpha))
+        let bg = if background_alpha < u8::MAX
+            && !mods.reverse
+            && (background_opacity_cells || colors.bg[..3] == frame_bg)
+        {
+            let [r, g, b, _] = colors.bg;
+            Rgba(with_alpha([r, g, b], background_alpha))
         } else {
             Rgba(colors.bg)
         };
@@ -1354,5 +1374,120 @@ mod tests {
         assert!(Rc::ptr_eq(&kept_recolors[0].source, &recolor.source));
         assert!(Rc::ptr_eq(&next.source, &first.source));
         assert_eq!((next.id, next.revision), (first.id, first.revision));
+    }
+
+    struct OpacityCellsApp;
+
+    impl Component for OpacityCellsApp {
+        type Message = ();
+        type Properties = ();
+        type State = ();
+
+        fn create_state(&self, (): &()) {}
+
+        fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+            Update::none()
+        }
+
+        fn view(&self, _ctx: &Context<Self>) -> Element {
+            VStack::new()
+                .child(Text::new("default"))
+                .child(
+                    Text::new("button").style(
+                        Style::new()
+                            .fg(Color::Rgb(240, 244, 248))
+                            .bg(Color::Rgb(20, 140, 130)),
+                    ),
+                )
+                .child(
+                    Text::new("reverse").style(
+                        Style::new()
+                            .fg(Color::Rgb(220, 220, 220))
+                            .bg(Color::Rgb(20, 140, 130))
+                            .reverse(),
+                    ),
+                )
+                .into()
+        }
+    }
+
+    #[test]
+    fn background_opacity_cells_controls_explicit_cell_alpha_and_invalidates_retained_rows() {
+        let mut fonts = test_fonts();
+        let metrics = fonts.metrics();
+        let host_cell = HostPixelSize {
+            width: metrics.cell.width,
+            height: metrics.cell.height,
+        };
+        let frame_bg = [16, 24, 32];
+        let mut hosted = HostedApp::new(
+            App::new().background(Color::Rgb(frame_bg[0], frame_bg[1], frame_bg[2])),
+            OpacityCellsApp,
+            (),
+            controlled_profile(16, 3, host_cell),
+            (),
+        )
+        .expect("hosted app");
+        let size = PixelSize {
+            width: 16 * metrics.cell.width,
+            height: 3 * metrics.cell.height,
+        };
+        let mut scene = FrameScene::new(Palette::default());
+        assert!(scene.set_background_opacity(0.6));
+        assert!(!scene.set_background_opacity_cells(false));
+
+        assert_eq!(hosted.advance().expect("advance"), Wait::Now);
+        let frame = hosted.frame().expect("frame").expect("frame");
+        scene.update(&mut fonts, &frame, size);
+        assert_eq!(scene.last_converted_rows(), 3);
+
+        // background_opacity_cells = false: only frame_bg gets alpha 153.
+        let rows = &scene.scene().expect("scene").surfaces[0].rows;
+        assert_eq!(rows[0].backgrounds[0].color, Rgba([16, 24, 32, 153]));
+        assert_eq!(rows[1].backgrounds[0].color, Rgba([20, 140, 130, 255]));
+        assert_eq!(rows[2].backgrounds[0].color, Rgba([220, 220, 220, 255]));
+        assert!(rows[1].glyphs.iter().all(|g| g.color.0[3] == 255));
+        assert!(rows[2].glyphs.iter().all(|g| g.color.0[3] == 255));
+
+        scene.submitted();
+
+        // Toggling background_opacity_cells invalidates retained rows so all rows repaint.
+        assert!(scene.set_background_opacity_cells(true));
+        assert!(scene.scene().is_none());
+        assert!(!scene.set_background_opacity_cells(true));
+
+        scene.update(&mut fonts, &frame, size);
+        assert_eq!(scene.last_converted_rows(), 3);
+        let surface = &scene.scene().expect("scene").surfaces[0];
+        assert_eq!(surface.damage, RenderDamage::Full);
+        assert_eq!(
+            surface.rows[0].backgrounds[0].color,
+            Rgba([16, 24, 32, 153])
+        );
+        assert_eq!(
+            surface.rows[1].backgrounds[0].color,
+            Rgba([20, 140, 130, 153])
+        );
+        assert_eq!(
+            surface.rows[2].backgrounds[0].color,
+            Rgba([220, 220, 220, 255])
+        );
+        assert!(
+            surface.rows[1]
+                .glyphs
+                .iter()
+                .all(|g| g.color == Rgba([240, 244, 248, 255]))
+        );
+        assert!(surface.rows[2].glyphs.iter().all(|g| g.color.0[3] == 255));
+
+        // Toggling back to false invalidates again and restores opaque explicit cell backgrounds.
+        assert!(scene.set_background_opacity_cells(false));
+        assert!(scene.scene().is_none());
+        scene.update(&mut fonts, &frame, size);
+        assert_eq!(scene.last_converted_rows(), 3);
+        assert_eq!(
+            scene.scene().expect("scene").surfaces[0].rows[1].backgrounds[0].color,
+            Rgba([20, 140, 130, 255])
+        );
     }
 }

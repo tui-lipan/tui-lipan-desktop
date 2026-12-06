@@ -136,7 +136,8 @@ fn row_replaces_below(row: &Row, start: u16, end: u16, window_bg: Rgba) -> bool 
     let translucent_window = window_bg.0[3] < u8::MAX;
     let mut covered = start;
     for run in &row.backgrounds {
-        let replaces = run.color.0[3] == u8::MAX || (translucent_window && run.color == window_bg);
+        let replaces =
+            run.color.0[3] == u8::MAX || (translucent_window && run.color.0[3] == window_bg.0[3]);
         if !replaces || run.columns.end <= covered {
             continue;
         }
@@ -343,9 +344,11 @@ impl<'a> Painter<'a> {
                 Part::Backgrounds => {
                     let translucent_window = self.scene.background.0[3] < u8::MAX;
                     for run in &row.backgrounds {
-                        if translucent_window && !ink.layered && run.color == self.scene.background
+                        if translucent_window
+                            && !ink.layered
+                            && run.color.0[3] == self.scene.background.0[3]
                         {
-                            if ink.index == 0 {
+                            if ink.index == 0 && run.color == self.scene.background {
                                 // Already replaced by the frame background fill.
                                 continue;
                             }

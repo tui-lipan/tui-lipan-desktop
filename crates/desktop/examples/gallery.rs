@@ -25,6 +25,7 @@ options:
   --grid <cols>x<rows>       initial grid size in cells (default: 100x32)
   --theme <dark|light>       force dark or light window theme and palette
   --background-opacity <0..1> window background opacity (default: 1.0)
+  --background-opacity-cells  also apply --background-opacity to explicit cell backgrounds
   --window-padding <H>x<V>   logical-pixel padding around the grid (default: 0x0)
   --capture <path.png>       save a presented frame to a PNG file
   --capture-delay <ms>       settle delay in ms before saving --capture (default: 0)
@@ -99,6 +100,7 @@ struct Cli {
     grid: Option<String>,
     theme: Option<String>,
     background_opacity: Option<String>,
+    background_opacity_cells: bool,
     window_padding: Option<String>,
     capture: Option<PathBuf>,
     capture_delay_ms: Option<String>,
@@ -120,6 +122,7 @@ fn parse_args() -> Result<Cli, String> {
             "--build-all" => cli.mode = Mode::BuildAll,
             "--terminal" => cli.mode = Mode::Terminal,
             "--release" => cli.release = true,
+            "--background-opacity-cells" => cli.background_opacity_cells = true,
             "--capture-exit" => cli.capture_exit = true,
             "--tui-lipan" => {
                 cli.tui_lipan_dir = Some(PathBuf::from(next_value(&mut args, "--tui-lipan")?));
@@ -532,6 +535,9 @@ fn run_in_desktop(
     }
     if let Some(opacity) = &cli.background_opacity {
         cmd.env("TUI_LIPAN_GALLERY_BG_OPACITY", opacity);
+    }
+    if cli.background_opacity_cells {
+        cmd.env("TUI_LIPAN_GALLERY_BG_OPACITY_CELLS", "1");
     }
     if let Some(padding) = &cli.window_padding {
         cmd.env("TUI_LIPAN_GALLERY_WINDOW_PADDING", padding);
@@ -972,6 +978,14 @@ where
             && let Ok(value) = opacity.parse::<f32>()
         {
             options = options.with_background_opacity(value);
+        }
+        if std::env::var("TUI_LIPAN_GALLERY_BG_OPACITY_CELLS").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        }) {
+            options = options.with_background_opacity_cells(true);
         }
         if let Ok(padding) = std::env::var("TUI_LIPAN_GALLERY_WINDOW_PADDING")
             && let Some((horizontal, vertical)) = padding

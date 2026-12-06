@@ -201,6 +201,8 @@ pub struct DesktopOptions {
     pub strict_fonts: bool,
     /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
     pub background_opacity: f32,
+    /// Also apply [`Self::background_opacity`] to cells with explicit non-default backgrounds (`false` by default).
+    pub background_opacity_cells: bool,
     /// Which macOS Option keys act as Alt shortcuts.
     pub macos_option_as_alt: MacosOptionAsAlt,
     /// Style of the native macOS title bar.
@@ -226,6 +228,7 @@ impl Default for DesktopOptions {
             metrics: None,
             strict_fonts: false,
             background_opacity: 1.0,
+            background_opacity_cells: false,
             macos_option_as_alt: MacosOptionAsAlt::default(),
             macos_titlebar: MacosTitlebar::default(),
             icon: None,
@@ -354,6 +357,13 @@ impl DesktopOptions {
         } else {
             1.0
         };
+        self
+    }
+
+    /// Also apply [`Self::background_opacity`] to cells with explicit non-default backgrounds.
+    #[must_use]
+    pub fn with_background_opacity_cells(mut self, apply: bool) -> Self {
+        self.background_opacity_cells = apply;
         self
     }
 }
@@ -1449,6 +1459,7 @@ impl WindowApp for DesktopApp {
         let palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(palette);
         scene.set_background_opacity(self.background_opacity);
+        scene.set_background_opacity_cells(self.options.background_opacity_cells);
         scene.set_content_origin(viewport.content_origin());
         window.set_chrome_background(scene.palette().background);
 
@@ -1972,6 +1983,7 @@ mod tests {
         assert!(opts.capture.is_none());
         assert!(opts.metrics.is_none());
         assert_eq!(opts.window_padding, [0, 0]);
+        assert!(!opts.background_opacity_cells);
     }
 
     #[test]

@@ -29,7 +29,10 @@ draw identically to a single-surface frame.
 `DesktopOptions::background_opacity` (`1.0` by default; `DesktopOptions::with_background_opacity`)
 makes the window's default background translucent for the compositor while keeping text strokes
 opaque and linear-corrected, and keeping distinct cell backgrounds, cards, modals, and selections
-opaque. Translucency requires a compositing display server (Wayland, or X11 with a running
+opaque. Set `DesktopOptions::background_opacity_cells` (`false` by default;
+`DesktopOptions::with_background_opacity_cells`) to apply `background_opacity` to explicit
+non-default cell backgrounds as well while keeping foreground text and reversed cells opaque.
+Translucency requires a compositing display server (Wayland, or X11 with a running
 compositor such as picom/KWin/Mutter); uncomposited X11 or adapters exposing only
 `CompositeAlphaMode::Opaque` present opaque. Background blur is compositor-owned.
 
