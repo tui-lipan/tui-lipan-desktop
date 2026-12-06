@@ -75,17 +75,16 @@ fn pixels(points: f64, scale: f64) -> u32 {
     (points * scale).ceil().clamp(0.0, f64::from(u32::MAX)) as u32
 }
 
-pub(super) fn set_background(window: &Window, [r, g, b]: [u8; 3], dark: bool) {
+pub(super) fn set_background(window: &Window, background: [u8; 3], dark: bool, transparent: bool) {
     let Some(window) = appkit_window(window) else {
         return;
     };
-    let srgb = |channel| f64::from(channel) / 255.0;
-    window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-        srgb(r),
-        srgb(g),
-        srgb(b),
-        1.0,
-    )));
+    window.setOpaque(!transparent);
+    let color = match super::macos_window_background(background, transparent) {
+        Some([r, g, b, a]) => NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a),
+        None => NSColor::clearColor(),
+    };
+    window.setBackgroundColor(Some(&color));
     // Style the native title-bar view containing the buttons and title. Keep the NSWindow's
     // effective appearance inherited so Winit can still observe system light/dark changes.
     if let Some(titlebar) = window

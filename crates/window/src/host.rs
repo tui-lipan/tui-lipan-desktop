@@ -124,7 +124,7 @@ pub struct WindowOptions {
     pub logical_size: [f64; 2],
     /// Optional window-chrome theme override (`None` follows the system theme).
     pub theme: Option<ColorScheme>,
-    /// Request a compositor-alpha transparent window surface (Wayland / composited X11).
+    /// Request a compositor-alpha transparent window surface (Wayland, composited X11, macOS).
     pub transparent: bool,
     /// Whether either macOS Option key acts as Alt.
     pub macos_option_as_alt: MacosOptionAsAlt,
@@ -390,6 +390,7 @@ impl OpenWindow {
             window.has_focus(),
             display,
             options.macos_titlebar,
+            options.transparent,
         );
         Self {
             id,

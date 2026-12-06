@@ -131,6 +131,12 @@ impl From<ColorScheme> for Theme {
     }
 }
 
+struct ChromeState {
+    titlebar: MacosTitlebar,
+    transparent: bool,
+    background: Option<[u8; 3]>,
+}
+
 pub(crate) struct WindowServiceState {
     title: String,
     pointer: PointerCursor,
@@ -143,8 +149,7 @@ pub(crate) struct WindowServiceState {
     focused: bool,
     color_scheme: Option<ColorScheme>,
     theme_override: Option<ColorScheme>,
-    titlebar: MacosTitlebar,
-    chrome_background: Option<[u8; 3]>,
+    chrome: ChromeState,
 }
 
 impl WindowServiceState {
@@ -155,6 +160,7 @@ impl WindowServiceState {
         focused: bool,
         display: OwnedDisplayHandle,
         titlebar: MacosTitlebar,
+        transparent: bool,
     ) -> Self {
         Self {
             title,
@@ -168,8 +174,11 @@ impl WindowServiceState {
             focused,
             color_scheme,
             theme_override,
-            titlebar,
-            chrome_background: None,
+            chrome: ChromeState {
+                titlebar,
+                transparent,
+                background: None,
+            },
         }
     }
 
@@ -362,9 +371,14 @@ impl<'a> WindowServices<'a> {
 
     /// Update the decoration colors from the frame's resolved background.
     pub fn set_chrome_background(&mut self, background: [u8; 3]) {
-        if self.state.chrome_background != Some(background) {
-            self.state.chrome_background = Some(background);
-            chrome::update(self.window, self.state.titlebar, background);
+        if self.state.chrome.background != Some(background) {
+            self.state.chrome.background = Some(background);
+            chrome::update(
+                self.window,
+                self.state.chrome.titlebar,
+                background,
+                self.state.chrome.transparent,
+            );
         }
     }
 
