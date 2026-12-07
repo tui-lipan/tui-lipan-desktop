@@ -1121,14 +1121,17 @@ impl WindowEntry {
         }
     }
 
+    /// Republish the accessibility tree after a pulled frame, or after a change that drew nothing,
+    /// such as an announcement.
     fn sync_accessibility(
-        hosted: &BoxedHostedApp,
+        hosted: &mut BoxedHostedApp,
         window: &mut WindowServices<'_>,
         cell_pixels: [u32; 2],
         frame_pulled: bool,
     ) {
+        let semantics_changed = hosted.take_semantics_changed();
         if window.accessibility_active()
-            && (frame_pulled || window.accessibility_needs_initial_tree())
+            && (frame_pulled || semantics_changed || window.accessibility_needs_initial_tree())
         {
             window.update_accessibility(&hosted.semantics(), cell_pixels);
         }
@@ -1374,7 +1377,7 @@ impl DesktopApp {
         let origin_changed = entry.scene.set_content_origin(origin);
         entry.input.set_content_origin(origin);
         if origin_changed {
-            WindowEntry::sync_accessibility(&entry.hosted, window, entry.cell_pixels, true);
+            WindowEntry::sync_accessibility(&mut entry.hosted, window, entry.cell_pixels, true);
         }
         let cell_pixels = [cell.width, cell.height];
         let grid = grid_for_pixels(viewport.content_size(), cell_pixels);
@@ -1789,7 +1792,7 @@ impl WindowApp for DesktopApp {
             let wait = entry.hosted.advance()?;
             let ops = entry.bridge.flush(&mut update.window, entry.cell_pixels);
             WindowEntry::sync_accessibility(
-                &entry.hosted,
+                &mut entry.hosted,
                 &mut update.window,
                 entry.cell_pixels,
                 false,
@@ -1889,7 +1892,7 @@ impl WindowApp for DesktopApp {
                 let [r, g, b, _] = scene.background.0;
                 window.set_chrome_background([r, g, b]);
             }
-            WindowEntry::sync_accessibility(&entry.hosted, window, cell_pixels, pulled_frame);
+            WindowEntry::sync_accessibility(&mut entry.hosted, window, cell_pixels, pulled_frame);
             let key_at = match step {
                 PresentationStep::Presented { .. } => entry.pending_key_at.take(),
                 PresentationStep::NoPresent(DrawStatus::Continue) => {
