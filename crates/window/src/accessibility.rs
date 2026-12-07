@@ -385,10 +385,13 @@ impl AccessibilityTree {
 
         let role = map_role(semantic, parent_role);
         let mut node = Node::new(role);
-        node.set_bounds(cell_rect_to_pixels(semantic.bounds, cell_pixels));
-        if semantic.bounds.w == 0 || semantic.bounds.h == 0 {
+        if semantic.bounds.w > 0 && semantic.bounds.h > 0 {
+            node.set_bounds(cell_rect_to_pixels(semantic.bounds, cell_pixels));
+        } else if semantic.live == SemanticLive::Off {
             node.set_hidden();
         }
+        // A live region without cells, such as `Context::announce`, stays exposed and unbounded:
+        // empty bounds would drop it from a clipping parent.
 
         apply_identity_and_states(&mut node, semantic, role);
         apply_actions(&mut node, semantic);
@@ -1280,6 +1283,95 @@ mod tests {
         })
         .expect("live alert");
         assert_eq!(live_node.live(), Live::Assertive);
+    }
+
+    /// Records what a platform adapter would announce: a live node it shows, added or renamed.
+    #[derive(Default)]
+    struct Announcements(Vec<String>);
+    impl TreeChangeHandler for Announcements {
+        fn node_added(&mut self, node: &NodeRef) {
+            self.record(None, node);
+        }
+        fn node_updated(&mut self, old: &NodeRef, new: &NodeRef) {
+            self.record(Some(old), new);
+        }
+        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+        fn node_removed(&mut self, _: &NodeRef) {}
+    }
+    impl Announcements {
+        fn record(&mut self, old: Option<&NodeRef>, new: &NodeRef) {
+            let shown =
+                accesskit_consumer::common_filter(new) == accesskit_consumer::FilterResult::Include;
+            if shown
+                && new.live() != Live::Off
+                && let Some(label) = new.label()
+                && old.and_then(NodeRef::label).as_deref() != Some(label.as_str())
+            {
+                self.0.push(label);
+            }
+        }
+    }
+
+    struct Announcer;
+    impl Component for Announcer {
+        type Message = ();
+        type Properties = ();
+        type State = u8;
+
+        fn create_state(&self, (): &()) -> u8 {
+            0
+        }
+
+        fn on_key(&mut self, _: KeyEvent, ctx: &mut Context<Self>) -> KeyUpdate {
+            ctx.state += 1;
+            let message = format!("Copied {} lines", ctx.state);
+            ctx.announce(message, SemanticLive::Polite);
+            KeyUpdate::handled(Update::none())
+        }
+
+        fn update(&mut self, (): (), _: &mut Context<Self>) -> Update {
+            Update::none()
+        }
+
+        fn view(&self, _: &Context<Self>) -> Element {
+            Text::new("body").into()
+        }
+    }
+
+    /// An announcement occupies no cells and draws no frame, yet assistive technology hears it.
+    #[test]
+    fn announcements_reach_assistive_technology() {
+        let profile = HostProfile::new(
+            20,
+            4,
+            PixelSize {
+                width: 10,
+                height: 20,
+            },
+        );
+        let mut app = HostedApp::new(App::new(), Announcer, (), profile, ()).expect("hosted app");
+        pump_hosted(&mut app);
+        let mut builder = AccessibilityTree::new();
+        let initial = builder
+            .build_update(&app.semantics(), "Demo", [10, 20], [200, 80], [0, 0])
+            .expect("initial tree");
+        let mut consumer = ConsumerTree::new(initial, true);
+        let mut heard = Announcements::default();
+
+        for expected in ["Copied 1 lines", "Copied 2 lines"] {
+            app.dispatch(HostEvent::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyMods::NONE,
+            )));
+            pump_hosted(&mut app);
+            assert!(app.take_semantics_changed());
+            let diff = builder
+                .build_update(&app.semantics(), "Demo", [10, 20], [200, 80], [0, 0])
+                .expect("announcement diff");
+            consumer.update_and_process_changes(diff, &mut heard);
+            assert_eq!(heard.0.last().map(String::as_str), Some(expected));
+        }
+        assert_eq!(heard.0.len(), 2);
     }
 
     #[test]

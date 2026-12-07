@@ -44,6 +44,8 @@ Element::from(Button::new("×"))
   carries the message; it replaces that text as the accessible name.
 - `Element::semantic_live(SemanticLive::Polite | SemanticLive::Assertive)` marks a node as a live
   region so updates to its text are announced.
+- `ctx.announce(message, SemanticLive::Polite)` announces status that no widget on screen shows,
+  such as a mode change or a finished copy, without a frame.
 
 ## Linux (AT-SPI)
 
