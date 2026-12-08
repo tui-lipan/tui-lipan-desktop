@@ -702,9 +702,10 @@ struct PresentationDriver {
     /// A frame handed out by `HostedApp::frame` has not been presented yet (`Busy`, `Occluded`,
     /// `ZeroSize`, or `Lost`) and must be pulled and reported when the window can draw again.
     unpresented: bool,
-    /// A GPU/surface loss occurred while redrawing a retained scene; the next draw must repaint
-    /// even if `HostedApp::frame` returns `None`.
-    lost_repaint_pending: bool,
+    /// A retained-scene repaint has not completed yet (after GPU/surface loss, or after an
+    /// expose/resize redraw was skipped); the next draw must repaint even if `HostedApp::frame`
+    /// returns `None` and `exposed` is `false`.
+    retained_repaint_pending: bool,
     /// Most recent generation returned by `HostedApp::frame`, whether presented yet or not.
     last_handed_gen: Option<u64>,
     /// Consecutive transient loss recovery attempts.
@@ -719,7 +720,7 @@ impl PresentationDriver {
     fn on_suspend(&mut self, hosted: &mut BoxedHostedApp, scene: &mut FrameScene) {
         scene.mark_full_damage();
         self.frame_ready = false;
-        self.lost_repaint_pending = true;
+        self.retained_repaint_pending = true;
         if let Some(gen_id) = self.last_handed_gen {
             hosted.presented(gen_id, PresentOutcome::Lost);
         }
@@ -738,7 +739,7 @@ impl PresentationDriver {
         mut on_frame_pulled: impl FnMut(),
     ) -> Result<PresentationStep, DesktopError> {
         let should_pull = self.frame_ready || self.unpresented;
-        let force_repaint = exposed || self.lost_repaint_pending;
+        let force_repaint = exposed || self.retained_repaint_pending;
         self.frame_ready = false;
 
         if should_pull {
@@ -765,16 +766,18 @@ impl PresentationDriver {
                 );
             }
 
-            // `frame()` returned `None`: only repaint if the window surface itself was exposed or
-            // recovering from GPU loss. Never paint a frame without damage.
+            // `frame()` returned `None`: only repaint if the window surface itself was exposed,
+            // resized, or recovering from a skipped/lost repaint. Never paint without damage.
             self.unpresented = false;
-            if !force_repaint {
+            let resized = scene.set_size(size);
+            if !force_repaint && !resized {
                 return Ok(PresentationStep::NoPresent(DrawStatus::Continue));
             }
             return self.present_retained(hosted, scene, fonts, target, true, before_present);
         }
 
-        if !force_repaint {
+        let resized = scene.set_size(size);
+        if !force_repaint && !resized {
             return Ok(PresentationStep::NoPresent(DrawStatus::Complete));
         }
         self.present_retained(hosted, scene, fonts, target, false, before_present)
@@ -802,7 +805,7 @@ impl PresentationDriver {
             Ok(Outcome::Presented) => {
                 scene.submitted();
                 self.unpresented = false;
-                self.lost_repaint_pending = false;
+                self.retained_repaint_pending = false;
                 self.loss_recoveries = 0;
                 hosted.presented(gen_id, PresentOutcome::Presented);
                 Ok(PresentationStep::Presented {
@@ -812,7 +815,7 @@ impl PresentationDriver {
             Ok(Outcome::Unchanged) => {
                 scene.submitted();
                 self.unpresented = false;
-                self.lost_repaint_pending = false;
+                self.retained_repaint_pending = false;
                 self.loss_recoveries = 0;
                 hosted.presented(gen_id, PresentOutcome::Presented);
                 Ok(PresentationStep::NoPresent(DrawStatus::Continue))
@@ -851,7 +854,7 @@ impl PresentationDriver {
         before_present: impl FnOnce(),
     ) -> Result<PresentationStep, DesktopError> {
         if scene.scene().is_none() {
-            self.lost_repaint_pending = false;
+            self.retained_repaint_pending = false;
             return Ok(PresentationStep::NoPresent(if continue_after {
                 DrawStatus::Continue
             } else {
@@ -873,25 +876,34 @@ impl PresentationDriver {
         match render_result {
             Ok(Outcome::Presented) => {
                 scene.submitted();
-                self.lost_repaint_pending = false;
+                self.retained_repaint_pending = false;
                 self.loss_recoveries = 0;
                 Ok(PresentationStep::Presented {
                     continue_update: continue_after,
                 })
             }
-            Ok(Outcome::Unchanged | Outcome::Skipped(Skip::ZeroSize | Skip::Occluded)) => {
-                if !matches!(render_result, Ok(Outcome::Skipped(_))) {
-                    self.lost_repaint_pending = false;
-                }
+            Ok(Outcome::Unchanged) => {
+                self.retained_repaint_pending = false;
                 Ok(PresentationStep::NoPresent(if continue_after {
                     DrawStatus::Continue
                 } else {
                     DrawStatus::Complete
                 }))
             }
-            Ok(Outcome::Skipped(Skip::Busy)) => Ok(PresentationStep::NoPresent(
-                DrawStatus::RetryAt(Instant::now() + BUSY_RETRY_DELAY),
-            )),
+            Ok(Outcome::Skipped(Skip::ZeroSize | Skip::Occluded)) => {
+                self.retained_repaint_pending = true;
+                Ok(PresentationStep::NoPresent(if continue_after {
+                    DrawStatus::Continue
+                } else {
+                    DrawStatus::Complete
+                }))
+            }
+            Ok(Outcome::Skipped(Skip::Busy)) => {
+                self.retained_repaint_pending = true;
+                Ok(PresentationStep::NoPresent(DrawStatus::RetryAt(
+                    Instant::now() + BUSY_RETRY_DELAY,
+                )))
+            }
             Err(err @ (RenderError::DeviceLost(_) | RenderError::Surface(_))) => {
                 self.handle_loss(hosted, scene, target, err)
             }
@@ -908,7 +920,7 @@ impl PresentationDriver {
     ) -> Result<PresentationStep, DesktopError> {
         scene.mark_full_damage();
         target.reset_after_loss();
-        self.lost_repaint_pending = true;
+        self.retained_repaint_pending = true;
         if let Some(gen_id) = self.last_handed_gen {
             hosted.presented(gen_id, PresentOutcome::Lost);
         }
@@ -2059,6 +2071,7 @@ mod tests {
         expose_calls: usize,
         reset_calls: usize,
         seen_damage: Vec<RenderDamage>,
+        seen_sizes: Vec<PixelSize>,
     }
 
     impl FakeTarget {
@@ -2071,6 +2084,7 @@ mod tests {
                 expose_calls: 0,
                 reset_calls: 0,
                 seen_damage: Vec::new(),
+                seen_sizes: Vec::new(),
             }
         }
     }
@@ -2088,6 +2102,7 @@ mod tests {
             before_present: impl FnOnce(),
         ) -> std::result::Result<Outcome, RenderError> {
             self.render_calls += 1;
+            self.seen_sizes.push(scene.size);
             if let Some(surface) = scene.surfaces.first() {
                 self.seen_damage.push(surface.damage.clone());
             }
@@ -2445,6 +2460,65 @@ mod tests {
             }
         );
         assert_eq!(h.target.seen_damage.last(), Some(&RenderDamage::Full));
+        assert!(h.target.outcomes.is_empty());
+    }
+
+    #[test]
+    fn presentation_driver_resizes_retained_scene_and_retries_busy_expose() {
+        let mut h = TestHarness::new([
+            Ok(Outcome::Presented),
+            Ok(Outcome::Presented),
+            Ok(Outcome::Skipped(Skip::Busy)),
+            Ok(Outcome::Presented),
+        ]);
+
+        // Initial frame presents at the exact cell-grid pixel size.
+        let initial = h.size;
+        assert_eq!(h.hosted.advance().expect("advance"), Wait::Now);
+        h.driver.set_frame_ready(true);
+        assert_eq!(
+            h.draw(false),
+            PresentationStep::Presented {
+                continue_update: true
+            }
+        );
+        assert_eq!(h.hosted.advance().expect("advance"), Wait::Idle);
+        assert_eq!(h.target.seen_sizes, vec![initial]);
+
+        // Sub-cell resize: the cell grid does not change so HostedApp stays idle, yet the
+        // retained scene must immediately present at the new physical pixel size rather than
+        // keeping the stale buffer dimensions until the next app frame.
+        let subcell_a = PixelSize {
+            width: initial.width + 5,
+            height: initial.height + 7,
+        };
+        h.size = subcell_a;
+        assert_eq!(
+            h.draw(true),
+            PresentationStep::Presented {
+                continue_update: false
+            }
+        );
+        assert_eq!(h.target.seen_sizes.last(), Some(&subcell_a));
+
+        // If a retained resize/expose draw hits Busy, the retry arrives with exposed=false and
+        // must still repaint the retained scene at the latest physical size.
+        let subcell_b = PixelSize {
+            width: initial.width + 2,
+            height: initial.height + 3,
+        };
+        h.size = subcell_b;
+        assert!(matches!(
+            h.draw(true),
+            PresentationStep::NoPresent(DrawStatus::RetryAt(_))
+        ));
+        assert_eq!(
+            h.draw(false),
+            PresentationStep::Presented {
+                continue_update: false
+            }
+        );
+        assert_eq!(h.target.seen_sizes.last(), Some(&subcell_b));
         assert!(h.target.outcomes.is_empty());
     }
 

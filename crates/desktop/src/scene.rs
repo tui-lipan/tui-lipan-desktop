@@ -162,6 +162,21 @@ impl FrameScene {
         }
     }
 
+    /// Updates the retained scene's target pixel size without discarding its converted rows.
+    ///
+    /// Returns `true` when a retained scene existed and its pixel size changed (for example, on a
+    /// sub-cell window resize that left the cell grid unchanged).
+    pub(crate) fn set_size(&mut self, size: PixelSize) -> bool {
+        let Some(retained) = &mut self.retained else {
+            return false;
+        };
+        if retained.scene.size == size {
+            return false;
+        }
+        retained.scene.size = size;
+        true
+    }
+
     /// Generation of the most recently converted frame, if retained.
     pub fn generation(&self) -> Option<u64> {
         self.retained.as_ref().map(|retained| retained.generation)
