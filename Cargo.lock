@@ -4472,9 +4472,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan"
-version = "0.53.0"
+version = "0.54.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da2350c0ff420ee1ee5048a1ab90580cdff7731dc253347184d1fd2281495363"
+checksum = "e75bc97dc15da683bc7ccee87ca37e26a21d623c8ad537918775cf291dc2d4d7"
 dependencies = [
  "alacritty_terminal",
  "arboard",
@@ -4512,7 +4512,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "png",
  "serde_json",
@@ -4525,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop-render"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "png",
  "pollster",
@@ -4536,7 +4536,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop-text"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -4551,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop-window"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -4581,9 +4581,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-macro"
-version = "0.53.0"
+version = "0.54.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "150bdd885a45827ec128a30c68ab3cff42c3b9e3c18e40a9bc602f54cdfda33d"
+checksum = "196c6ca55715cbf6d449032f4b78cfdef9d7ea5c57adde25d443656332c8dabb"
 dependencies = [
  "prettyplease",
  "proc-macro-crate",
