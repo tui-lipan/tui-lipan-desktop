@@ -49,7 +49,9 @@ pub const CAPTURE_DELAY_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS";
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(16);
 const LOSS_RECOVERY_DELAY: Duration = Duration::from_millis(50);
 const MAX_LOSS_RECOVERIES: u8 = 5;
-const DEFAULT_MAX_SURFACES: usize = 16;
+/// Room for every pane of a busy workspace to keep a surface of its own, twice over while a
+/// workspace switch shows two, plus the overlays above them.
+const DEFAULT_MAX_SURFACES: usize = 32;
 
 /// Errors returned by [`run`], [`run_with_props`], [`render_offscreen`], and
 /// [`render_offscreen_with_props`].
