@@ -66,6 +66,7 @@ enum WindowAction {
 }
 
 struct BridgeState {
+    window: Option<HostWindowId>,
     clipboard: Option<Arc<ClipboardService>>,
     live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
     color_scheme: Option<ColorScheme>,
@@ -88,6 +89,7 @@ pub(crate) struct ServiceBridge {
 
 impl ServiceBridge {
     pub(crate) fn new(
+        window: Option<HostWindowId>,
         clipboard: Option<Arc<ClipboardService>>,
         live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
         color_scheme: Option<ColorScheme>,
@@ -95,6 +97,7 @@ impl ServiceBridge {
     ) -> Self {
         Self {
             state: Rc::new(RefCell::new(BridgeState {
+                window,
                 clipboard,
                 live_windows,
                 color_scheme,
@@ -410,6 +413,10 @@ impl HostServices for DesktopHostServices {
         true
     }
 
+    fn window_id(&self) -> Option<HostWindowId> {
+        self.state.borrow().window
+    }
+
     fn open_window(&mut self, request: WindowRequest, reply: Reply<HostWindowId>) {
         self.state
             .borrow_mut()
@@ -599,9 +606,16 @@ mod tests {
     fn host_services_bridge_reports_palette_scheme_and_immediate_actions() {
         let palette = Palette::dark();
         let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
-        let bridge = ServiceBridge::new(None, live, Some(ColorScheme::Dark), &palette);
+        let bridge = ServiceBridge::new(
+            Some(HostWindowId(1)),
+            None,
+            live,
+            Some(ColorScheme::Dark),
+            &palette,
+        );
         let mut host = bridge.host_services();
 
+        assert_eq!(host.window_id(), Some(HostWindowId(1)));
         assert_eq!(host.color_scheme(), Ok(HostColorScheme::Dark));
         assert_eq!(host.palette(), Ok(palette.to_host_colors()));
         assert!(!host.supports_drag_and_drop());
@@ -628,7 +642,13 @@ mod tests {
     fn async_replies_round_trip_through_service_bridge_events() {
         let palette = Palette::dark();
         let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
-        let bridge = ServiceBridge::new(None, live, Some(ColorScheme::Dark), &palette);
+        let bridge = ServiceBridge::new(
+            Some(HostWindowId(1)),
+            None,
+            live,
+            Some(ColorScheme::Dark),
+            &palette,
+        );
         let profile = HostProfile::new(
             40,
             4,
@@ -716,6 +736,7 @@ mod tests {
     #[test]
     fn host_services_queues_live_window_controls() {
         let bridge = ServiceBridge::new(
+            None,
             None,
             Rc::new(RefCell::new(HashSet::new())),
             None,

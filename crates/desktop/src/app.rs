@@ -1641,6 +1641,7 @@ impl WindowApp for DesktopApp {
         }
 
         let bridge = ServiceBridge::new(
+            Some(id),
             Some(window.clipboard_handle()),
             Rc::clone(&self.live_windows),
             effective_scheme,
@@ -2687,6 +2688,7 @@ mod tests {
 
     fn test_bridge(live: &Rc<RefCell<HashSet<HostWindowId>>>) -> ServiceBridge {
         ServiceBridge::new(
+            None,
             None,
             Rc::clone(live),
             Some(ColorScheme::Dark),

@@ -10,6 +10,7 @@ Supported operating systems, display servers and native window services.
 | IME enable and caret rectangle | Supported (X11 uses position only) | Supported | Supported |
 | Attention request (bell) | `xdg_activation_v1` on Wayland; `WM_HINTS` on X11 (cleared on focus) | Dock bounce | Taskbar flash |
 | Launcher activation | Wayland activation token or X11 startup ID; the window manager decides focus | Rozi second launch checked in the desktop session. Finder pending. | Rozi second launch checked in the desktop session. Explorer pending. |
+| Focus another window (`focus_window`) | Wayland: a token from the focused window, else an attention request; X11: supported | Supported | Supported |
 | System color scheme and live changes | XDG Desktop Portal (`org.freedesktop.appearance`) | Supported | Supported |
 | Window chrome | Light or dark Wayland client-side decorations. The compositor or window manager draws server-side decorations. | Themed title bar with native controls, or the system title bar | Windows 11 caption and text colors adapt to the app background |
 | App icon | X11 window icon. Wayland uses the app ID and desktop entry. | Dock | Title bar and taskbar |
