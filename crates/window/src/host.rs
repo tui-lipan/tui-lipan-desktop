@@ -23,6 +23,7 @@ use crate::accessibility::AccessibilityAdapter;
 use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
+use crate::dnd::DndInput;
 use crate::drag_drop::DragDropBatcher;
 use crate::icon::WindowIcon;
 use crate::input::{Input, InputTranslator, KeyReport, MacosOptionAsAlt};
@@ -695,6 +696,11 @@ impl<A: WindowApp> Host<A> {
         }
         for (id, input) in self.shared.drag_and_drop.drain() {
             if let Some(window) = self.windows.get_mut(&id) {
+                if let DndInput::Event { event, .. } = &input
+                    && event.event == tui_lipan::dnd::TerminalEvent::DragStarted
+                {
+                    window.translator.drag_started();
+                }
                 window.enqueue(Input::DragAndDrop(input));
                 window.update_pending = true;
             }
@@ -1035,6 +1041,9 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         } else {
             return;
         }
+        if let Some(report) = drag_pointer(&event) {
+            self.shared.drag_and_drop.pointer(host_id, report);
+        }
         match event {
             WindowEvent::Resized(size) => {
                 if let Some(window) = self.windows.get_mut(&host_id) {
@@ -1226,6 +1235,29 @@ fn initial_system_color_scheme(
         None
     } else {
         window.theme().map(ColorScheme::from)
+    }
+}
+
+/// What a window event means for drag gestures: the primary button and where the pointer is.
+fn drag_pointer(event: &WindowEvent) -> Option<crate::dnd::PointerReport> {
+    use crate::dnd::PointerReport;
+    match event {
+        WindowEvent::CursorMoved { position, .. } => {
+            Some(PointerReport::Moved(crate::input::Pointer {
+                x: position.x,
+                y: position.y,
+            }))
+        }
+        WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Left,
+            ..
+        } => Some(if state.is_pressed() {
+            PointerReport::Pressed
+        } else {
+            PointerReport::Released
+        }),
+        _ => None,
     }
 }
 

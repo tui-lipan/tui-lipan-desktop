@@ -4,6 +4,7 @@
 //! device receives the drags for all of a client's surfaces. See `dev/design/drag-and-drop.md`.
 
 mod core;
+mod drag;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland;
 
@@ -18,6 +19,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 pub use self::core::DndInput;
+pub(crate) use self::core::PointerReport;
 use self::core::{Chunk, Core, OfferId};
 use crate::host::Waker;
 use crate::input::Pointer;
@@ -60,7 +62,7 @@ impl DragAndDrop {
             return;
         }
         #[cfg(all(unix, not(target_os = "macos")))]
-        let service = Native::new(display).map(|native| Service {
+        let service = Native::new(display, &waker).map(|native| Service {
             core: Core::default(),
             native,
             surfaces: HashMap::new(),
@@ -87,6 +89,14 @@ impl DragAndDrop {
         #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(surface) = Native::surface_id(window) {
             service.surfaces.insert(surface, (id, Arc::clone(window)));
+            service.native.open(id, window);
+        }
+    }
+
+    /// The pointer moved in window `id`, or its primary button went down or up.
+    pub(crate) fn pointer(&self, id: HostWindowId, report: PointerReport) {
+        if let Some(service) = self.service.borrow_mut().as_mut() {
+            service.core.pointer(id, report);
         }
     }
 
@@ -107,6 +117,7 @@ impl DragAndDrop {
                 ..
             } = service;
             core.close(id, &mut native.backend(&data.0, waker));
+            native.close(id);
         }
     }
 
@@ -181,6 +192,7 @@ impl DragAndDrop {
                     }
                     wayland::Report::Leave => core.leave(&mut backend),
                     wayland::Report::Drop => core.drop(&mut backend),
+                    wayland::Report::Source(report) => core.source_report(report, &mut backend),
                 }
             }
             while let Ok((offer, index, chunk)) = data.1.try_recv() {

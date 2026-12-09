@@ -13,7 +13,11 @@ use tui_lipan::dnd::{
 };
 use tui_lipan::host::HostWindowId;
 
+use super::drag::{Image, Source, SourceReport};
 use crate::input::Pointer;
+
+/// How far a held button moves, in physical pixels, before it is a drag gesture.
+const GESTURE_DISTANCE: f64 = 6.0;
 
 /// A platform's handle on a drop in progress.
 pub(crate) type OfferId = u64;
@@ -26,6 +30,33 @@ pub(crate) trait Backend {
     fn read(&mut self, offer: OfferId, index: u32, mime: &str) -> Result<(), DndError>;
     /// The drop is over: `operation` is what the window did, [`DropOperation::None`] if nothing.
     fn finish(&mut self, offer: OfferId, operation: DropOperation, dropped: bool);
+    /// Start dragging out of `window`, which holds the pointer, showing `image` beside it.
+    fn start_drag(
+        &mut self,
+        window: HostWindowId,
+        mimes: &[Arc<str>],
+        operations: DropOperations,
+        image: Option<&Image>,
+    ) -> Result<(), DndError>;
+    /// Show another image during the drag, or none.
+    fn show_image(&mut self, image: Option<&Image>);
+    /// End the drag under way.
+    fn cancel_drag(&mut self);
+}
+
+/// The pointer in a window, as far as drag gestures go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PointerReport {
+    Moved(Pointer),
+    Pressed,
+    Released,
+}
+
+/// A button held in a window, where it went down, and whether the app has heard of the gesture.
+struct Held {
+    window: HostWindowId,
+    origin: Pointer,
+    gestured: bool,
 }
 
 /// Part of the data read for a drop.
@@ -54,6 +85,7 @@ pub enum DndInput {
 #[derive(Default)]
 struct WindowState {
     accepting: bool,
+    offering: bool,
     client_id: Option<u32>,
 }
 
@@ -75,6 +107,10 @@ struct Drop {
 pub(crate) struct Core {
     windows: HashMap<HostWindowId, WindowState>,
     drop: Option<Drop>,
+    /// Where the pointer last was in each window.
+    pointers: HashMap<HostWindowId, Pointer>,
+    held: Option<Held>,
+    source: Option<Source>,
     out: Vec<(HostWindowId, DndInput)>,
 }
 
@@ -87,6 +123,13 @@ impl Core {
     /// Forget a closed window, giving up any drop over it.
     pub(crate) fn close(&mut self, window: HostWindowId, backend: &mut dyn Backend) {
         self.windows.remove(&window);
+        self.pointers.remove(&window);
+        self.held.take_if(|held| held.window == window);
+        if let Some(source) = self.source.take_if(|source| source.window == window)
+            && source.started
+        {
+            backend.cancel_drag();
+        }
         if let Some(drop) = self.drop.take_if(|drop| drop.window == window) {
             backend.finish(drop.offer, DropOperation::None, drop.dropped);
         }
@@ -156,18 +199,199 @@ impl Core {
                     backend.finish(drop.offer, operation, drop.dropped);
                 }
             }
-            // Dragging out of a window is not implemented yet.
-            ProgramCommand::Offer { .. } | ProgramCommand::StartDrag => {
-                self.emit(
-                    window,
-                    TerminalEvent::DragFailed(DndError::new(ErrorCode::PermissionDenied)),
-                    None,
-                );
+            ProgramCommand::OfferDrags { .. } => {
+                state.offering = true;
+                state.client_id = command.client_id;
             }
-            // A local drop has no remote entries or directory handles to free, and dragging out
-            // is not offered until it is implemented.
+            ProgramCommand::StopOfferingDrags => state.offering = false,
+            command => self.drag_command(window, command, backend),
+        }
+    }
+
+    /// A command about dragging out of `window`.
+    fn drag_command(
+        &mut self,
+        window: HostWindowId,
+        command: ProgramCommand,
+        backend: &mut dyn Backend,
+    ) {
+        let holds = self.held.as_ref().is_some_and(|held| held.window == window);
+        let source = self
+            .source
+            .as_mut()
+            .filter(|source| source.window == window);
+        match command {
+            ProgramCommand::Offer { operations, mimes } => {
+                if self.source.as_ref().is_some_and(|source| source.started) || !holds {
+                    // Only a held button starts a drag, and only one at a time.
+                    self.drag_failed(window, ErrorCode::PermissionDenied);
+                    return;
+                }
+                self.source = Some(Source::new(window, operations, mimes));
+            }
+            ProgramCommand::PresentData {
+                mime_index,
+                bytes,
+                end,
+            } => {
+                let Some(source) = source.filter(|source| !source.started) else {
+                    return;
+                };
+                if let Err(error) = source.present_data(mime_index, &bytes, end) {
+                    self.source = None;
+                    self.emit(window, TerminalEvent::DragFailed(error), None);
+                }
+            }
+            ProgramCommand::PresentImage {
+                image,
+                format,
+                width,
+                height,
+                bytes,
+                end,
+                ..
+            } => {
+                if let Some(source) = source {
+                    source.present_image(image, format, (width, height), &bytes, end);
+                }
+            }
+            ProgramCommand::ChangeImage { index } => {
+                if let Some(source) = source.filter(|source| source.started) {
+                    backend.show_image(source.image(index as usize));
+                }
+            }
+            ProgramCommand::StartDrag => {
+                let Some(source) = source.filter(|source| !source.started && holds) else {
+                    self.drag_failed(window, ErrorCode::PermissionDenied);
+                    return;
+                };
+                let started =
+                    backend.start_drag(window, &source.mimes, source.operations, source.image(0));
+                match started {
+                    Ok(()) => {
+                        source.started = true;
+                        // The platform holds the pointer now; the press ends without a release.
+                        self.held = None;
+                        self.emit(window, TerminalEvent::DragStarted, None);
+                    }
+                    Err(error) => {
+                        self.source = None;
+                        self.emit(window, TerminalEvent::DragFailed(error), None);
+                    }
+                }
+            }
+            ProgramCommand::DragData {
+                mime_index,
+                bytes,
+                end,
+            } => {
+                if let Some(source) = source {
+                    source.answer(mime_index, bytes, end);
+                }
+            }
+            ProgramCommand::DragDataError { mime_index, .. } => {
+                if let Some(source) = source {
+                    source.refuse(mime_index);
+                }
+            }
+            ProgramCommand::CancelDrag | ProgramCommand::DragError(_) => {
+                let Some(source) = self.source.take_if(|source| source.window == window) else {
+                    return;
+                };
+                if source.started {
+                    backend.cancel_drag();
+                    self.emit(window, TerminalEvent::DragFinished { canceled: true }, None);
+                }
+            }
+            // A local drop has no remote entries or directory handles to free.
             _ => {}
         }
+    }
+
+    fn drag_failed(&mut self, window: HostWindowId, code: ErrorCode) {
+        self.emit(window, TerminalEvent::DragFailed(DndError::new(code)), None);
+    }
+
+    /// The pointer moved, or its primary button went down or up, in `window`.
+    pub(crate) fn pointer(&mut self, window: HostWindowId, report: PointerReport) {
+        match report {
+            PointerReport::Moved(position) => {
+                self.pointers.insert(window, position);
+                let Some(held) = self.held.as_mut().filter(|held| held.window == window) else {
+                    return;
+                };
+                let moved = (position.x - held.origin.x).hypot(position.y - held.origin.y);
+                let offering = self
+                    .windows
+                    .get(&window)
+                    .is_some_and(|state| state.offering);
+                if held.gestured || moved < GESTURE_DISTANCE || !offering {
+                    return;
+                }
+                held.gestured = true;
+                let origin = held.origin;
+                self.emit(
+                    window,
+                    TerminalEvent::DragGesture {
+                        position: DragPosition::default(),
+                    },
+                    Some(origin),
+                );
+            }
+            PointerReport::Pressed => {
+                let origin = self
+                    .pointers
+                    .get(&window)
+                    .copied()
+                    .unwrap_or(Pointer { x: 0.0, y: 0.0 });
+                self.held = Some(Held {
+                    window,
+                    origin,
+                    gestured: false,
+                });
+            }
+            PointerReport::Released => {
+                self.held = None;
+                // An offer never started is withdrawn with the press that allowed it.
+                self.source.take_if(|source| !source.started);
+            }
+        }
+    }
+
+    /// What the native drag out of a window reported.
+    pub(crate) fn source_report(&mut self, report: SourceReport, backend: &mut dyn Backend) {
+        let Some(source) = self.source.as_mut().filter(|source| source.started) else {
+            return;
+        };
+        let window = source.window;
+        let event = match report {
+            SourceReport::Accepted(mime) => {
+                let Some(mime_index) = mime.as_deref().and_then(|mime| source.index_of(mime))
+                else {
+                    return;
+                };
+                TerminalEvent::DragAccepted { mime_index }
+            }
+            SourceReport::Action(operation) => TerminalEvent::DragActionChanged { operation },
+            SourceReport::Send { mime, sink } => {
+                let Some(mime_index) = source.index_of(&mime) else {
+                    // Not on offer: the sink closes unwritten.
+                    return;
+                };
+                if source.send(mime_index, sink) {
+                    return;
+                }
+                TerminalEvent::DragDataRequested { mime_index }
+            }
+            SourceReport::Dropped => TerminalEvent::DragDropped,
+            SourceReport::Finished | SourceReport::Cancelled => {
+                let canceled = matches!(report, SourceReport::Cancelled);
+                self.source = None;
+                backend.cancel_drag();
+                TerminalEvent::DragFinished { canceled }
+            }
+        };
+        self.emit(window, event, None);
     }
 
     fn request(&mut self, window: HostWindowId, target: DataTarget, backend: &mut dyn Backend) {
@@ -431,6 +655,8 @@ mod tests {
         Answer(DropOperation, Option<String>),
         Read(u32, String),
         Finish(DropOperation, bool),
+        Start(Vec<String>, Option<(u32, u32)>),
+        Cancel,
     }
 
     #[derive(Default)]
@@ -449,6 +675,25 @@ mod tests {
 
         fn finish(&mut self, _: OfferId, operation: DropOperation, dropped: bool) {
             self.0.push(Call::Finish(operation, dropped));
+        }
+
+        fn start_drag(
+            &mut self,
+            _: HostWindowId,
+            mimes: &[Arc<str>],
+            _: DropOperations,
+            image: Option<&Image>,
+        ) -> Result<(), DndError> {
+            let mimes = mimes.iter().map(ToString::to_string).collect();
+            let size = image.map(|image| (image.width, image.height));
+            self.0.push(Call::Start(mimes, size));
+            Ok(())
+        }
+
+        fn show_image(&mut self, _: Option<&Image>) {}
+
+        fn cancel_drag(&mut self) {
+            self.0.push(Call::Cancel);
         }
     }
 
@@ -596,5 +841,147 @@ mod tests {
         assert_eq!(native.0[2], Call::Finish(DropOperation::Copy, true));
         let heard = core.take();
         assert_eq!(heard, [(WINDOW, DndInput::Files(vec!["/tmp/a b".into()]))]);
+    }
+
+    use std::io::Write;
+    use std::sync::{Arc as SharedArc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(SharedArc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn written(sink: &Sink, expected: &[u8]) -> bool {
+        (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            *sink.0.lock().unwrap() == expected
+        })
+    }
+
+    /// A press that moves far enough is a gesture for a window that offers drags. Its drag starts
+    /// with the image the app sent, data sent ahead answers a target at once, and other types are
+    /// asked of the app and written as it answers.
+    #[test]
+    fn a_drag_out_starts_from_a_gesture_and_answers_the_target() {
+        let (mut core, mut native) = (Core::default(), Recorder::default());
+        core.command(
+            WINDOW,
+            command(ProgramCommand::OfferDrags { machine_id: None }),
+            &mut native,
+        );
+        core.pointer(WINDOW, PointerReport::Moved(AT));
+        core.pointer(WINDOW, PointerReport::Pressed);
+        core.pointer(WINDOW, PointerReport::Moved(Pointer { x: 12.0, y: 21.0 }));
+        assert!(
+            events(&mut core).is_empty(),
+            "a small move is not a gesture"
+        );
+        core.pointer(WINDOW, PointerReport::Moved(Pointer { x: 30.0, y: 20.0 }));
+        let heard = core.take();
+        assert!(matches!(
+            &heard[..],
+            [(_, DndInput::Event { event, position: Some(AT) })]
+                if matches!(event.event, TerminalEvent::DragGesture { .. })
+        ));
+
+        for command_ in [
+            ProgramCommand::Offer {
+                operations: DropOperations::COPY,
+                mimes: mimes(&["text/plain", "application/x-pane"]),
+            },
+            ProgramCommand::PresentData {
+                mime_index: 0,
+                bytes: b"hello".to_vec(),
+                end: true,
+            },
+            ProgramCommand::PresentImage {
+                image: 1,
+                format: tui_lipan::dnd::DragImageFormat::Rgb,
+                width: 1,
+                height: 1,
+                opacity: 1024,
+                bytes: vec![1, 2, 3],
+                end: true,
+            },
+            ProgramCommand::StartDrag,
+        ] {
+            core.command(WINDOW, command(command_), &mut native);
+        }
+        assert_eq!(
+            native.0,
+            [Call::Start(
+                vec!["text/plain".into(), "application/x-pane".into()],
+                Some((1, 1))
+            )]
+        );
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragStarted]
+        ));
+
+        let ahead = Sink::default();
+        core.source_report(
+            SourceReport::Send {
+                mime: "text/plain".into(),
+                sink: Box::new(ahead.clone()),
+            },
+            &mut native,
+        );
+        assert!(written(&ahead, b"hello"));
+        let asked = Sink::default();
+        core.source_report(
+            SourceReport::Send {
+                mime: "application/x-pane".into(),
+                sink: Box::new(asked.clone()),
+            },
+            &mut native,
+        );
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragDataRequested { mime_index: 1 }]
+        ));
+        core.command(
+            WINDOW,
+            command(ProgramCommand::DragData {
+                mime_index: 1,
+                bytes: b"pane 7".to_vec(),
+                end: true,
+            }),
+            &mut native,
+        );
+        assert!(written(&asked, b"pane 7"));
+
+        core.source_report(SourceReport::Finished, &mut native);
+        assert_eq!(native.0.last(), Some(&Call::Cancel));
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragFinished { canceled: false }]
+        ));
+    }
+
+    /// Without a held button there is nothing to drag.
+    #[test]
+    fn an_offer_without_a_held_button_fails() {
+        let (mut core, mut native) = (Core::default(), Recorder::default());
+        core.command(
+            WINDOW,
+            command(ProgramCommand::Offer {
+                operations: DropOperations::COPY,
+                mimes: mimes(&["text/plain"]),
+            }),
+            &mut native,
+        );
+        core.command(WINDOW, command(ProgramCommand::StartDrag), &mut native);
+        assert!(native.0.is_empty());
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragFailed(_), TerminalEvent::DragFailed(_)]
+        ));
     }
 }

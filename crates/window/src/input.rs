@@ -463,6 +463,11 @@ impl InputTranslator {
         }
     }
 
+    /// A native drag took the pointer: the buttons held for it are released without a report.
+    pub(crate) fn drag_started(&mut self) {
+        self.buttons.clear();
+    }
+
     pub(crate) fn leave(&mut self) -> Input {
         self.position = None;
         Input::PointerLeft
@@ -1128,6 +1133,16 @@ mod tests {
                 kind: MouseKind::Up(MouseButton::Left),
                 ..
             })
+        ));
+        // A native drag takes the pointer, and its release never arrives.
+        input.button(WinitButton::Left, ElementState::Pressed);
+        input.drag_started();
+        assert!(matches!(
+            input.motion(position),
+            Input::Pointer {
+                kind: MouseKind::Moved,
+                ..
+            }
         ));
         input.button(WinitButton::Left, ElementState::Pressed);
         input.focus(false);

@@ -31,6 +31,16 @@ pub(crate) enum WindowOp {
     },
     Focus(HostWindowId),
     Close(HostWindowId),
+    DragAndDrop(tui_lipan::dnd::TaggedCommand),
+    /// A text drag image to draw with the window's fonts, then send on as pixels.
+    DragLabel {
+        client_id: Option<u32>,
+        image: u32,
+        text: String,
+        /// The font size relative to the window's, as a fraction.
+        scale: (u32, u32),
+        opaque: bool,
+    },
 }
 
 /// Font changes are applied before the host's next layout and frame.
@@ -69,6 +79,8 @@ enum WindowAction {
 struct BridgeState {
     window: Option<HostWindowId>,
     drag_and_drop: bool,
+    /// A text drag image still arriving.
+    drag_label: Vec<u8>,
     clipboard: Option<Arc<ClipboardService>>,
     live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
     color_scheme: Option<ColorScheme>,
@@ -101,6 +113,7 @@ impl ServiceBridge {
             state: Rc::new(RefCell::new(BridgeState {
                 window,
                 drag_and_drop: false,
+                drag_label: Vec::new(),
                 clipboard,
                 live_windows,
                 color_scheme,
@@ -143,6 +156,36 @@ impl ServiceBridge {
         self.state.borrow_mut().palette = palette.to_host_colors();
     }
 
+    /// The window op for a drag-and-drop command; a text image is collected until it is whole.
+    fn drag_op(&self, command: tui_lipan::dnd::TaggedCommand) -> Option<WindowOp> {
+        use tui_lipan::dnd::{DragImageFormat, ProgramCommand};
+        let ProgramCommand::PresentImage {
+            image,
+            format: DragImageFormat::Text,
+            width,
+            height,
+            opacity,
+            bytes,
+            end,
+        } = command.command
+        else {
+            return Some(WindowOp::DragAndDrop(command));
+        };
+        let mut state = self.state.borrow_mut();
+        state.drag_label.extend_from_slice(&bytes);
+        if !end {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&std::mem::take(&mut state.drag_label)).into_owned();
+        Some(WindowOp::DragLabel {
+            client_id: command.client_id,
+            image,
+            text,
+            scale: (width, height),
+            opaque: opacity >= 512,
+        })
+    }
+
     /// Applies queued host service actions onto the active native window, returning any
     /// multi-window lifecycle operations for `DesktopApp` to execute.
     pub(crate) fn flush(
@@ -155,7 +198,9 @@ impl ServiceBridge {
         for action in actions {
             match action {
                 WindowAction::SetTitle(title) => window.set_title(&title),
-                WindowAction::DragAndDrop(command) => window.drag_and_drop(command),
+                WindowAction::DragAndDrop(command) => {
+                    window_ops.extend(self.drag_op(command));
+                }
                 WindowAction::Activate(token, reply) => window.activate(token, reply),
                 WindowAction::SetPointer(cursor) => window.set_pointer(cursor),
                 WindowAction::SetCaretArea(Some(area)) => {

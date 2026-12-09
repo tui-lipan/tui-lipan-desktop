@@ -3,6 +3,7 @@
 //! The only crate an application depends on. It connects the runtime, the window and the renderer.
 
 mod app;
+mod drag_label;
 mod font;
 mod input;
 mod palette;

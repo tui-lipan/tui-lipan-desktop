@@ -7,18 +7,27 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use tui_lipan::dnd::{DndError, DropOperation, DropOperations, ErrorCode};
+use tui_lipan::host::HostWindowId;
 use wayland_client::backend::{Backend as WaylandBackend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use winit::event_loop::OwnedDisplayHandle;
@@ -28,6 +37,7 @@ use winit::raw_window_handle::{
 use winit::window::Window;
 
 use super::core::{Backend, Chunk, OfferId};
+use super::drag::{Image, SourceReport};
 use crate::host::Waker;
 
 /// The most a single drop read keeps, as the protocol's floor for data sent ahead.
@@ -51,6 +61,8 @@ pub(super) enum Report {
     Actions(DropOperations),
     Leave,
     Drop,
+    /// About the drag out of one of our windows.
+    Source(SourceReport),
 }
 
 struct Offer {
@@ -69,20 +81,44 @@ struct Queue {
     /// The latest clipboard offer, which this device also receives and must free.
     selection: Option<WlDataOffer>,
     reports: Vec<Report>,
+    /// A pointer of our own, for the serial of the press that a drag out needs.
+    pointer: Option<WlPointer>,
+    press_serial: Option<u32>,
+}
+
+/// A drag out of one of our windows, and the image beside the pointer.
+struct Drag {
+    source: WlDataSource,
+    icon: Option<(WlSurface, i32)>,
+    buffer: Option<WlBuffer>,
 }
 
 pub(super) struct Wayland {
     connection: Connection,
     queue: EventQueue<Queue>,
     state: Queue,
+    manager: WlDataDeviceManager,
+    device: WlDataDevice,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    /// Each window's surface, on this connection, and the window for its scale.
+    origins: HashMap<HostWindowId, (WlSurface, Arc<Window>)>,
+    drag: Option<Drag>,
+    /// Stops the reader thread.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     /// Our display connection must outlive every proxy above.
     _display: OwnedDisplayHandle,
-    _device: WlDataDevice,
+}
+
+impl Drop for Wayland {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Wayland {
     /// Bind a data device on winit's connection, or `None` off Wayland or without one.
-    pub(super) fn new(display: &OwnedDisplayHandle) -> Option<Self> {
+    pub(super) fn new(display: &OwnedDisplayHandle, waker: &Waker) -> Option<Self> {
         let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
             return None;
         };
@@ -94,28 +130,47 @@ impl Wayland {
         let (globals, mut queue) = registry_queue_init::<Queue>(&connection).ok()?;
         let handle = queue.handle();
         let manager: WlDataDeviceManager = globals.bind(&handle, 3..=3, ()).ok()?;
-        let seat: WlSeat = globals.bind(&handle, 1..=1, ()).ok()?;
+        let seat: WlSeat = globals.bind(&handle, 1..=5, ()).ok()?;
+        let compositor: Option<WlCompositor> = globals.bind(&handle, 4..=4, ()).ok();
+        let shm: Option<WlShm> = globals.bind(&handle, 1..=1, ()).ok();
         let device = manager.get_data_device(&seat, &handle, ());
         let mut state = Queue::default();
         queue.roundtrip(&mut state).ok()?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spawn_reader(connection.clone(), waker.clone(), Arc::clone(&stop));
         Some(Self {
             connection,
             queue,
             state,
+            manager,
+            device,
+            compositor,
+            shm,
+            origins: HashMap::new(),
+            drag: None,
+            stop,
             _display: display.clone(),
-            _device: device,
         })
+    }
+
+    /// Let drags start from `window`'s surface.
+    pub(super) fn open(&mut self, id: HostWindowId, window: &Arc<Window>) {
+        let Some(surface) = surface_object(window)
+            .and_then(|object| WlSurface::from_id(&self.connection, object).ok())
+        else {
+            return;
+        };
+        self.origins.insert(id, (surface, Arc::clone(window)));
+    }
+
+    /// Forget a closed window's surface.
+    pub(super) fn close(&mut self, id: HostWindowId) {
+        self.origins.remove(&id);
     }
 
     /// The protocol id of `window`'s surface, which drag events name.
     pub(super) fn surface_id(window: &Window) -> Option<u32> {
-        let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // SAFETY: the window owns this wl_surface while it is borrowed here.
-        let id =
-            unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) };
-        id.ok().map(|id| id.protocol_id())
+        surface_object(window).map(|id| id.protocol_id())
     }
 
     /// Handle what arrived since the last call.
@@ -141,6 +196,138 @@ impl Wayland {
     fn offer(&self, id: OfferId) -> Option<&Offer> {
         self.state.offers.values().find(|offer| offer.id == id)
     }
+
+    /// A shared-memory buffer holding `image` at `scale`, padded to a whole number of its pixels.
+    fn buffer(&self, image: &Image, scale: u32) -> Option<WlBuffer> {
+        let shm = self.shm.as_ref()?;
+        let width = image.width.div_ceil(scale) * scale;
+        let height = image.height.div_ceil(scale) * scale;
+        let stride = width.checked_mul(4)?;
+        let size = i32::try_from(stride.checked_mul(height)?).ok()?;
+        let mut bytes = vec![0; usize::try_from(size).ok()?];
+        for (row, pixels) in image
+            .pixels
+            .chunks_exact(image.width as usize * 4)
+            .enumerate()
+        {
+            let start = row * stride as usize;
+            for (at, rgba) in pixels.chunks_exact(4).enumerate() {
+                bytes[start + at * 4..start + at * 4 + 4]
+                    .copy_from_slice(&premultiplied_bgra(rgba));
+            }
+        }
+        let fd = rustix::fs::memfd_create("tui-lipan-drag-image", rustix::fs::MemfdFlags::CLOEXEC)
+            .ok()?;
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&bytes).ok()?;
+        let handle = self.queue.handle();
+        let pool = shm.create_pool(file.as_fd(), size, &handle, ());
+        let buffer = pool.create_buffer(
+            0,
+            i32::try_from(width).ok()?,
+            i32::try_from(height).ok()?,
+            i32::try_from(stride).ok()?,
+            wl_shm::Format::Argb8888,
+            &handle,
+            (),
+        );
+        pool.destroy();
+        Some(buffer)
+    }
+
+    /// Put `image` on the drag icon, or clear it.
+    fn show(&self, icon: &WlSurface, scale: i32, image: Option<&Image>) -> Option<WlBuffer> {
+        let buffer = image.and_then(|image| self.buffer(image, scale.unsigned_abs()));
+        icon.set_buffer_scale(scale);
+        icon.attach(buffer.as_ref(), 0, 0);
+        if let Some(image) = image {
+            icon.damage_buffer(
+                0,
+                0,
+                i32::try_from(image.width).unwrap_or(i32::MAX),
+                i32::try_from(image.height).unwrap_or(i32::MAX),
+            );
+        }
+        icon.commit();
+        buffer
+    }
+
+    fn end_drag(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            drag.source.destroy();
+            if let Some((icon, _)) = drag.icon {
+                icon.destroy();
+            }
+            if let Some(buffer) = drag.buffer {
+                buffer.destroy();
+            }
+            let _ = self.connection.flush();
+        }
+    }
+}
+
+/// Read the socket for our queue and wake the loop when something arrives for it.
+///
+/// Winit reads the socket too, but only wakes for its own events: while another app has the
+/// pointer, a drop target's request for our data would wait until something else woke the loop,
+/// and give up first. Readers share the socket through libwayland's prepare-and-read protocol.
+fn spawn_reader(connection: Connection, waker: Waker, stop: Arc<std::sync::atomic::AtomicBool>) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::sync::atomic::Ordering;
+    // Bounded, so that a reader waiting on us is never held for long.
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    let _ = std::thread::Builder::new()
+        .name("wayland-dnd-read".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Some(guard) = connection.prepare_read() else {
+                    // Events already wait in our queue: hand them to the loop.
+                    if connection.backend().dispatch_inner_queue().is_err() {
+                        return;
+                    }
+                    let _ = waker.wake();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                let ready = {
+                    let fd = guard.connection_fd();
+                    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+                    poll(&mut fds, Some(&timeout)).is_ok_and(|count| count > 0)
+                };
+                if !ready {
+                    // Dropping the guard cancels the read.
+                    continue;
+                }
+                match guard.read() {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        let _ = waker.wake();
+                    }
+                    Err(wayland_client::backend::WaylandError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return,
+                }
+            }
+        });
+}
+
+/// `window`'s surface, as an object of winit's connection.
+fn surface_object(window: &Window) -> Option<ObjectId> {
+    let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: the window owns this wl_surface while it is borrowed here.
+    unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()
+}
+
+/// One straight-alpha RGBA pixel as Wayland's premultiplied little-endian ARGB.
+fn premultiplied_bgra(rgba: &[u8]) -> [u8; 4] {
+    let alpha = u16::from(rgba[3]);
+    let scale = |channel: u8| u8::try_from((u16::from(channel) * alpha + 127) / 255).unwrap_or(255);
+    [scale(rgba[2]), scale(rgba[1]), scale(rgba[0]), rgba[3]]
 }
 
 pub(super) struct NativeDrop<'a> {
@@ -239,6 +426,78 @@ impl Backend for NativeDrop<'_> {
         found.proxy.destroy();
         let _ = self.wayland.connection.flush();
     }
+
+    fn start_drag(
+        &mut self,
+        window: HostWindowId,
+        mimes: &[Arc<str>],
+        operations: DropOperations,
+        image: Option<&Image>,
+    ) -> Result<(), DndError> {
+        let wayland = &mut *self.wayland;
+        wayland.end_drag();
+        let (origin, handle) = wayland
+            .origins
+            .get(&window)
+            .ok_or_else(|| DndError::new(ErrorCode::Invalid))?;
+        let queue = wayland.queue.handle();
+        let source = wayland.manager.create_data_source(&queue, ());
+        for mime in mimes {
+            source.offer(mime.to_string());
+        }
+        let mut actions = DndAction::empty();
+        if operations.copy {
+            actions |= DndAction::Copy;
+        }
+        if operations.move_ {
+            actions |= DndAction::Move;
+        }
+        source.set_actions(actions);
+        #[allow(clippy::cast_possible_truncation)]
+        let scale = handle.scale_factor().round().clamp(1.0, 8.0) as i32;
+        let icon = image.and(wayland.compositor.as_ref()).map(|compositor| {
+            let icon = compositor.create_surface(&queue, ());
+            // The image must not take the pointer: the compositor would find it under the
+            // pointer and take it for the drop target.
+            let region = compositor.create_region(&queue, ());
+            icon.set_input_region(Some(&region));
+            region.destroy();
+            icon
+        });
+        let buffer = icon
+            .as_ref()
+            .and_then(|icon| wayland.show(icon, scale, image));
+        // Compositors that check it want the press holding the pointer; without one seen, 0.
+        let serial = wayland.state.press_serial.unwrap_or(0);
+        wayland
+            .device
+            .start_drag(Some(&source), origin, icon.as_ref(), serial);
+        let _ = wayland.connection.flush();
+        wayland.drag = Some(Drag {
+            source,
+            icon: icon.map(|icon| (icon, scale)),
+            buffer,
+        });
+        Ok(())
+    }
+
+    fn show_image(&mut self, image: Option<&Image>) {
+        let wayland = &mut *self.wayland;
+        let Some((icon, scale)) = wayland.drag.as_ref().and_then(|drag| drag.icon.clone()) else {
+            return;
+        };
+        let buffer = wayland.show(&icon, scale, image);
+        if let Some(drag) = wayland.drag.as_mut()
+            && let Some(old) = std::mem::replace(&mut drag.buffer, buffer)
+        {
+            old.destroy();
+        }
+        let _ = wayland.connection.flush();
+    }
+
+    fn cancel_drag(&mut self) {
+        self.wayland.end_drag();
+    }
 }
 
 fn action(operation: DropOperation) -> DndAction {
@@ -272,8 +531,94 @@ impl Dispatch<WlRegistry, GlobalListContents> for Queue {
     }
 }
 
-wayland_client::delegate_noop!(Queue: ignore WlSeat);
 wayland_client::delegate_noop!(Queue: ignore WlDataDeviceManager);
+wayland_client::delegate_noop!(Queue: WlCompositor);
+wayland_client::delegate_noop!(Queue: ignore WlShm);
+wayland_client::delegate_noop!(Queue: WlShmPool);
+wayland_client::delegate_noop!(Queue: WlRegion);
+wayland_client::delegate_noop!(Queue: ignore WlBuffer);
+wayland_client::delegate_noop!(Queue: ignore WlSurface);
+
+impl Dispatch<WlSeat, ()> for Queue {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        (): &(),
+        _: &Connection,
+        queue: &QueueHandle<Self>,
+    ) {
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(capabilities),
+        } = event
+        else {
+            return;
+        };
+        let has_pointer = capabilities.contains(wl_seat::Capability::Pointer);
+        if has_pointer && state.pointer.is_none() {
+            state.pointer = Some(seat.get_pointer(queue, ()));
+        } else if !has_pointer && let Some(pointer) = state.pointer.take() {
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+            state.press_serial = None;
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for Queue {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            state.press_serial = Some(serial);
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for Queue {
+    fn event(
+        state: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let report = match event {
+            wl_data_source::Event::Target { mime_type } => SourceReport::Accepted(mime_type),
+            wl_data_source::Event::Send { mime_type, fd } => SourceReport::Send {
+                mime: mime_type,
+                sink: Box::new(std::fs::File::from(fd)),
+            },
+            wl_data_source::Event::Cancelled => SourceReport::Cancelled,
+            wl_data_source::Event::DndDropPerformed => SourceReport::Dropped,
+            wl_data_source::Event::DndFinished => SourceReport::Finished,
+            wl_data_source::Event::Action { dnd_action } => {
+                let operations = operations(dnd_action);
+                SourceReport::Action(if operations.move_ {
+                    DropOperation::Move
+                } else if operations.copy {
+                    DropOperation::Copy
+                } else {
+                    DropOperation::None
+                })
+            }
+            _ => return,
+        };
+        state.reports.push(Report::Source(report));
+    }
+}
 
 impl Dispatch<WlDataOffer, ()> for Queue {
     fn event(

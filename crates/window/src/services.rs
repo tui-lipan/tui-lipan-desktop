@@ -368,6 +368,11 @@ impl<'a> WindowServices<'a> {
         }
     }
 
+    /// The window these services act on.
+    pub fn id(&self) -> HostWindowId {
+        self.id
+    }
+
     /// Whether this window can drag and drop through the protocol.
     pub fn drag_and_drop_supported(&self) -> bool {
         self.drag_and_drop.supported()

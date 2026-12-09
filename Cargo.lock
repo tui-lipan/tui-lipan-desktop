@@ -4521,6 +4521,7 @@ dependencies = [
  "tui-lipan-desktop-render",
  "tui-lipan-desktop-text",
  "tui-lipan-desktop-window",
+ "unicode-width",
 ]
 
 [[package]]
@@ -4564,6 +4565,7 @@ dependencies = [
  "objc2-user-notifications 0.3.2",
  "open",
  "png",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "softbuffer",

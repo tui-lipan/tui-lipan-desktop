@@ -17,6 +17,7 @@ tui-lipan.workspace = true
 tui-lipan-desktop-text.workspace = true
 tui-lipan-desktop-render.workspace = true
 tui-lipan-desktop-window.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 png.workspace = true

@@ -1265,9 +1265,57 @@ impl DesktopApp {
                 }
                 WindowOp::Focus(id) => window.focus_window(id),
                 WindowOp::Close(id) => window.close_window(id),
+                WindowOp::DragAndDrop(command) => window.drag_and_drop(command),
+                WindowOp::DragLabel {
+                    client_id,
+                    image,
+                    text,
+                    scale,
+                    opaque,
+                } => {
+                    if let Some(command) = self.drag_label(window, image, &text, scale, opaque)? {
+                        window.drag_and_drop(tui_lipan::dnd::TaggedCommand { client_id, command });
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Draw a text drag image with `window`'s fonts and colors, as the pixels to send on.
+    fn drag_label(
+        &mut self,
+        window: &WindowServices<'_>,
+        image: u32,
+        text: &str,
+        (numerator, denominator): (u32, u32),
+        opaque: bool,
+    ) -> Result<Option<tui_lipan::dnd::ProgramCommand>, DesktopError> {
+        let relative = if numerator == 0 || denominator == 0 {
+            1.0
+        } else {
+            (f64::from(numerator) / f64::from(denominator)).clamp(0.25, 4.0)
+        };
+        let id = window.id();
+        let fonts = self.shared_fonts_for_window(id);
+        let palette = self.windows.get(&id).map_or_else(
+            || self.options.palette.resolve(window.color_scheme()),
+            |entry| entry.scene.palette().clone(),
+        );
+        let scale = self.effective_font_scale(window.viewport().scale);
+        let mut fonts = fonts.at_scale(ScaleFactor(scale.0 * relative))?;
+        let Some(label) = crate::drag_label::render(&mut fonts, text, &palette, opaque) else {
+            return Ok(None);
+        };
+        Ok(Some(tui_lipan::dnd::ProgramCommand::PresentImage {
+            image,
+            format: tui_lipan::dnd::DragImageFormat::Rgba,
+            width: label.width,
+            height: label.height,
+            opacity: 1024,
+            bytes: label.pixels,
+            end: true,
+        }))
     }
 
     fn apply_font_requests(&mut self, id: HostWindowId) -> Result<bool, DesktopError> {
