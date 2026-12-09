@@ -13,11 +13,32 @@ use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, NativeKey, Pointer,
 pub(crate) struct InputAdapter {
     last_cell: Option<CellPointer>,
     origin: [u32; 2],
+    window_size: [u32; 2],
 }
 
 impl InputAdapter {
     pub(crate) fn set_content_origin(&mut self, origin: [u32; 2]) {
         self.origin = origin;
+    }
+
+    pub(crate) fn set_window_size(&mut self, size: [u32; 2]) {
+        self.window_size = size;
+    }
+
+    fn is_outside_window(&self, pointer: Pointer, cell_pixels: [u32; 2], grid: [u16; 2]) -> bool {
+        let [w, h] = if self.window_size == [0, 0] {
+            [
+                self.origin[0]
+                    .saturating_mul(2)
+                    .saturating_add(u32::from(grid[0]).saturating_mul(cell_pixels[0])),
+                self.origin[1]
+                    .saturating_mul(2)
+                    .saturating_add(u32::from(grid[1]).saturating_mul(cell_pixels[1])),
+            ]
+        } else {
+            self.window_size
+        };
+        pointer.x < 0.0 || pointer.y < 0.0 || pointer.x >= f64::from(w) || pointer.y >= f64::from(h)
     }
 
     fn content_pointer(&self, pointer: Pointer) -> Pointer {
@@ -50,20 +71,37 @@ impl InputAdapter {
                 kind,
                 mods,
             } => {
-                let cell = position
-                    .and_then(|pointer| self.content_pointer(pointer).cell(cell_pixels, grid))
-                    .or_else(|| matches!(kind, MouseKind::Up(_)).then_some(self.last_cell)?);
-                if let Some(cell) = cell {
+                let inside_cell = position
+                    .and_then(|pointer| self.content_pointer(pointer).cell(cell_pixels, grid));
+                if let Some(cell) = inside_cell {
                     self.last_cell = Some(cell);
                     out.push(HostEvent::Pointer(make_pointer(
                         map_mouse_kind(*kind),
                         cell,
                         cell_pixels,
                         *mods,
+                        false,
                     )));
-                } else if self.origin != [0, 0]
-                    && matches!(kind, MouseKind::Moved | MouseKind::Drag(_))
-                {
+                } else if matches!(kind, MouseKind::Drag(_) | MouseKind::Up(_)) {
+                    let outside =
+                        position.is_none_or(|p| self.is_outside_window(p, cell_pixels, grid));
+                    let clamped = position
+                        .and_then(|pointer| {
+                            self.content_pointer(pointer)
+                                .clamped_cell(cell_pixels, grid)
+                        })
+                        .or(self.last_cell);
+                    if let Some(cell) = clamped {
+                        self.last_cell = Some(cell);
+                        out.push(HostEvent::Pointer(make_pointer(
+                            map_mouse_kind(*kind),
+                            cell,
+                            cell_pixels,
+                            *mods,
+                            outside,
+                        )));
+                    }
+                } else if self.origin != [0, 0] && matches!(kind, MouseKind::Moved) {
                     out.push(HostEvent::PointerLeft);
                 }
             }
@@ -172,9 +210,11 @@ fn make_pointer(
     cell: CellPointer,
     cell_pixels: [u32; 2],
     modifiers: KeyMods,
+    outside: bool,
 ) -> HostPointer {
     let mut pointer = HostPointer::new(kind, cell.column, cell.row);
     pointer.sub_cell = Some(cell_sub_pixel(cell, cell_pixels));
+    pointer.outside = outside;
     pointer.modifiers = modifiers;
     pointer
 }
@@ -447,9 +487,99 @@ mod tests {
             [HostEvent::Pointer(pointer)] => {
                 assert_eq!((pointer.column, pointer.row), (2, 1));
                 assert_eq!(pointer.sub_cell, Some((3, 5)));
+                assert!(!pointer.outside);
             }
             other => panic!("expected pointer event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn drag_and_release_outside_window_clamp_to_edge_with_outside_flag() {
+        let mut adapter = InputAdapter::default();
+        adapter.set_content_origin([10, 10]);
+        adapter.set_window_size([120, 120]);
+        let mut out = Vec::new();
+
+        // Press inside the grid.
+        adapter.translate(
+            &Input::Pointer {
+                position: Some(Pointer { x: 25.0, y: 35.0 }),
+                kind: MouseKind::Down(MouseButton::Left),
+                mods: KeyMods::NONE,
+            },
+            [10, 20],
+            [10, 5],
+            &mut out,
+        );
+        out.clear();
+
+        // Drag inside the top/left window padding stays outside=false.
+        adapter.translate(
+            &Input::Pointer {
+                position: Some(Pointer { x: 4.0, y: 4.0 }),
+                kind: MouseKind::Drag(MouseButton::Left),
+                mods: KeyMods::NONE,
+            },
+            [10, 20],
+            [10, 5],
+            &mut out,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [HostEvent::Pointer(HostPointer {
+                kind: HostPointerKind::Drag(MouseButton::Left),
+                column: 0,
+                row: 0,
+                outside: false,
+                ..
+            })]
+        ));
+        out.clear();
+
+        // Drag genuinely outside the OS window sets outside=true and clamps to nearest edge.
+        adapter.translate(
+            &Input::Pointer {
+                position: Some(Pointer { x: 150.0, y: 35.0 }),
+                kind: MouseKind::Drag(MouseButton::Left),
+                mods: KeyMods::NONE,
+            },
+            [10, 20],
+            [10, 5],
+            &mut out,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [HostEvent::Pointer(HostPointer {
+                kind: HostPointerKind::Drag(MouseButton::Left),
+                column: 9,
+                row: 1,
+                outside: true,
+                ..
+            })]
+        ));
+        out.clear();
+
+        // Release outside the window also delivers outside=true.
+        adapter.translate(
+            &Input::Pointer {
+                position: Some(Pointer { x: 150.0, y: 35.0 }),
+                kind: MouseKind::Up(MouseButton::Left),
+                mods: KeyMods::NONE,
+            },
+            [10, 20],
+            [10, 5],
+            &mut out,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [HostEvent::Pointer(HostPointer {
+                kind: HostPointerKind::Up(MouseButton::Left),
+                column: 9,
+                row: 1,
+                outside: true,
+                ..
+            })]
+        ));
     }
 
     /// Native key reports replayed through the window's translation, this adapter and tui-lipan,

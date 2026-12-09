@@ -181,6 +181,29 @@ impl Pointer {
         })
     }
 
+    /// Returns the cell under the pointer, clamping out-of-bounds coordinates to the nearest edge
+    /// pixel of the grid. Used during active pointer drags that travel outside the window.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn clamped_cell(self, cell_pixels: [u32; 2], grid: [u16; 2]) -> Option<CellPointer> {
+        if grid[0] == 0
+            || grid[1] == 0
+            || cell_pixels[0] == 0
+            || cell_pixels[1] == 0
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+        {
+            return None;
+        }
+        let [width, height] = cell_pixels.map(f64::from);
+        let max_x = (f64::from(grid[0]) * width - 1.0).max(0.0);
+        let max_y = (f64::from(grid[1]) * height - 1.0).max(0.0);
+        let clamped = Self {
+            x: self.x.clamp(0.0, max_x),
+            y: self.y.clamp(0.0, max_y),
+        };
+        clamped.cell(cell_pixels, grid)
+    }
+
     pub fn event(
         self,
         cell_pixels: [u32; 2],

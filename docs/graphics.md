@@ -6,8 +6,8 @@ opacity, and images.
 
 ## Surfaces
 
-Eligible overlays (command palettes, opaque modals including those with `transform_bg` dim or tint
-backdrops, popovers, and solid-background toasts) are composited as separate surfaces above the
+Eligible overlays (command palettes, opaque modals including those with `dim_by` or `transform_bg`
+dim or tint backdrops, popovers, and solid-background toasts) are composited as separate surfaces above the
 base window up to the host's surface limit (16). Opening, updating, moving, fading, dimming/tinting
 the backdrop, or closing a separate overlay leaves the cells underneath untouched; sliding or
 restacking overlays move at physical-pixel granularity and opacity fades and backdrop `dim`/`tint`

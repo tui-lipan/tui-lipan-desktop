@@ -1388,6 +1388,7 @@ impl DesktopApp {
         let origin = viewport.content_origin();
         let origin_changed = entry.scene.set_content_origin(origin);
         entry.input.set_content_origin(origin);
+        entry.input.set_window_size(viewport.physical_size);
         if origin_changed {
             WindowEntry::sync_accessibility(&mut entry.hosted, window, entry.cell_pixels, true);
         }
@@ -1678,6 +1679,7 @@ impl WindowApp for DesktopApp {
 
         let mut input = InputAdapter::default();
         input.set_content_origin(viewport.content_origin());
+        input.set_window_size(viewport.physical_size);
         let mut entry = WindowEntry {
             shared_fonts,
             hosted: mounted.hosted,

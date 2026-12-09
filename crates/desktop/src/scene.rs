@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use tui_lipan::capture::{CellModifiers, CursorShape as HostCursorShape, UnderlineStyle};
 use tui_lipan::host::{
-    BackdropTransform as HostBackdropTransform, CellRow, Damage as HostDamage, Hyperlink,
-    ImagePlane as HostImagePlane, ImageRecolor, ImageRevision, ImageScene,
-    ImageSource as HostImageSource, ImageSourceKey, PixelRect as HostPixelRect, PresentationFrame,
-    RecolorKey, RecolorTable as HostRecolorTable, Surface as HostSurface,
+    BackdropChannels as HostBackdropChannels, BackdropTransform as HostBackdropTransform, CellRow,
+    Damage as HostDamage, Hyperlink, ImagePlane as HostImagePlane, ImageRecolor, ImageRevision,
+    ImageScene, ImageSource as HostImageSource, ImageSourceKey, PixelRect as HostPixelRect,
+    PresentationFrame, RecolorKey, RecolorTable as HostRecolorTable, Surface as HostSurface,
     SurfaceId as HostSurfaceId,
 };
 use tui_lipan::style::Color;
@@ -348,6 +348,20 @@ impl FrameScene {
         (backdrop, corner_radius, shadow)
     }
 
+    /// A host rect in window pixels, past the content origin.
+    fn window_rect(&self, rect: tui_lipan::host::PixelRect) -> PixelRect {
+        PixelRect {
+            origin: PixelOffset {
+                x: rect.x.saturating_add(self.content_origin.x),
+                y: rect.y.saturating_add(self.content_origin.y),
+            },
+            size: PixelSize {
+                width: rect.width,
+                height: rect.height,
+            },
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     #[allow(clippy::too_many_arguments)]
     fn convert_surface(
@@ -366,18 +380,12 @@ impl FrameScene {
             x: host.origin.x.saturating_add(self.content_origin.x) as f32,
             y: host.origin.y.saturating_add(self.content_origin.y) as f32,
         };
-        let clip = PixelRect {
-            origin: PixelOffset {
-                x: host.clip.x.saturating_add(self.content_origin.x),
-                y: host.clip.y.saturating_add(self.content_origin.y),
-            },
-            size: PixelSize {
-                width: host.clip.width,
-                height: host.clip.height,
-            },
-        };
+        let clip = self.window_rect(host.clip);
+        let shadow_clip = host.shadow_clip.map(|rect| self.window_rect(rect));
+        let chrome_box = host.chrome_box.map(|rect| self.window_rect(rect));
         let opacity = host.opacity.clamp(0.0, 1.0);
         let (backdrop, corner_radius, shadow) = self.convert_surface_chrome(host);
+        let backdrop_text = host.backdrop_channels == HostBackdropChannels::All;
 
         if let (Some((mut prev_surface, mut prev_links)), HostDamage::Rows(damaged)) =
             (previous, host.damage)
@@ -416,8 +424,11 @@ impl FrameScene {
             prev_surface.clip = clip;
             prev_surface.opacity = opacity;
             prev_surface.backdrop = backdrop;
+            prev_surface.backdrop_text = backdrop_text;
             prev_surface.corner_radius = corner_radius;
             prev_surface.shadow = shadow;
+            prev_surface.shadow_clip = shadow_clip;
+            prev_surface.chrome_box = chrome_box;
             // Kept unless the frame says they changed.
             prev_surface.damage = if dirty_rows.is_empty() {
                 RenderDamage::None
@@ -451,8 +462,11 @@ impl FrameScene {
             clip,
             opacity,
             backdrop,
+            backdrop_text,
             corner_radius,
             shadow,
+            shadow_clip,
+            chrome_box,
             columns,
             rows,
             images: Vec::new(),
