@@ -332,6 +332,8 @@ pub struct WindowServices<'a> {
     clipboard: &'a Arc<ClipboardService>,
     urls: &'a UrlOpener,
     notifications: &'a NotificationService,
+    drag_and_drop: &'a crate::dnd::DragAndDrop,
+    id: HostWindowId,
     commands: &'a mut WindowCommands,
     viewport: Viewport,
     _not_send_sync: PhantomData<*const ()>,
@@ -346,6 +348,8 @@ impl<'a> WindowServices<'a> {
         clipboard: &'a Arc<ClipboardService>,
         urls: &'a UrlOpener,
         notifications: &'a NotificationService,
+        drag_and_drop: &'a crate::dnd::DragAndDrop,
+        id: HostWindowId,
         commands: &'a mut WindowCommands,
         viewport: Viewport,
     ) -> Self {
@@ -356,10 +360,23 @@ impl<'a> WindowServices<'a> {
             clipboard,
             urls,
             notifications,
+            drag_and_drop,
+            id,
             commands,
             viewport,
             _not_send_sync: PhantomData,
         }
+    }
+
+    /// Whether this window can drag and drop through the protocol.
+    pub fn drag_and_drop_supported(&self) -> bool {
+        self.drag_and_drop.supported()
+    }
+
+    /// Carry out a drag-and-drop command from the app in this window. What it causes arrives as
+    /// [`Input::DragAndDrop`](crate::Input::DragAndDrop).
+    pub fn drag_and_drop(&mut self, command: tui_lipan::dnd::TaggedCommand) {
+        self.drag_and_drop.command(self.id, command);
     }
 
     /// Queues creation of a new native OS window and returns its assigned [`HostWindowId`].

@@ -49,6 +49,7 @@ pub(crate) enum AppearanceRequest {
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
 enum WindowAction {
     SetTitle(String),
+    DragAndDrop(tui_lipan::dnd::TaggedCommand),
     Activate(Option<ActivationToken>, Reply<ActivationOutcome>),
     SetPointer(PointerCursor),
     SetCaretArea(Option<CellRect>),
@@ -67,6 +68,7 @@ enum WindowAction {
 
 struct BridgeState {
     window: Option<HostWindowId>,
+    drag_and_drop: bool,
     clipboard: Option<Arc<ClipboardService>>,
     live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
     color_scheme: Option<ColorScheme>,
@@ -98,6 +100,7 @@ impl ServiceBridge {
         Self {
             state: Rc::new(RefCell::new(BridgeState {
                 window,
+                drag_and_drop: false,
                 clipboard,
                 live_windows,
                 color_scheme,
@@ -111,6 +114,11 @@ impl ServiceBridge {
                 pending_notifications: HashMap::new(),
             })),
         }
+    }
+
+    /// Whether the window takes part in drag and drop; set before the app starts.
+    pub(crate) fn set_drag_and_drop(&self, supported: bool) {
+        self.state.borrow_mut().drag_and_drop = supported;
     }
 
     pub(crate) fn host_services(&self) -> DesktopHostServices {
@@ -147,6 +155,7 @@ impl ServiceBridge {
         for action in actions {
             match action {
                 WindowAction::SetTitle(title) => window.set_title(&title),
+                WindowAction::DragAndDrop(command) => window.drag_and_drop(command),
                 WindowAction::Activate(token, reply) => window.activate(token, reply),
                 WindowAction::SetPointer(cursor) => window.set_pointer(cursor),
                 WindowAction::SetCaretArea(Some(area)) => {
@@ -415,6 +424,21 @@ impl HostServices for DesktopHostServices {
 
     fn window_id(&self) -> Option<HostWindowId> {
         self.state.borrow().window
+    }
+
+    fn supports_drag_and_drop(&self) -> bool {
+        self.state.borrow().drag_and_drop
+    }
+
+    fn drag_and_drop(&mut self, command: &tui_lipan::dnd::TaggedCommand) -> ServiceResult {
+        let mut state = self.state.borrow_mut();
+        if !state.drag_and_drop {
+            return Err(HostServiceError::Unsupported);
+        }
+        state
+            .actions
+            .push(WindowAction::DragAndDrop(command.clone()));
+        Ok(())
     }
 
     fn open_window(&mut self, request: WindowRequest, reply: Reply<HostWindowId>) {

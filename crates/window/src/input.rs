@@ -249,6 +249,8 @@ pub enum Input {
     TextScaleChanged(f64),
     Clipboard(ClipboardEvent),
     DragDrop(DragDrop),
+    /// Drag and drop through the protocol, or files for a window outside it.
+    DragAndDrop(crate::dnd::DndInput),
     UrlOpened(UrlEvent),
     Notification(NotificationEvent),
     SemanticAction(HostSemanticAction),

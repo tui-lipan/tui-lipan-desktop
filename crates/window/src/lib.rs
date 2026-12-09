@@ -5,6 +5,7 @@ mod activation;
 mod chrome;
 mod clipboard;
 mod color_scheme;
+mod dnd;
 mod drag_drop;
 mod host;
 mod icon;
@@ -22,6 +23,7 @@ pub use clipboard::{
     ClipboardRequestId, ClipboardSelection, ClipboardService, DEFAULT_READ_TIMEOUT,
     MAX_CLIPBOARD_IMAGE_RGBA_BYTES, MAX_CLIPBOARD_PNG_BYTES,
 };
+pub use dnd::DndInput;
 pub use drag_drop::{DragDrop, DragDropSupport};
 pub use host::{
     DrawStatus, Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp, WindowError,

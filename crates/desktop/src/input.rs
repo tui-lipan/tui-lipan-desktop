@@ -1,9 +1,12 @@
 use tui_lipan::core::event::{KeyMods, MouseKind};
+use tui_lipan::dnd::{DragPosition, TerminalEvent};
 use tui_lipan::host::{
     HostEvent, HostPointer, HostPointerKind, HostScroll, HostSize, PixelSize as HostPixelSize,
     Preedit, ScrollDelta as HostScrollDelta,
 };
-use tui_lipan_desktop_window::{CellPointer, DragDrop, Input, NativeKey, Pointer, ScrollDelta};
+use tui_lipan_desktop_window::{
+    CellPointer, DndInput, DragDrop, Input, NativeKey, Pointer, ScrollDelta,
+};
 
 /// Stateful translator from native window inputs to `tui-lipan` host events.
 ///
@@ -46,6 +49,30 @@ impl InputAdapter {
             x: pointer.x - f64::from(self.origin[0]),
             y: pointer.y - f64::from(self.origin[1]),
         }
+    }
+
+    /// Set where a drag event happened: its cell, and its pixel within the content.
+    fn place_drag(
+        &self,
+        event: &mut TerminalEvent,
+        position: Pointer,
+        cell_pixels: [u32; 2],
+        grid: [u16; 2],
+    ) {
+        let (TerminalEvent::DragOver { position: at, .. }
+        | TerminalEvent::Drop { position: at, .. }
+        | TerminalEvent::DragGesture { position: at }) = event
+        else {
+            return;
+        };
+        let content = self.content_pointer(position);
+        let cell = content.clamped_cell(cell_pixels, grid);
+        *at = DragPosition {
+            cell_x: cell.map_or(0, |cell| u32::from(cell.column)),
+            cell_y: cell.map_or(0, |cell| u32::from(cell.row)),
+            pixel_x: whole_pixel(content.x),
+            pixel_y: whole_pixel(content.y),
+        };
     }
 
     /// Translates one native window input into zero or more `tui-lipan` host events.
@@ -124,10 +151,18 @@ impl InputAdapter {
                 }
             }
             Input::Focused(focused) => out.push(HostEvent::Focus(*focused)),
-            Input::DragDrop(DragDrop::DroppedFiles(paths)) => {
+            Input::DragDrop(DragDrop::DroppedFiles(paths))
+            | Input::DragAndDrop(DndInput::Files(paths)) => {
                 if !paths.is_empty() {
                     out.push(HostEvent::FilesDropped(paths.clone()));
                 }
+            }
+            Input::DragAndDrop(DndInput::Event { event, position }) => {
+                let mut event = event.clone();
+                if let Some(position) = position {
+                    self.place_drag(&mut event.event, *position, cell_pixels, grid);
+                }
+                out.push(HostEvent::DragAndDrop(event));
             }
             Input::CloseRequested => out.push(HostEvent::CloseRequested),
             Input::SemanticAction(action) => out.push(HostEvent::SemanticAction(action.clone())),
@@ -229,6 +264,12 @@ fn make_scroll(
     scroll.sub_cell = Some(cell_sub_pixel(cell, cell_pixels));
     scroll.modifiers = modifiers;
     scroll
+}
+
+/// A pixel coordinate within the window, clamped to the protocol's range.
+#[allow(clippy::cast_possible_truncation)]
+fn whole_pixel(value: f64) -> i32 {
+    value.round().clamp(0.0, f64::from(i32::MAX)) as i32
 }
 
 #[cfg(test)]

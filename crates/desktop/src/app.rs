@@ -1647,6 +1647,7 @@ impl WindowApp for DesktopApp {
             effective_scheme,
             scene.palette(),
         );
+        bridge.set_drag_and_drop(window.drag_and_drop_supported());
         let mut profile = HostProfile::new(
             grid[0],
             grid[1],

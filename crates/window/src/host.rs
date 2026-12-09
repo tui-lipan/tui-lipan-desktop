@@ -296,6 +296,7 @@ struct SharedServices {
     urls: UrlOpener,
     notifications: NotificationService,
     color_scheme_watcher: ColorSchemeWatcher,
+    drag_and_drop: crate::dnd::DragAndDrop,
     system_color_scheme: Option<ColorScheme>,
     portal_text_scale: f64,
 }
@@ -307,6 +308,7 @@ impl SharedServices {
             urls: UrlOpener::new(waker.clone()),
             notifications: NotificationService::new(app_name, waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
+            drag_and_drop: crate::dnd::DragAndDrop::new(),
             system_color_scheme: None,
             portal_text_scale: 1.0,
         }
@@ -450,6 +452,8 @@ impl OpenWindow {
             &shared.clipboard,
             &shared.urls,
             &shared.notifications,
+            &shared.drag_and_drop,
+            self.id,
             commands,
             self.viewport,
         )
@@ -617,6 +621,8 @@ impl OpenWindow {
                     &shared.clipboard,
                     &shared.urls,
                     &shared.notifications,
+                    &shared.drag_and_drop,
+                    self.id,
                     commands,
                     self.viewport,
                 ),
@@ -687,6 +693,12 @@ impl<A: WindowApp> Host<A> {
                 window.update_pending = true;
             }
         }
+        for (id, input) in self.shared.drag_and_drop.drain() {
+            if let Some(window) = self.windows.get_mut(&id) {
+                window.enqueue(Input::DragAndDrop(input));
+                window.update_pending = true;
+            }
+        }
         let clipboard = self.shared.clipboard.drain_events();
         let urls = self.shared.urls.drain_events();
         let notifications = self.shared.notifications.drain_events();
@@ -743,6 +755,11 @@ impl<A: WindowApp> Host<A> {
         let attributes =
             chrome::attributes(attributes, options.macos_titlebar, options.icon.as_ref());
         let window = Arc::new(event_loop.create_window(attributes)?);
+        self.shared.drag_and_drop.start(
+            &event_loop.owned_display_handle(),
+            Waker::service(self.proxy.clone()),
+        );
+        self.shared.drag_and_drop.open(id, &window);
         if self.windows.is_empty() {
             chrome::install_icon(options.icon.as_ref());
         }
@@ -854,6 +871,7 @@ impl<A: WindowApp> Host<A> {
         };
         self.by_winit_id.remove(&open.window.id());
         self.order.retain(|existing| *existing != id);
+        self.shared.drag_and_drop.close(id);
         self.app.window_closed(id);
         drop(open);
         if self.windows.is_empty() {
