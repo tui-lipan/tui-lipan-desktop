@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -67,7 +67,11 @@ enum WindowAction {
     Notify {
         notification: Notification,
         reply: Reply,
+        /// Answered when the user clicks the notification, for an app that asked.
+        clicked: Option<Reply>,
     },
+    /// Bring the window forward for a click on a notification it posted.
+    Raise(Option<ActivationToken>),
     OpenUrl {
         url: String,
         reply: Reply,
@@ -92,6 +96,8 @@ struct BridgeState {
     pending_clipboard_writes: HashMap<ClipboardRequestId, Reply>,
     pending_urls: HashMap<UrlOpenId, Reply>,
     pending_notifications: HashMap<NotificationRequestId, Reply>,
+    /// The notifications this window posted that can still be clicked, oldest first.
+    posted_notifications: VecDeque<(NotificationRequestId, Option<Reply>)>,
 }
 
 /// Event-loop-thread bridge between `tui_lipan::host::HostServices` (owned by `HostedApp`) and
@@ -125,6 +131,7 @@ impl ServiceBridge {
                 pending_clipboard_writes: HashMap::new(),
                 pending_urls: HashMap::new(),
                 pending_notifications: HashMap::new(),
+                posted_notifications: VecDeque::new(),
             })),
         }
     }
@@ -216,13 +223,12 @@ impl ServiceBridge {
                 WindowAction::Notify {
                     notification,
                     reply,
+                    clicked,
                 } => {
                     let id = window.notifications().send(notification);
-                    self.state
-                        .borrow_mut()
-                        .pending_notifications
-                        .insert(id, reply);
+                    self.track_notification(id, reply, clicked);
                 }
+                WindowAction::Raise(token) => window.raise(token),
                 WindowAction::OpenUrl { url, reply } => match window.urls().open(&url) {
                     Ok(id) => {
                         self.state.borrow_mut().pending_urls.insert(id, reply);
@@ -272,22 +278,65 @@ impl ServiceBridge {
         }
     }
 
+    /// Answer what this window asked about a notification. Events for every window's
+    /// notifications come to each window.
     pub(crate) fn handle_notification_event(&self, event: &NotificationEvent) {
-        if let NotificationOutcome::Sent(result) = &event.outcome {
-            let reply = self
-                .state
-                .borrow_mut()
-                .pending_notifications
-                .remove(&event.id);
-            if let Some(reply) = reply {
-                reply.answer(
-                    result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|err| map_service_error(err.clone())),
-                );
+        match &event.outcome {
+            NotificationOutcome::Sent(result) => {
+                let reply = self
+                    .state
+                    .borrow_mut()
+                    .pending_notifications
+                    .remove(&event.id);
+                if let Some(reply) = reply {
+                    reply.answer(
+                        result
+                            .as_ref()
+                            .map(|_| ())
+                            .map_err(|err| map_service_error(err.clone())),
+                    );
+                }
+                if result.is_err() {
+                    self.forget_notification(event.id);
+                }
             }
+            NotificationOutcome::Clicked(token) => {
+                let Some((_, clicked)) = self.forget_notification(event.id) else {
+                    return;
+                };
+                self.state
+                    .borrow_mut()
+                    .actions
+                    .push(WindowAction::Raise(token.clone()));
+                if let Some(clicked) = clicked {
+                    clicked.answer(Ok(()));
+                }
+            }
+            NotificationOutcome::Dismissed => {
+                self.forget_notification(event.id);
+            }
+            _ => {}
         }
+    }
+
+    /// Wait for what comes of the notification `id` this window sent.
+    fn track_notification(&self, id: NotificationRequestId, reply: Reply, clicked: Option<Reply>) {
+        let mut state = self.state.borrow_mut();
+        state.pending_notifications.insert(id, reply);
+        state.posted_notifications.push_back((id, clicked));
+    }
+
+    /// Stop following a notification this window posted. `None` if it was not this window's.
+    fn forget_notification(
+        &self,
+        id: NotificationRequestId,
+    ) -> Option<(NotificationRequestId, Option<Reply>)> {
+        let mut state = self.state.borrow_mut();
+        let index = state
+            .posted_notifications
+            .iter()
+            .position(|(posted, _)| *posted == id)?;
+        state.posted_notifications.remove(index)
     }
 
     #[cfg(test)]
@@ -306,6 +355,27 @@ impl ServiceBridge {
 /// `tui_lipan::host::HostServices` implementation backed by [`ServiceBridge`].
 pub(crate) struct DesktopHostServices {
     state: Rc<RefCell<BridgeState>>,
+}
+
+impl DesktopHostServices {
+    fn push_notification(
+        &self,
+        notification: &HostNotification,
+        reply: Reply,
+        clicked: Option<Reply>,
+    ) {
+        self.state.borrow_mut().actions.push(WindowAction::Notify {
+            notification: Notification {
+                summary: notification.title.clone(),
+                body: notification.body.clone(),
+                urgency: NotificationUrgency::Normal,
+                timeout: NotificationTimeout::Default,
+                replaces: None,
+            },
+            reply,
+            clicked,
+        });
+    }
 }
 
 impl HostServices for DesktopHostServices {
@@ -423,16 +493,11 @@ impl HostServices for DesktopHostServices {
     }
 
     fn notify(&mut self, notification: &HostNotification, reply: Reply) {
-        self.state.borrow_mut().actions.push(WindowAction::Notify {
-            notification: Notification {
-                summary: notification.title.clone(),
-                body: notification.body.clone(),
-                urgency: NotificationUrgency::Normal,
-                timeout: NotificationTimeout::Default,
-                replaces: None,
-            },
-            reply,
-        });
+        self.push_notification(notification, reply, None);
+    }
+
+    fn notify_clickable(&mut self, notification: &HostNotification, reply: Reply, clicked: Reply) {
+        self.push_notification(notification, reply, Some(clicked));
     }
 
     fn open_url(&mut self, url: &str, reply: Reply) {
@@ -756,6 +821,7 @@ mod tests {
                 WindowAction::Notify {
                     notification,
                     reply,
+                    ..
                 } => {
                     assert_eq!(notification.summary, "Done");
                     assert_eq!(notification.body, "Built");
@@ -800,6 +866,99 @@ mod tests {
                 height: 18,
             }
         );
+    }
+
+    /// Sends a clickable notification and counts the clicks it hears of.
+    struct ClickProbe;
+
+    impl Component for ClickProbe {
+        type Message = ();
+        type Properties = ();
+        type State = u32;
+
+        fn create_state(&self, _props: &()) -> u32 {
+            0
+        }
+
+        fn init(&mut self, ctx: &mut Context<Self>) -> Update {
+            let clicked = ctx.link().callback(|()| ());
+            let _ = ctx
+                .host()
+                .notify_clickable(&HostNotification::new("Agent", "Waiting"), clicked);
+            Update::none()
+        }
+
+        fn update(&mut self, (): (), ctx: &mut Context<Self>) -> Update {
+            ctx.state += 1;
+            Update::render()
+        }
+
+        fn view(&self, ctx: &Context<Self>) -> Element {
+            Text::new(format!("clicks={}", ctx.state)).into()
+        }
+    }
+
+    #[test]
+    fn a_click_raises_the_window_that_posted_the_notification_and_tells_its_app() {
+        let bridge = ServiceBridge::new(
+            Some(HostWindowId(1)),
+            None,
+            Rc::new(RefCell::new(HashSet::from([HostWindowId(1)]))),
+            None,
+            &Palette::dark(),
+        );
+        let profile = HostProfile::new(
+            20,
+            1,
+            HostPixelSize {
+                width: 8,
+                height: 16,
+            },
+        );
+        let mut hosted =
+            HostedApp::new(App::new(), ClickProbe, (), profile, bridge.host_services())
+                .expect("hosted app");
+        let _ = hosted.advance().expect("advance");
+        let actions = std::mem::take(&mut bridge.state.borrow_mut().actions);
+        let sent = NotificationRequestId(7);
+        for action in actions {
+            if let WindowAction::Notify { reply, clicked, .. } = action {
+                bridge.track_notification(sent, reply, clicked);
+            }
+        }
+        let shown = |hosted: &mut HostedApp<ClickProbe>| {
+            let _ = hosted.advance().expect("advance");
+            let frame = hosted.frame().expect("frame").expect("rendered frame");
+            frame.surfaces[0]
+                .cells
+                .row(0)
+                .filter(|cell| !cell.is_continuation())
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let click = |id| NotificationEvent {
+            id,
+            outcome: NotificationOutcome::Clicked(Some(ActivationToken::new("t".into()))),
+        };
+
+        // Another window's notification is not this window's to raise.
+        bridge.handle_notification_event(&click(NotificationRequestId(8)));
+        assert!(bridge.state.borrow().actions.is_empty());
+
+        bridge.handle_notification_event(&click(sent));
+        assert!(matches!(
+            bridge.state.borrow().actions.as_slice(),
+            [WindowAction::Raise(Some(token))] if token.as_str() == "t"
+        ));
+        assert!(shown(&mut hosted).starts_with("clicks=1"));
+
+        bridge.state.borrow_mut().actions.clear();
+        bridge.handle_notification_event(&click(sent));
+        assert!(
+            bridge.state.borrow().actions.is_empty(),
+            "one click per notification"
+        );
+        assert!(shown(&mut hosted).starts_with("clicks=1"));
     }
 
     #[test]

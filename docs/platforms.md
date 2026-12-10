@@ -21,6 +21,7 @@ Supported operating systems, display servers and native window services.
 | Drag and drop (text) | Unsupported | Unsupported | Unsupported |
 | Open URL | `xdg-open` (no shell) | `/usr/bin/open` (no shell) | `ShellExecuteExW` (no shell) |
 | Desktop notifications | Freedesktop D-Bus (`org.freedesktop.Notifications`) | `UNUserNotificationCenter` (app bundle required) | Windows Toast (`ToastNotificationManager`) |
+| Clicking a notification brings its window forward | With servers that support actions. On Wayland, the window takes focus only if the server sends an activation token. | Supported | While the app runs |
 
 Wayland clipboard access currently requires a compositor exposing `zwlr_data_control_manager_v1`
 or `ext_data_control_manager_v1` (such as wlroots compositors and KWin); compositors without it
