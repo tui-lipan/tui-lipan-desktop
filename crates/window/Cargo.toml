@@ -56,7 +56,7 @@ objc2-user-notifications.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 open.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 
 
 [lints]

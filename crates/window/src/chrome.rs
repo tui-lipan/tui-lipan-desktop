@@ -30,9 +30,15 @@ pub(crate) fn attributes(
     #[cfg(windows)]
     let attributes = {
         use winit::platform::windows::WindowAttributesExtWindows;
-        attributes.with_taskbar_icon(icon.map(|icon| icon.native.clone()))
+        attributes.with_taskbar_icon(icon.map(|icon| icon.large.clone()))
     };
     attributes
+}
+
+/// The sides of Windows' small and large icons, in pixels at the system scale.
+#[cfg(windows)]
+pub(crate) fn icon_sides() -> (u32, u32) {
+    windows::icon_sides()
 }
 
 pub(crate) fn install_icon(icon: Option<&WindowIcon>) {
