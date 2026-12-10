@@ -37,6 +37,9 @@ pub(crate) trait Backend {
     fn show_image(&mut self, image: Option<&Image>);
     /// End the drag under way.
     fn cancel_drag(&mut self);
+    /// `window` accepts drops, with these extra types. Platforms that deliver only the types a
+    /// window registered beforehand register them here.
+    fn accept(&mut self, _window: HostWindowId, _mimes: &[Arc<str>]) {}
 }
 
 /// The pointer in a window, as far as drag gestures go.
@@ -160,9 +163,10 @@ impl Core {
                     None,
                 );
             }
-            ProgramCommand::AcceptDrops { .. } => {
+            ProgramCommand::AcceptDrops { mimes } => {
                 state.accepting = true;
                 state.client_id = command.client_id;
+                backend.accept(window, &mimes);
             }
             ProgramCommand::StopAcceptingDrops => {
                 state.accepting = false;
@@ -530,7 +534,7 @@ impl Core {
     }
 
     /// The source changed what it allows.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     pub(crate) fn actions(&mut self, operations: DropOperations) {
         if let Some(position) = self
             .drop

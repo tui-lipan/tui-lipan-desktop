@@ -3,19 +3,10 @@
 //! One service serves every window of the process: a drag spans windows, and on Wayland one data
 //! device receives the drags for all of a client's surfaces. See `dev/design/drag-and-drop.md`.
 
-// macOS has no native backend yet: there the shared core waits for one, unused.
-#![cfg_attr(
-    target_os = "macos",
-    allow(
-        dead_code,
-        unused_imports,
-        unused_variables,
-        clippy::needless_pass_by_value
-    )
-)]
-
 mod core;
 mod drag;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland;
 #[cfg(windows)]
@@ -35,25 +26,46 @@ pub use self::core::DndInput;
 pub(crate) use self::core::PointerReport;
 use self::core::{Chunk, Core, OfferId};
 use crate::host::Waker;
-#[cfg(all(unix, not(target_os = "macos")))]
 use crate::input::Pointer;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 type Native = wayland::Wayland;
 #[cfg(windows)]
 type Native = win32::Windows;
+#[cfg(target_os = "macos")]
+type Native = macos::Mac;
+
+/// What a platform whose callbacks name the window itself reported, in order. Positions are in
+/// physical pixels within the window.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) enum Report {
+    Enter {
+        window: HostWindowId,
+        offer: OfferId,
+        position: Pointer,
+        operations: tui_lipan::dnd::DropOperations,
+        mimes: Vec<Arc<str>>,
+    },
+    Motion {
+        position: Pointer,
+        operations: tui_lipan::dnd::DropOperations,
+    },
+    Leave,
+    Drop,
+    /// About the drag out of one of our windows.
+    Source(drag::SourceReport),
+}
 
 /// Data read for a drop: the offer, the one-based index of its type, and the chunk.
 type Read = (OfferId, u32, Chunk);
 
 struct Service {
     core: Core,
-    #[cfg(not(target_os = "macos"))]
     native: Native,
     /// Windows by the protocol id of their surface, with the window to read its scale from.
     surfaces: HashMap<u32, (HostWindowId, Arc<Window>)>,
     /// The scale of the window the current drag is over: Wayland reports logical positions.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     scale: f64,
     data: (Sender<Read>, Receiver<Read>),
     waker: Waker,
@@ -87,7 +99,7 @@ impl DragAndDrop {
             data: channel(),
             waker,
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let service = Native::new(&waker).map(|native| Service {
             core: Core::default(),
             native,
@@ -96,8 +108,6 @@ impl DragAndDrop {
             data: channel(),
             waker,
         });
-        #[cfg(target_os = "macos")]
-        let service = None;
         *self.service.borrow_mut() = service;
     }
 
@@ -117,7 +127,7 @@ impl DragAndDrop {
             service.surfaces.insert(surface, (id, Arc::clone(window)));
             service.native.open(id, window);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         service.native.open(id, window);
     }
 
@@ -146,7 +156,6 @@ impl DragAndDrop {
             return;
         };
         service.surfaces.retain(|_, (window, _)| *window != id);
-        #[cfg(not(target_os = "macos"))]
         {
             let Service {
                 core,
@@ -166,7 +175,6 @@ impl DragAndDrop {
         let Some(service) = service.as_mut() else {
             return;
         };
-        #[cfg(not(target_os = "macos"))]
         {
             let Service {
                 core,
@@ -238,7 +246,7 @@ impl DragAndDrop {
                 core.data(offer, index, chunk, &mut backend);
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let reports = service.native.dispatch();
             let Service {
@@ -251,20 +259,20 @@ impl DragAndDrop {
             let mut backend = native.backend(&data.0, waker);
             for report in reports {
                 match report {
-                    win32::Report::Enter {
+                    Report::Enter {
                         window,
                         offer,
                         position,
                         operations,
                         mimes,
                     } => core.enter(window, offer, position, operations, mimes, &mut backend),
-                    win32::Report::Motion {
+                    Report::Motion {
                         position,
                         operations,
                     } => core.motion(position, Some(operations)),
-                    win32::Report::Leave => core.leave(&mut backend),
-                    win32::Report::Drop => core.drop(&mut backend),
-                    win32::Report::Source(report) => core.source_report(report, &mut backend),
+                    Report::Leave => core.leave(&mut backend),
+                    Report::Drop => core.drop(&mut backend),
+                    Report::Source(report) => core.source_report(report, &mut backend),
                 }
             }
             while let Ok((offer, index, chunk)) = data.1.try_recv() {
