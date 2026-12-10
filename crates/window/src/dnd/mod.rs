@@ -3,6 +3,17 @@
 //! One service serves every window of the process: a drag spans windows, and on Wayland one data
 //! device receives the drags for all of a client's surfaces. See `dev/design/drag-and-drop.md`.
 
+// Only Wayland has a native backend yet. Elsewhere the shared core waits for one, unused.
+#![cfg_attr(
+    not(all(unix, not(target_os = "macos"))),
+    allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        clippy::needless_pass_by_value
+    )
+)]
+
 mod core;
 mod drag;
 #[cfg(all(unix, not(target_os = "macos")))]
