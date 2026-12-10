@@ -461,6 +461,7 @@ where
         macos_option_as_alt: options.macos_option_as_alt,
         macos_titlebar: options.macos_titlebar,
         icon: options.icon.clone(),
+        at_pointer: false,
     };
 
     let initial_mount = InitialMount {
@@ -1250,6 +1251,7 @@ impl DesktopApp {
                         macos_option_as_alt: self.options.macos_option_as_alt,
                         macos_titlebar: self.options.macos_titlebar,
                         icon: self.options.icon.clone(),
+                        at_pointer: request.at_pointer,
                     };
                     let new_id = window.open_window(win_opts);
                     self.pending_mounts.insert(

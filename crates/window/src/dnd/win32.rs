@@ -98,6 +98,8 @@ struct Shared {
     /// A drag out is under way.
     modal: bool,
     cancel: bool,
+    /// The user pressed Esc during the drag.
+    escaped: bool,
 }
 
 impl Shared {
@@ -176,6 +178,7 @@ impl Windows {
             pending: None,
             modal: false,
             cancel: false,
+            escaped: false,
         }));
         SHARED.with_borrow_mut(|slot| *slot = Some(Rc::clone(&shared)));
         Some(Self {
@@ -278,6 +281,7 @@ fn run_drag(hwnd: HWND, shared: &Rc<RefCell<Shared>>) {
         let mut state = shared.borrow_mut();
         state.modal = true;
         state.cancel = false;
+        state.escaped = false;
     }
     // SAFETY: a timer on our own window, killed below.
     unsafe { SetTimer(Some(hwnd), 1, FRAME_MS, None) };
@@ -297,8 +301,10 @@ fn run_drag(hwnd: HWND, shared: &Rc<RefCell<Shared>>) {
         state.report(Report::Source(SourceReport::Action(operation(effect))));
         state.report(Report::Source(SourceReport::Dropped));
         state.report(Report::Source(SourceReport::Finished));
-    } else {
+    } else if std::mem::take(&mut state.escaped) || state.cancel {
         state.report(Report::Source(SourceReport::Cancelled));
+    } else {
+        state.report(Report::Source(SourceReport::Refused));
     }
 }
 
@@ -311,7 +317,10 @@ struct DragSource {
 
 impl IDropSource_Impl for DragSource_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() || self.shared.borrow().cancel {
+        if escape.as_bool() {
+            self.shared.borrow_mut().escaped = true;
+            DRAGDROP_S_CANCEL
+        } else if self.shared.borrow().cancel {
             DRAGDROP_S_CANCEL
         } else if keys.0 & MK_LBUTTON.0 == 0 {
             DRAGDROP_S_DROP

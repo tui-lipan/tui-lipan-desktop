@@ -135,6 +135,8 @@ pub struct WindowOptions {
     pub macos_titlebar: MacosTitlebar,
     /// Application icon sent to platforms that support a runtime icon.
     pub icon: Option<WindowIcon>,
+    /// Open with the window's top-left corner at the pointer, where the platform allows it.
+    pub at_pointer: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -753,6 +755,14 @@ impl<A: WindowApp> Host<A> {
             .with_title(&options.title)
             .with_inner_size(LogicalSize::new(width, height))
             .with_theme(options.theme.map(Into::into));
+        let attributes = match options
+            .at_pointer
+            .then(|| crate::placement::at_pointer(event_loop, options.logical_size))
+            .flatten()
+        {
+            Some(position) => attributes.with_position(position),
+            None => attributes,
+        };
         #[cfg(all(unix, not(target_os = "macos")))]
         let attributes = {
             use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
@@ -1111,6 +1121,14 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         }
         if let Some(report) = drag_pointer(&event) {
             self.shared.drag_and_drop.pointer(host_id, report);
+        }
+        // Where the platform leaves keys to the window during a drag, Esc ends it there.
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event
+            && key.state.is_pressed()
+            && key.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+            && self.shared.drag_and_drop.escape()
+        {
+            return;
         }
         match event {
             WindowEvent::Resized(size) => {

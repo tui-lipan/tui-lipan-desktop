@@ -597,7 +597,9 @@ impl Dispatch<WlDataSource, ()> for Queue {
                 mime: mime_type,
                 sink: Box::new(std::fs::File::from(fd)),
             },
-            wl_data_source::Event::Cancelled => SourceReport::Cancelled,
+            // The compositor ends a drag nothing took. Esc reaches the window, which ends the
+            // drag itself; compositors that take Esc report it here too.
+            wl_data_source::Event::Cancelled => SourceReport::Refused,
             wl_data_source::Event::DndDropPerformed => SourceReport::Dropped,
             wl_data_source::Event::DndFinished => SourceReport::Finished,
             wl_data_source::Event::Action { dnd_action } => {
