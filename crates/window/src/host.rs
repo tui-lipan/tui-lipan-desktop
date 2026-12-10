@@ -966,12 +966,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
-    fn user_event(
-        &mut self,
-        #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
-        event_loop: &ActiveEventLoop,
-        event: LoopEvent,
-    ) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LoopEvent) {
         match event {
             LoopEvent::Wake(Some(id)) => {
                 if let Some(window) = self.windows.get_mut(&id) {
@@ -985,6 +980,10 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
             }
             LoopEvent::ServiceReady => {
                 self.drain_shared_async_updates();
+                // A native drag's modal loop sends no `about_to_wait`: run the pass here.
+                if self.shared.drag_and_drop.modal() {
+                    self.about_to_wait(event_loop);
+                }
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             LoopEvent::EnableAccessibility => {

@@ -30,14 +30,9 @@ pub(crate) trait Backend {
     fn read(&mut self, offer: OfferId, index: u32, mime: &str) -> Result<(), DndError>;
     /// The drop is over: `operation` is what the window did, [`DropOperation::None`] if nothing.
     fn finish(&mut self, offer: OfferId, operation: DropOperation, dropped: bool);
-    /// Start dragging out of `window`, which holds the pointer, showing `image` beside it.
-    fn start_drag(
-        &mut self,
-        window: HostWindowId,
-        mimes: &[Arc<str>],
-        operations: DropOperations,
-        image: Option<&Image>,
-    ) -> Result<(), DndError>;
+    /// Start the drag `source` offers out of its window, which holds the pointer, showing its
+    /// first image beside it.
+    fn start_drag(&mut self, source: &Source) -> Result<(), DndError>;
     /// Show another image during the drag, or none.
     fn show_image(&mut self, image: Option<&Image>);
     /// End the drag under way.
@@ -265,8 +260,7 @@ impl Core {
                     self.drag_failed(window, ErrorCode::PermissionDenied);
                     return;
                 };
-                let started =
-                    backend.start_drag(window, &source.mimes, source.operations, source.image(0));
+                let started = backend.start_drag(source);
                 match started {
                     Ok(()) => {
                         source.started = true;
@@ -536,6 +530,7 @@ impl Core {
     }
 
     /// The source changed what it allows.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn actions(&mut self, operations: DropOperations) {
         if let Some(position) = self
             .drop
@@ -687,15 +682,9 @@ mod tests {
             self.0.push(Call::Finish(operation, dropped));
         }
 
-        fn start_drag(
-            &mut self,
-            _: HostWindowId,
-            mimes: &[Arc<str>],
-            _: DropOperations,
-            image: Option<&Image>,
-        ) -> Result<(), DndError> {
-            let mimes = mimes.iter().map(ToString::to_string).collect();
-            let size = image.map(|image| (image.width, image.height));
+        fn start_drag(&mut self, source: &Source) -> Result<(), DndError> {
+            let mimes = source.mimes.iter().map(ToString::to_string).collect();
+            let size = source.image(0).map(|image| (image.width, image.height));
             self.0.push(Call::Start(mimes, size));
             Ok(())
         }

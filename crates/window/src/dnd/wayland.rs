@@ -37,7 +37,7 @@ use winit::raw_window_handle::{
 use winit::window::Window;
 
 use super::core::{Backend, Chunk, OfferId};
-use super::drag::{Image, SourceReport};
+use super::drag::{Image, Source, SourceReport};
 use crate::host::Waker;
 
 /// The most a single drop read keeps, as the protocol's floor for data sent ahead.
@@ -427,13 +427,9 @@ impl Backend for NativeDrop<'_> {
         let _ = self.wayland.connection.flush();
     }
 
-    fn start_drag(
-        &mut self,
-        window: HostWindowId,
-        mimes: &[Arc<str>],
-        operations: DropOperations,
-        image: Option<&Image>,
-    ) -> Result<(), DndError> {
+    fn start_drag(&mut self, source: &Source) -> Result<(), DndError> {
+        let (window, mimes, operations) = (source.window, &source.mimes, source.operations);
+        let image = source.image(0);
         let wayland = &mut *self.wayland;
         wayland.end_drag();
         let (origin, handle) = wayland

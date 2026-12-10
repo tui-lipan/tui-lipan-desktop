@@ -17,8 +17,9 @@ Supported operating systems, display servers and native window services.
 | Scale changes and display moves | Supported | Supported | Supported |
 | Clipboard (text, image, file list) | Wayland (`data-control`) and X11 | Supported | Supported |
 | Primary selection | Wayland (`data-control` v2+) and X11 | Unsupported | Unsupported |
-| Drag and drop (files) | X11 only (Wayland unsupported) | Supported | Supported |
-| Drag and drop (text) | Unsupported | Unsupported | Unsupported |
+| Drag and drop (files) | Supported | Supported | Supported |
+| Drag and drop (text) | Wayland | Unsupported | Supported |
+| Dragging out of a window | Wayland | Unsupported | Supported, with data sent ahead |
 | Open URL | `xdg-open` (no shell) | `/usr/bin/open` (no shell) | `ShellExecuteExW` (no shell) |
 | Desktop notifications | Freedesktop D-Bus (`org.freedesktop.Notifications`) | `UNUserNotificationCenter` (app bundle required) | Windows Toast (`ToastNotificationManager`) |
 
