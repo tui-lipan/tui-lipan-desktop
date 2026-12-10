@@ -1064,6 +1064,8 @@ struct InitialMount {
 
 struct PendingMount {
     shared_fonts: Rc<PooledFonts>,
+    /// The opener's fonts, at its zoom.
+    font: WindowFonts,
     request: WindowRequest,
     reply: Reply<HostWindowId>,
     initial_logical_size: [f64; 2],
@@ -1222,10 +1224,22 @@ impl DesktopApp {
             match op {
                 WindowOp::Open { request, reply } => {
                     let shared_fonts = self.fonts.latest();
-                    let cell = shared_fonts
-                        .at_scale(self.effective_font_scale(1.0))?
-                        .metrics()
-                        .cell;
+                    let scale = self.effective_font_scale(1.0);
+                    let (font, cell) = {
+                        let shared = shared_fonts.at_scale(scale)?;
+                        // A window opens at the zoom of the window that asked for it.
+                        let mut font = match self.windows.get(&window.id()) {
+                            Some(opener) => {
+                                opener.font.inherited(&self.options.font, &shared, scale)?
+                            }
+                            None => WindowFonts::default(),
+                        };
+                        let cell = match font.at_scale(scale, false)? {
+                            Some(fonts) => fonts.metrics().cell,
+                            None => shared.metrics().cell,
+                        };
+                        (font, cell)
+                    };
                     let size_spec = match request.size {
                         Some(WindowSizeHint::Cells { columns, rows }) => {
                             WindowSize::Cells { columns, rows }
@@ -1258,6 +1272,7 @@ impl DesktopApp {
                         new_id,
                         PendingMount {
                             shared_fonts,
+                            font,
                             request,
                             reply,
                             initial_logical_size: logical_size,
@@ -1671,7 +1686,15 @@ impl WindowApp for DesktopApp {
 
         let font_scale = self.effective_font_scale(viewport.scale);
         let shared_fonts = self.shared_fonts_for_window(id);
-        let cell = shared_fonts.at_scale(font_scale)?.metrics().cell;
+        let mut font = self
+            .pending_mounts
+            .get_mut(&id)
+            .map(|pending| std::mem::take(&mut pending.font))
+            .unwrap_or_default();
+        let cell = match font.at_scale(font_scale, true)? {
+            Some(fonts) => fonts.metrics().cell,
+            None => shared_fonts.at_scale(font_scale)?.metrics().cell,
+        };
         let effective_scheme = self.effective_color_scheme();
         let palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(palette);
@@ -1738,7 +1761,7 @@ impl WindowApp for DesktopApp {
             shared_fonts,
             hosted: mounted.hosted,
             bridge,
-            font: WindowFonts::default(),
+            font,
             scene,
             font_scale,
             grid,
