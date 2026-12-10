@@ -589,6 +589,20 @@ impl<'a> WindowServices<'a> {
 
     /// Bring the existing window forward, or request attention if focus does not arrive.
     pub fn activate(&mut self, token: Option<ActivationToken>, reply: Reply<ActivationOutcome>) {
+        self.request_activation(token, Some(reply));
+    }
+
+    /// Brings the window forward as [`activate`](Self::activate) does, without telling anyone
+    /// how it went.
+    pub fn raise(&mut self, token: Option<ActivationToken>) {
+        self.request_activation(token, None);
+    }
+
+    fn request_activation(
+        &mut self,
+        token: Option<ActivationToken>,
+        reply: Option<Reply<ActivationOutcome>>,
+    ) {
         self.state.attention_requested |=
             self.state
                 .activation

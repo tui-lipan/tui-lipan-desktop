@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s\n' "$*"; "$@"; }
 
-if git grep -n -E '(allow|expect).*unsafe_code' -- '*.rs' ':!crates/window/src/activation/wayland.rs' ':!crates/window/src/dnd/wayland.rs' ':!crates/window/src/chrome/macos.rs' ':!crates/window/src/chrome/windows.rs' ':!crates/window/src/open_documents.rs'; then
+if git grep -n -E '(allow|expect).*unsafe_code' -- '*.rs' ':!crates/window/src/activation/wayland.rs' ':!crates/window/src/dnd/wayland.rs' ':!crates/window/src/chrome/macos.rs' ':!crates/window/src/chrome/windows.rs' ':!crates/window/src/open_documents.rs' ':!crates/window/src/notification/macos.rs'; then
     echo "check: only the scoped native platform adapters may allow unsafe code" >&2
     exit 1
 fi

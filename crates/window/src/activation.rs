@@ -9,7 +9,7 @@ const FOCUS_TIMEOUT: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 pub(crate) struct Activation {
-    pending: Vec<(Instant, Reply<ActivationOutcome>)>,
+    pending: Vec<(Instant, Option<Reply<ActivationOutcome>>)>,
 }
 
 impl Activation {
@@ -18,14 +18,19 @@ impl Activation {
         window: &Arc<Window>,
         display: &OwnedDisplayHandle,
         token: Option<ActivationToken>,
-        reply: Reply<ActivationOutcome>,
+        reply: Option<Reply<ActivationOutcome>>,
     ) -> bool {
+        let answer = |reply: Option<Reply<ActivationOutcome>>, outcome| {
+            if let Some(reply) = reply {
+                reply.answer(Ok(outcome));
+            }
+        };
         if window.has_focus() {
             #[cfg(all(unix, not(target_os = "macos")))]
             if let Some(token) = token {
                 x11::activate(window, token, false);
             }
-            reply.answer(Ok(ActivationOutcome::Activated));
+            answer(reply, ActivationOutcome::Activated);
             return false;
         }
         let deadline = Instant::now() + FOCUS_TIMEOUT;
@@ -34,7 +39,7 @@ impl Activation {
             return false;
         }
         window.request_user_attention(Some(UserAttentionType::Informational));
-        reply.answer(Ok(ActivationOutcome::AttentionRequested));
+        answer(reply, ActivationOutcome::AttentionRequested);
         true
     }
 
@@ -60,7 +65,9 @@ impl Activation {
             ActivationOutcome::AttentionRequested
         };
         for (_, reply) in self.pending.drain(..count) {
-            reply.answer(Ok(outcome));
+            if let Some(reply) = reply {
+                reply.answer(Ok(outcome));
+            }
         }
         !focused
     }
