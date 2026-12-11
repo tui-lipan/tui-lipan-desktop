@@ -71,11 +71,25 @@ window. Rozi does this to drag a pane into another window.
 
 ## Windows
 
-- Drop target: create the window with winit's drag and drop off, then `RegisterDragDrop` an
-  `IDropTarget` of our own, reading `IDataObject` formats (`CF_HDROP`, `CF_UNICODETEXT`, and
-  registered formats for other MIME types).
-- Drag source: `DoDragDrop` with an `IDataObject` and `IDropSource`. It runs a modal loop on the
-  UI thread; check that winit's window procedure and our other windows keep working inside it.
+- Drop target: winit's drag and drop is off; each window registers an `IDropTarget` of ours.
+  Types are `CF_HDROP` (`text/uri-list`), `CF_UNICODETEXT` (`text/plain`), and registered formats
+  named like MIME types.
+  - OLE wants each answer at once. The target answers with the app's last `DropStatus`; a newer
+    one reaches the next `DragOver`. A drop the app has not accepted reaches it as a leave.
+  - Every type is read during `Drop`: the source's data object need not outlive it. A drop whose
+    chosen type could not be read is answered with no effect.
+  - Drops are offered as copies only. OLE takes the effect when `Drop` returns, before the app
+    reads the data or sends `FinishDrop`, and a source told of a move deletes its original (with
+    files, the very files whose paths the app got). Moves would need `IDataObjectAsyncCapability`,
+    which defers the result to `EndOperation`, and only sources that support it.
+- Registered MIME types travel as streams (`TYMED_ISTREAM`), whose size is exact; a global block
+  may be longer than its data. Drops read either medium; a foreign global block is read whole.
+- Drag source: the shell's data object (`SHCreateDataObject`) holds the data sent ahead, so a
+  drag carries nothing else. The shell's drag helper shows the first image.
+  - `DoDragDrop` runs a modal loop. It starts from a message to a message-only window of ours,
+    outside winit's handler, so winit keeps delivering events inside it. Winit sends no
+    `about_to_wait` there: the host runs its pass on each service wake-up while the drag runs,
+    and a 16 ms timer wakes it for animations.
 - To verify in the Windows lab.
 
 ## X11

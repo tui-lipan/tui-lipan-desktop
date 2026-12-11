@@ -4576,6 +4576,7 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "winit",
  "x11rb",
  "zbus 6.6.0",

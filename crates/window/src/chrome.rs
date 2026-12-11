@@ -30,7 +30,10 @@ pub(crate) fn attributes(
     #[cfg(windows)]
     let attributes = {
         use winit::platform::windows::WindowAttributesExtWindows;
-        attributes.with_taskbar_icon(icon.map(|icon| icon.large.clone()))
+        // `window::dnd` registers its own OLE drop target, which takes files too.
+        attributes
+            .with_taskbar_icon(icon.map(|icon| icon.large.clone()))
+            .with_drag_and_drop(false)
     };
     attributes
 }

@@ -201,6 +201,13 @@ pub enum DrawStatus {
     RetryAt(Instant),
 }
 
+/// Keep a new window hidden until its first frame is drawn, so the system never paints it blank
+/// first. Windows paints it white otherwise. A hidden window gets no redraw events there, so the
+/// host draws it directly.
+const SHOW_WITH_FIRST_FRAME: bool = cfg!(windows);
+/// How long a new window may wait for its first frame before it is shown anyway.
+const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Callbacks for a multi-window host. All callbacks run on the event-loop thread.
 pub trait WindowApp {
     type Error: Error + 'static;
@@ -384,6 +391,10 @@ struct OpenWindow {
     update_pending: bool,
     redraw: RedrawState,
     occluded: bool,
+    /// Whether the window is on screen. See [`SHOW_WITH_FIRST_FRAME`].
+    shown: bool,
+    /// When a window still waiting for its first frame is shown anyway.
+    show_by: Instant,
 }
 
 impl OpenWindow {
@@ -438,6 +449,8 @@ impl OpenWindow {
             update_pending: true,
             redraw: RedrawState::App,
             occluded: false,
+            shown: !SHOW_WITH_FIRST_FRAME,
+            show_by: Instant::now() + FIRST_FRAME_WAIT,
         }
     }
 
@@ -782,7 +795,9 @@ impl<A: WindowApp> Host<A> {
         }
         let winit_id = window.id();
         let accessibility = AccessibilityAdapter::new(event_loop, &window, self.proxy.clone());
-        window.set_visible(true);
+        if !SHOW_WITH_FIRST_FRAME {
+            window.set_visible(true);
+        }
         let target = SurfaceTarget(Arc::clone(&window));
         let mut open = OpenWindow::new(
             id,
@@ -912,6 +927,60 @@ impl<A: WindowApp> Host<A> {
         opened_any
     }
 
+    /// Update window `host_id` and draw it. A window waiting for its first frame is shown once
+    /// one is presented.
+    fn redraw(&mut self, host_id: HostWindowId, event_loop: &ActiveEventLoop) {
+        let mut presented = false;
+        self.drain_shared_async_updates();
+        if self.prepare_window(host_id, event_loop) || event_loop.exiting() {
+            return;
+        }
+        let draw_result = if let Some(window) = self.windows.get_mut(&host_id)
+            && window.can_draw()
+        {
+            let exposed = window.redraw.take_exposed();
+            let viewport = window.viewport;
+            let win_handle = Arc::clone(&window.window);
+            let mut services = window.services(&self.shared, &mut self.commands);
+            let status = self
+                .app
+                .draw(host_id, viewport, exposed, &mut services, || {
+                    presented = true;
+                    win_handle.pre_present_notify();
+                });
+            Some(status)
+        } else {
+            None
+        };
+        if let Some(result) = draw_result {
+            match result {
+                Ok(status) => {
+                    if let Some(window) = self.windows.get_mut(&host_id) {
+                        match status {
+                            DrawStatus::Complete => window.retry = None,
+                            DrawStatus::Continue => {
+                                window.retry = None;
+                                window.update_pending = true;
+                            }
+                            DrawStatus::RetryAt(deadline) => window.retry = Some(deadline),
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.fail(event_loop, WindowError::App(error));
+                    return;
+                }
+            }
+        }
+        if presented
+            && let Some(window) = self.windows.get_mut(&host_id)
+            && !window.shown
+        {
+            window.shown = true;
+            window.window.set_visible(true);
+        }
+    }
+
     fn prepare_window(&mut self, id: HostWindowId, event_loop: &ActiveEventLoop) -> bool {
         let outcome = {
             let Some(window) = self.windows.get_mut(&id) else {
@@ -966,12 +1035,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 
-    fn user_event(
-        &mut self,
-        #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
-        event_loop: &ActiveEventLoop,
-        event: LoopEvent,
-    ) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: LoopEvent) {
         match event {
             LoopEvent::Wake(Some(id)) => {
                 if let Some(window) = self.windows.get_mut(&id) {
@@ -985,6 +1049,10 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
             }
             LoopEvent::ServiceReady => {
                 self.drain_shared_async_updates();
+                // A native drag's modal loop sends no `about_to_wait`: run the pass here.
+                if self.shared.drag_and_drop.modal() {
+                    self.about_to_wait(event_loop);
+                }
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             LoopEvent::EnableAccessibility => {
@@ -1069,47 +1137,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.drain_shared_async_updates();
-                if self.prepare_window(host_id, event_loop) || event_loop.exiting() {
-                    let _ = self.process_commands(event_loop);
-                    return;
-                }
-                let draw_result = if let Some(window) = self.windows.get_mut(&host_id)
-                    && window.can_draw()
-                {
-                    let exposed = window.redraw.take_exposed();
-                    let viewport = window.viewport;
-                    let win_handle = Arc::clone(&window.window);
-                    let mut services = window.services(&self.shared, &mut self.commands);
-                    let status = self
-                        .app
-                        .draw(host_id, viewport, exposed, &mut services, || {
-                            win_handle.pre_present_notify();
-                        });
-                    Some(status)
-                } else {
-                    None
-                };
-                if let Some(result) = draw_result {
-                    match result {
-                        Ok(status) => {
-                            if let Some(window) = self.windows.get_mut(&host_id) {
-                                match status {
-                                    DrawStatus::Complete => window.retry = None,
-                                    DrawStatus::Continue => {
-                                        window.retry = None;
-                                        window.update_pending = true;
-                                    }
-                                    DrawStatus::RetryAt(deadline) => window.retry = Some(deadline),
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            self.fail(event_loop, WindowError::App(error));
-                            return;
-                        }
-                    }
-                }
+                self.redraw(host_id, event_loop);
                 let _ = self.process_commands(event_loop);
             }
             WindowEvent::Destroyed => {
@@ -1157,6 +1185,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
 
         let now = Instant::now();
         let mut min_deadline: Option<Instant> = None;
+        let mut first_frames = Vec::new();
         for id in &self.order {
             let Some(window) = self.windows.get_mut(id) else {
                 continue;
@@ -1168,19 +1197,34 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                 window.redraw.request_app();
             }
             window.retry = retry;
+            if !window.shown && now >= window.show_by {
+                // Its first frame is late: show the window rather than nothing.
+                window.shown = true;
+                window.window.set_visible(true);
+            }
             if window.redraw.is_pending() && window.can_draw() {
-                window.window.request_redraw();
+                if window.shown {
+                    window.window.request_redraw();
+                } else {
+                    first_frames.push(*id);
+                }
             }
             let window_deadline = window
                 .deadline
                 .into_iter()
                 .chain(window.retry)
+                .chain((!window.shown).then_some(window.show_by))
                 .chain(window.services.activation.deadline())
                 .min();
             min_deadline = match (min_deadline, window_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+        }
+        // A hidden window gets no redraw events on Windows: draw its first frame here.
+        for id in first_frames {
+            self.redraw(id, event_loop);
+            let _ = self.process_commands(event_loop);
         }
         event_loop.set_control_flow(min_deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
