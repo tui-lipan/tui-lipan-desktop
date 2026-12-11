@@ -118,6 +118,25 @@ impl WindowFonts {
         Ok(true)
     }
 
+    /// The fonts for a window opened from this one: its base font at its size, so the new window
+    /// starts zoomed as this one is.
+    pub(crate) fn inherited(
+        &self,
+        default: &FontConfig,
+        shared: &Fonts,
+        scale: ScaleFactor,
+    ) -> Result<Self, FontError> {
+        let Some(custom) = &self.custom else {
+            return Ok(Self::default());
+        };
+        let mut config = self.base.clone().unwrap_or_else(|| default.clone());
+        config.size = custom.size();
+        Ok(Self {
+            base: self.base.clone(),
+            custom: Some(shared.reconfigured(config, scale)?),
+        })
+    }
+
     pub(crate) fn at_scale(
         &mut self,
         scale: ScaleFactor,
@@ -127,5 +146,42 @@ impl WindowFonts {
             custom.set_scale(scale)?;
         }
         Ok(self.custom.as_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window opened from a zoomed one starts at that zoom; from an unzoomed one, at the default.
+    #[test]
+    fn a_new_window_starts_at_its_openers_zoom() {
+        let default = FontConfig::default();
+        let shared = Fonts::with_font_data(
+            default.clone(),
+            ScaleFactor(1.0),
+            [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
+        )
+        .expect("embedded font");
+        let mut opener = WindowFonts::default();
+        let fresh = opener
+            .inherited(&default, &shared, ScaleFactor(1.0))
+            .unwrap();
+        assert!(fresh.custom.is_none());
+
+        opener
+            .zoom(WindowZoom::Out, &default, &shared, ScaleFactor(1.0))
+            .unwrap();
+        let zoomed = opener.custom.as_ref().unwrap().size();
+        let mut child = opener
+            .inherited(&default, &shared, ScaleFactor(1.0))
+            .unwrap();
+        let size = child
+            .at_scale(ScaleFactor(2.0), true)
+            .unwrap()
+            .unwrap()
+            .size();
+        assert_eq!(size, zoomed);
+        assert_ne!(size, default.size);
     }
 }

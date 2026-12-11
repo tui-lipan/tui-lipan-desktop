@@ -13,6 +13,7 @@ mod input;
 mod notification;
 #[cfg(target_os = "macos")]
 mod open_documents;
+mod placement;
 mod services;
 mod url;
 

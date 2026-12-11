@@ -277,6 +277,14 @@ define_class!(
     unsafe impl NSObjectProtocol for DragSource {}
 
     unsafe impl NSDraggingSource for DragSource {
+        /// Option, Command and Control would narrow the drag to a copy or a link, which a move
+        /// such as a pane's then cannot be: the app says what the drag allows. Option is also the
+        /// key apps like rozi hold to drag in the first place.
+        #[unsafe(method(ignoreModifierKeysForDraggingSession:))]
+        fn ignore_modifier_keys(&self, _session: &NSDraggingSession) -> bool {
+            true
+        }
+
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn operation_mask(
             &self,
@@ -297,7 +305,15 @@ define_class!(
                 return;
             }
             if operation == NSDragOperation::None {
-                shared.report(Report::Source(SourceReport::Cancelled));
+                // The session ends on the key that canceled it, or on the button's release.
+                let escaped = MainThreadMarker::new()
+                    .and_then(|main| NSApplication::sharedApplication(main).currentEvent())
+                    .is_some_and(|event| event.r#type() == NSEventType::KeyDown);
+                shared.report(Report::Source(if escaped {
+                    SourceReport::Cancelled
+                } else {
+                    SourceReport::Refused
+                }));
             } else {
                 shared.report(Report::Source(SourceReport::Action(drop_operation(
                     operation,

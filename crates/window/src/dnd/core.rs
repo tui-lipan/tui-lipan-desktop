@@ -309,14 +309,7 @@ impl Core {
                 };
                 if source.started {
                     backend.cancel_drag();
-                    self.emit(
-                        window,
-                        TerminalEvent::DragFinished {
-                            canceled: true,
-                            operation: None,
-                        },
-                        None,
-                    );
+                    self.emit(window, canceled(), None);
                 }
             }
             // A local drop has no remote entries or directory handles to free.
@@ -326,6 +319,16 @@ impl Core {
 
     fn drag_failed(&mut self, window: HostWindowId, code: ErrorCode) {
         self.emit(window, TerminalEvent::DragFailed(DndError::new(code)), None);
+    }
+
+    /// The user pressed Esc. A drag out under way ends as canceled; whether there was one.
+    pub(crate) fn escape(&mut self, backend: &mut dyn Backend) -> bool {
+        let Some(source) = self.source.take_if(|source| source.started) else {
+            return false;
+        };
+        backend.cancel_drag();
+        self.emit(source.window, canceled(), None);
+        true
     }
 
     /// The pointer moved, or its primary button went down or up, in `window`.
@@ -400,13 +403,19 @@ impl Core {
                 TerminalEvent::DragDataRequested { mime_index }
             }
             SourceReport::Dropped => TerminalEvent::DragDropped,
-            SourceReport::Finished | SourceReport::Cancelled => {
-                let canceled = matches!(report, SourceReport::Cancelled);
+            SourceReport::Finished | SourceReport::Cancelled | SourceReport::Refused => {
                 self.source = None;
                 backend.cancel_drag();
-                TerminalEvent::DragFinished {
-                    canceled,
-                    operation: None,
+                match report {
+                    SourceReport::Cancelled => canceled(),
+                    SourceReport::Refused => TerminalEvent::DragFinished {
+                        canceled: false,
+                        operation: Some(DropOperation::None),
+                    },
+                    _ => TerminalEvent::DragFinished {
+                        canceled: false,
+                        operation: None,
+                    },
                 }
             }
         };
@@ -663,6 +672,14 @@ fn allowed(wanted: DropOperation, operations: DropOperations) -> DropOperation {
         DropOperation::Copy if operations.copy => DropOperation::Copy,
         DropOperation::Move if operations.move_ => DropOperation::Move,
         _ => DropOperation::None,
+    }
+}
+
+/// The drag ended because the user or the app canceled it.
+fn canceled() -> TerminalEvent {
+    TerminalEvent::DragFinished {
+        canceled: true,
+        operation: None,
     }
 }
 
@@ -975,7 +992,56 @@ mod tests {
             events(&mut core)[..],
             [TerminalEvent::DragFinished {
                 canceled: false,
-                ..
+                operation: None
+            }]
+        ));
+    }
+
+    /// Esc ends a drag as canceled, and a drop nothing took ends it with nothing done: apps treat
+    /// the two differently.
+    #[test]
+    fn esc_cancels_a_drag_and_a_drop_nothing_took_is_not_a_cancel() {
+        let start = |core: &mut Core, native: &mut Recorder| {
+            let _ = core.command(
+                WINDOW,
+                command(ProgramCommand::OfferDrags { machine_id: None }),
+                native,
+            );
+            core.pointer(WINDOW, PointerReport::Moved(AT));
+            core.pointer(WINDOW, PointerReport::Pressed);
+            core.pointer(WINDOW, PointerReport::Moved(Pointer { x: 30.0, y: 20.0 }));
+            for command_ in [
+                ProgramCommand::Offer {
+                    operations: DropOperations::COPY,
+                    mimes: mimes(&["text/plain"]),
+                },
+                ProgramCommand::StartDrag,
+            ] {
+                let _ = core.command(WINDOW, command(command_), native);
+            }
+            core.take();
+        };
+        let (mut core, mut native) = (Core::default(), Recorder::default());
+        assert!(!core.escape(&mut native), "no drag, so the key goes on");
+
+        start(&mut core, &mut native);
+        assert!(core.escape(&mut native));
+        assert_eq!(native.0.last(), Some(&Call::Cancel));
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragFinished {
+                canceled: true,
+                operation: None
+            }]
+        ));
+
+        start(&mut core, &mut native);
+        core.source_report(SourceReport::Refused, &mut native);
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragFinished {
+                canceled: false,
+                operation: Some(DropOperation::None)
             }]
         ));
     }

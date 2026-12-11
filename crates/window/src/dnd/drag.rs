@@ -102,8 +102,10 @@ pub(crate) enum SourceReport {
     Dropped,
     /// The target finished with the drop.
     Finished,
-    /// The drag ended without a drop, or the target refused it.
+    /// The user canceled the drag.
     Cancelled,
+    /// The drag ended without a target taking it.
+    Refused,
 }
 
 /// An image the app is still sending.

@@ -149,6 +149,27 @@ impl DragAndDrop {
         }
     }
 
+    /// The user pressed Esc in a window: a drag out under way ends as canceled. Whether there was
+    /// one, so the key goes no further.
+    pub(crate) fn escape(&self) -> bool {
+        let mut service = self.service.borrow_mut();
+        let Some(service) = service.as_mut() else {
+            return false;
+        };
+        let Service {
+            core,
+            native,
+            data,
+            waker,
+            ..
+        } = service;
+        let ended = core.escape(&mut native.backend(&data.0, waker));
+        if ended {
+            waker.wake();
+        }
+        ended
+    }
+
     /// Forget a closed window.
     pub(crate) fn close(&self, id: HostWindowId) {
         let mut service = self.service.borrow_mut();
