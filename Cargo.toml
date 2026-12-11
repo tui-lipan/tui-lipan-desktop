@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MPL-2.0"
@@ -13,9 +13,9 @@ keywords = ["tui-lipan", "gui", "gpu", "terminal", "wgpu"]
 categories = ["gui", "rendering"]
 
 [workspace.dependencies]
-tui-lipan-desktop-text = { version = "0.5.0", path = "crates/text" }
-tui-lipan-desktop-render = { version = "0.5.0", path = "crates/render" }
-tui-lipan-desktop-window = { version = "0.5.0", path = "crates/window" }
+tui-lipan-desktop-text = { version = "0.6.0", path = "crates/text" }
+tui-lipan-desktop-render = { version = "0.6.0", path = "crates/render" }
+tui-lipan-desktop-window = { version = "0.6.0", path = "crates/window" }
 
 tui-lipan = { version = "0.55.0", default-features = false }
 cosmic-text = "0.19.0"
