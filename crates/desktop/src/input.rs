@@ -4,9 +4,7 @@ use tui_lipan::host::{
     HostEvent, HostPointer, HostPointerKind, HostScroll, HostSize, PixelSize as HostPixelSize,
     Preedit, ScrollDelta as HostScrollDelta,
 };
-use tui_lipan_desktop_window::{
-    CellPointer, DndInput, DragDrop, Input, NativeKey, Pointer, ScrollDelta,
-};
+use tui_lipan_desktop_window::{CellPointer, DndInput, Input, NativeKey, Pointer, ScrollDelta};
 
 /// Stateful translator from native window inputs to `tui-lipan` host events.
 ///
@@ -151,8 +149,7 @@ impl InputAdapter {
                 }
             }
             Input::Focused(focused) => out.push(HostEvent::Focus(*focused)),
-            Input::DragDrop(DragDrop::DroppedFiles(paths))
-            | Input::DragAndDrop(DndInput::Files(paths)) => {
+            Input::DragAndDrop(DndInput::Files(paths)) => {
                 if !paths.is_empty() {
                     out.push(HostEvent::FilesDropped(paths.clone()));
                 }
@@ -167,10 +164,8 @@ impl InputAdapter {
             Input::CloseRequested => out.push(HostEvent::CloseRequested),
             Input::SemanticAction(action) => out.push(HostEvent::SemanticAction(action.clone())),
             // Handled at the frontend level (color scheme / text scale sync and async service
-            // replies) or ignored (coordinate-less file hover/cancel) without producing host input
-            // events.
-            Input::DragDrop(DragDrop::HoveredFiles(_) | DragDrop::Cancelled)
-            | Input::ColorSchemeChanged(_)
+            // replies) without producing host input events.
+            Input::ColorSchemeChanged(_)
             | Input::TextScaleChanged(_)
             | Input::Clipboard(_)
             | Input::UrlOpened(_)
@@ -482,7 +477,7 @@ mod tests {
         let mut out = Vec::new();
         let paths = vec![PathBuf::from("/tmp/hello.txt")];
         adapter.translate(
-            &Input::DragDrop(DragDrop::DroppedFiles(paths.clone())),
+            &Input::DragAndDrop(DndInput::Files(paths.clone())),
             [10, 20],
             [10, 10],
             &mut out,

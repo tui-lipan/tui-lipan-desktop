@@ -8,9 +8,12 @@
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::thread::JoinHandle;
+
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 
 use tui_lipan::dnd::{DndError, DropOperation, DropOperations, ErrorCode};
 use tui_lipan::host::HostWindowId;
@@ -104,16 +107,11 @@ pub(super) struct Wayland {
     /// Each window's surface, on this connection, and the window for its scale.
     origins: HashMap<HostWindowId, (WlSurface, Arc<Window>)>,
     drag: Option<Drag>,
-    /// Stops the reader thread.
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Reads the socket while winit sleeps. Declared before `_display`, so it is stopped and
+    /// joined before the display can go.
+    _reader: Reader,
     /// Our display connection must outlive every proxy above.
     _display: OwnedDisplayHandle,
-}
-
-impl Drop for Wayland {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 impl Wayland {
@@ -136,8 +134,7 @@ impl Wayland {
         let device = manager.get_data_device(&seat, &handle, ());
         let mut state = Queue::default();
         queue.roundtrip(&mut state).ok()?;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        spawn_reader(connection.clone(), waker.clone(), Arc::clone(&stop));
+        let reader = Reader::spawn(connection.clone(), waker.clone())?;
         Some(Self {
             connection,
             queue,
@@ -148,7 +145,7 @@ impl Wayland {
             shm,
             origins: HashMap::new(),
             drag: None,
-            stop,
+            _reader: reader,
             _display: display.clone(),
         })
     }
@@ -266,52 +263,98 @@ impl Wayland {
     }
 }
 
-/// Read the socket for our queue and wake the loop when something arrives for it.
+/// Reads the socket for our queue and wakes the loop when something arrives for it.
 ///
 /// Winit reads the socket too, but only wakes for its own events: while another app has the
 /// pointer, a drop target's request for our data would wait until something else woke the loop,
 /// and give up first. Readers share the socket through libwayland's prepare-and-read protocol.
-fn spawn_reader(connection: Connection, waker: Waker, stop: Arc<std::sync::atomic::AtomicBool>) {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use std::sync::atomic::Ordering;
+///
+/// Dropping it stops and joins the thread: the connection borrows winit's display, which must not
+/// be touched once it goes.
+struct Reader {
+    stop: Arc<OwnedFd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Reader {
+    fn spawn(connection: Connection, waker: Waker) -> Option<Self> {
+        let stop = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).ok()?);
+        let signal = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("wayland-dnd-read".into())
+            .spawn(move || read(&connection, &waker, &signal))
+            .ok()?;
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let _ = rustix::io::write(&*self.stop, &1_u64.to_ne_bytes());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Read the socket until `stop` is signalled or the connection breaks.
+fn read(connection: &Connection, waker: &Waker, stop: &OwnedFd) {
     // Bounded, so that a reader waiting on us is never held for long.
-    let timeout = Timespec {
+    const HOLD: Timespec = Timespec {
         tv_sec: 0,
         tv_nsec: 100_000_000,
     };
-    let _ = std::thread::Builder::new()
-        .name("wayland-dnd-read".into())
-        .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let Some(guard) = connection.prepare_read() else {
-                    // Events already wait in our queue: hand them to the loop.
-                    if connection.backend().dispatch_inner_queue().is_err() {
-                        return;
-                    }
-                    let _ = waker.wake();
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    continue;
-                };
-                let ready = {
-                    let fd = guard.connection_fd();
-                    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                    poll(&mut fds, Some(&timeout)).is_ok_and(|count| count > 0)
-                };
-                if !ready {
-                    // Dropping the guard cancels the read.
-                    continue;
-                }
-                match guard.read() {
-                    Ok(0) => {}
-                    Ok(_) => {
-                        let _ = waker.wake();
-                    }
-                    Err(wayland_client::backend::WaylandError::Io(error))
-                        if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => return,
-                }
+    const BACKOFF: Timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 2_000_000,
+    };
+    // Whether `stop` was signalled while waiting up to `timeout` for `fd`, and whether `fd` is
+    // readable.
+    let wait = |fd: Option<BorrowedFd<'_>>, timeout: &Timespec| {
+        let mut fds = vec![PollFd::new(stop, PollFlags::IN)];
+        if let Some(fd) = &fd {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        if poll(&mut fds, Some(timeout)).is_err() {
+            return (false, false);
+        }
+        let stopped = !fds[0].revents().is_empty();
+        let ready = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
+        (stopped, ready)
+    };
+    loop {
+        let Some(guard) = connection.prepare_read() else {
+            // Events already wait in our queue: hand them to the loop.
+            if connection.backend().dispatch_inner_queue().is_err() {
+                return;
             }
-        });
+            let _ = waker.wake();
+            if wait(None, &BACKOFF).0 {
+                return;
+            }
+            continue;
+        };
+        let (stopped, ready) = wait(Some(guard.connection_fd()), &HOLD);
+        if stopped {
+            // Dropping the guard cancels the read.
+            return;
+        }
+        if !ready {
+            continue;
+        }
+        match guard.read() {
+            Ok(0) => {}
+            Ok(_) => {
+                let _ = waker.wake();
+            }
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// `window`'s surface, as an object of winit's connection.

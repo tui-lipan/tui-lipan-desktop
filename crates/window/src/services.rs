@@ -15,7 +15,6 @@ use crate::accessibility::AccessibilityAdapter;
 use crate::activation::Activation;
 use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
-use crate::drag_drop::{DragDropSupport, detect_support};
 use crate::host::{Viewport, WindowOptions, combine_insets};
 use crate::notification::NotificationService;
 use crate::url::UrlOpener;
@@ -439,11 +438,6 @@ impl<'a> WindowServices<'a> {
     /// Non-blocking desktop notification service.
     pub fn notifications(&self) -> &NotificationService {
         self.notifications
-    }
-
-    /// Drag-and-drop capability reported by the active display backend.
-    pub fn drag_drop_support(&self) -> DragDropSupport {
-        detect_support(self.window)
     }
 
     /// Current window viewport in physical pixels and scale factor.

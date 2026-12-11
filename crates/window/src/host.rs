@@ -24,7 +24,7 @@ use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::dnd::DndInput;
-use crate::drag_drop::DragDropBatcher;
+use crate::drag_drop::DroppedFiles;
 use crate::icon::WindowIcon;
 use crate::input::{Input, InputTranslator, KeyReport, MacosOptionAsAlt};
 use crate::notification::NotificationService;
@@ -383,7 +383,7 @@ struct OpenWindow {
     titlebar: MacosTitlebar,
     services: WindowServiceState,
     accessibility: AccessibilityAdapter,
-    drag_drop: DragDropBatcher,
+    dropped_files: DroppedFiles,
     translator: InputTranslator,
     input: Vec<Input>,
     first_key_at: Option<Instant>,
@@ -434,7 +434,7 @@ impl OpenWindow {
                 ),
             },
             titlebar: options.macos_titlebar,
-            drag_drop: DragDropBatcher::default(),
+            dropped_files: DroppedFiles::default(),
             window,
             services,
             accessibility,
@@ -492,8 +492,8 @@ impl OpenWindow {
 
     fn flush_coalesced(&mut self) {
         self.input.extend(self.motion.take());
-        if let Some(drag_drop) = self.drag_drop.flush() {
-            self.input.push(Input::DragDrop(drag_drop));
+        if let Some(files) = self.dropped_files.take() {
+            self.input.push(Input::DragAndDrop(DndInput::Files(files)));
         }
     }
 
@@ -543,29 +543,10 @@ impl OpenWindow {
                     .set_system_color_scheme(scheme)
                     .then_some(Input::ColorSchemeChanged(scheme))
             }
-            WindowEvent::HoveredFile(path) => {
-                if let Some(flushed) = self.drag_drop.hovered(path) {
-                    self.input.extend(self.motion.take());
-                    self.input.push(Input::DragDrop(flushed));
-                }
-                None
-            }
+            // Only X11 still drops files through winit. Hovering tells nothing more than the drop.
             WindowEvent::DroppedFile(path) => {
-                if let Some(flushed) = self.drag_drop.dropped(path) {
-                    self.input.extend(self.motion.take());
-                    self.input.push(Input::DragDrop(flushed));
-                }
+                self.dropped_files.push(path);
                 None
-            }
-            WindowEvent::HoveredFileCancelled => {
-                let (flushed, cancelled) = self.drag_drop.cancelled();
-                if flushed.is_some() || cancelled.is_some() {
-                    self.input.extend(self.motion.take());
-                }
-                if let Some(flushed) = flushed {
-                    self.input.push(Input::DragDrop(flushed));
-                }
-                cancelled.map(Input::DragDrop)
             }
             WindowEvent::CloseRequested => Some(Input::CloseRequested),
             WindowEvent::MouseInput { state, button, .. } => self.translator.button(button, state),

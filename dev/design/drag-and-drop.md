@@ -73,6 +73,8 @@ drop nothing took.
     and digits written `-xx` in hex.
   - As with OLE, the view answers with the app's last `DropStatus`; `draggingUpdated` brings a
     newer one. Every type is read in `performDragOperation`.
+  - Drops are offered as copies only (`Copy`, or `Generic` from a source that allows only that),
+    as on Windows: AppKit settles the drop when `performDragOperation` returns.
 - Drag source: `beginDraggingSessionWithItems:event:source:` from the current mouse event, or one
   made at the pointer. Pasteboard items hold the data sent ahead: AppKit asks for data during the
   drop, sooner than the app can answer `DragDataRequested`. Each local file of a `text/uri-list` is
@@ -87,7 +89,14 @@ drop nothing took.
   named like MIME types.
   - OLE wants each answer at once. The target answers with the app's last `DropStatus`; a newer
     one reaches the next `DragOver`. A drop the app has not accepted reaches it as a leave.
-  - Every type is read during `Drop`: the source's data object need not outlive it.
+  - Every type is read during `Drop`: the source's data object need not outlive it. A drop whose
+    chosen type could not be read is answered with no effect.
+  - Drops are offered as copies only. OLE takes the effect when `Drop` returns, before the app
+    reads the data or sends `FinishDrop`, and a source told of a move deletes its original (with
+    files, the very files whose paths the app got). Moves would need `IDataObjectAsyncCapability`,
+    which defers the result to `EndOperation`, and only sources that support it.
+- Registered MIME types travel as streams (`TYMED_ISTREAM`), whose size is exact; a global block
+  may be longer than its data. Drops read either medium; a foreign global block is read whole.
 - Drag source: the shell's data object (`SHCreateDataObject`) holds the data sent ahead, so a
   drag carries nothing else. The shell's drag helper shows the first image.
   - `DoDragDrop` runs a modal loop. It starts from a message to a message-only window of ours,
