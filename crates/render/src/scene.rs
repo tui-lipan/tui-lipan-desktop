@@ -39,7 +39,7 @@ pub struct Scene {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceId(pub u64);
 
-/// A per-cell background color transform a [`Surface`] applies to every surface below it.
+/// A per-cell color transform a [`Surface`] applies to every surface below it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BackdropTransform {
     /// Scale each background sRGB channel by `(1.0 - amount)`.
@@ -147,12 +147,20 @@ pub struct Surface {
     pub clip: PixelRect,
     /// Applied to the finished surface, so overlapping content does not blend twice.
     pub opacity: f32,
-    /// Per-cell background color transform applied to surfaces below this one, if any.
+    /// Per-cell color transform applied to surfaces below this one, if any.
     pub backdrop: Option<BackdropTransform>,
+    /// Whether [`Self::backdrop`] also reaches text and decorations below, not just backgrounds
+    /// and images.
+    pub backdrop_text: bool,
     /// Rounded-rectangle corner clip radius in physical pixels (`0.0` for square corners).
     pub corner_radius: f32,
     /// Soft drop shadow drawn beneath the surface, if any.
     pub shadow: Option<SurfaceShadow>,
+    /// In window pixels, where [`Self::shadow`] may draw; `None` for the whole window.
+    pub shadow_clip: Option<PixelRect>,
+    /// In window pixels, the box [`Self::corner_radius`] rounds and [`Self::shadow`] casts from;
+    /// `None` for the surface's own cells at its origin.
+    pub chrome_box: Option<PixelRect>,
     pub columns: u16,
     pub rows: Vec<Row>,
     /// Drawn over the cell backgrounds: those below text first, then each plane back to front.

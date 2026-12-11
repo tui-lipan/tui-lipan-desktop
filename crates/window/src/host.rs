@@ -23,6 +23,7 @@ use crate::accessibility::AccessibilityAdapter;
 use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
+use crate::dnd::DndInput;
 use crate::drag_drop::DragDropBatcher;
 use crate::icon::WindowIcon;
 use crate::input::{Input, InputTranslator, KeyReport, MacosOptionAsAlt};
@@ -280,6 +281,8 @@ pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowErr
         windows: HashMap::new(),
         by_winit_id: HashMap::new(),
         order: Vec::new(),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        focus_requests: Vec::new(),
         error: None,
     };
     events.run_app(&mut host)?;
@@ -294,6 +297,7 @@ struct SharedServices {
     urls: UrlOpener,
     notifications: NotificationService,
     color_scheme_watcher: ColorSchemeWatcher,
+    drag_and_drop: crate::dnd::DragAndDrop,
     system_color_scheme: Option<ColorScheme>,
     portal_text_scale: f64,
 }
@@ -305,6 +309,7 @@ impl SharedServices {
             urls: UrlOpener::new(waker.clone()),
             notifications: NotificationService::new(app_name, waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
+            drag_and_drop: crate::dnd::DragAndDrop::new(),
             system_color_scheme: None,
             portal_text_scale: 1.0,
         }
@@ -323,8 +328,15 @@ struct Host<A: WindowApp> {
     windows: HashMap<HostWindowId, OpenWindow>,
     by_winit_id: HashMap<WindowId, HostWindowId>,
     order: Vec<HostWindowId>,
+    /// Activation tokens requested for [`Host::focus_window`], and the window each one focuses.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    focus_requests: Vec<(winit::event_loop::AsyncRequestSerial, HostWindowId)>,
     error: Option<WindowError<A::Error>>,
 }
+
+/// How long a token issued for focusing one of our windows may take to reach the compositor.
+#[cfg(all(unix, not(target_os = "macos")))]
+const FOCUS_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RedrawState {
@@ -441,6 +453,8 @@ impl OpenWindow {
             &shared.clipboard,
             &shared.urls,
             &shared.notifications,
+            &shared.drag_and_drop,
+            self.id,
             commands,
             self.viewport,
         )
@@ -608,6 +622,8 @@ impl OpenWindow {
                     &shared.clipboard,
                     &shared.urls,
                     &shared.notifications,
+                    &shared.drag_and_drop,
+                    self.id,
                     commands,
                     self.viewport,
                 ),
@@ -678,6 +694,17 @@ impl<A: WindowApp> Host<A> {
                 window.update_pending = true;
             }
         }
+        for (id, input) in self.shared.drag_and_drop.drain() {
+            if let Some(window) = self.windows.get_mut(&id) {
+                if let DndInput::Event { event, .. } = &input
+                    && event.event == tui_lipan::dnd::TerminalEvent::DragStarted
+                {
+                    window.translator.drag_started();
+                }
+                window.enqueue(Input::DragAndDrop(input));
+                window.update_pending = true;
+            }
+        }
         let clipboard = self.shared.clipboard.drain_events();
         let urls = self.shared.urls.drain_events();
         let notifications = self.shared.notifications.drain_events();
@@ -734,6 +761,11 @@ impl<A: WindowApp> Host<A> {
         let attributes =
             chrome::attributes(attributes, options.macos_titlebar, options.icon.as_ref());
         let window = Arc::new(event_loop.create_window(attributes)?);
+        self.shared.drag_and_drop.start(
+            &event_loop.owned_display_handle(),
+            Waker::service(self.proxy.clone()),
+        );
+        self.shared.drag_and_drop.open(id, &window);
         if self.windows.is_empty() {
             chrome::install_icon(options.icon.as_ref());
         }
@@ -775,12 +807,77 @@ impl<A: WindowApp> Host<A> {
         Ok(())
     }
 
+    /// Focus window `id`. On Wayland a window cannot take focus by itself: the focused window asks
+    /// the compositor for an activation token, which [`Self::finish_focus`] spends on `id`. Without
+    /// a focused window of ours to vouch for it, `id` only asks for attention.
+    fn focus_window(&mut self, id: HostWindowId) {
+        let Some(target) = self.windows.get(&id) else {
+            return;
+        };
+        target.window.set_minimized(false);
+        if target.window.has_focus() {
+            return;
+        }
+        if !crate::activation::is_wayland(&target.window) {
+            target.window.focus_window();
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::platform::startup_notify::WindowExtStartupNotify;
+
+            let serial = self
+                .windows
+                .values()
+                .find(|open| open.window.has_focus())
+                .and_then(|source| source.window.request_activation_token().ok());
+            if let Some(serial) = serial {
+                self.focus_requests.push((serial, id));
+                return;
+            }
+        }
+        if let Some(target) = self.windows.get(&id) {
+            target
+                .window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
+    /// Spend the activation token the compositor issued for a pending [`Self::focus_window`].
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn finish_focus(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        serial: winit::event_loop::AsyncRequestSerial,
+        token: winit::window::ActivationToken,
+    ) {
+        let Some(index) = self
+            .focus_requests
+            .iter()
+            .position(|(pending, _)| *pending == serial)
+        else {
+            return;
+        };
+        let (_, id) = self.focus_requests.swap_remove(index);
+        if let Some(target) = self.windows.get(&id) {
+            let token = tui_lipan::host::ActivationToken::new(token.into_raw());
+            let deadline = Instant::now() + FOCUS_TOKEN_TIMEOUT;
+            crate::activation::activate_wayland(
+                &target.window,
+                &event_loop.owned_display_handle(),
+                token,
+                deadline,
+            );
+        }
+    }
+
     fn close_window(&mut self, id: HostWindowId, event_loop: &ActiveEventLoop) {
         let Some(open) = self.windows.remove(&id) else {
             return;
         };
         self.by_winit_id.remove(&open.window.id());
         self.order.retain(|existing| *existing != id);
+        self.shared.drag_and_drop.close(id);
         self.app.window_closed(id);
         drop(open);
         if self.windows.is_empty() {
@@ -805,12 +902,7 @@ impl<A: WindowApp> Host<A> {
                             }
                         }
                     }
-                    WindowCommand::Focus(id) => {
-                        if let Some(open) = self.windows.get(&id) {
-                            open.window.set_minimized(false);
-                            open.window.focus_window();
-                        }
-                    }
+                    WindowCommand::Focus(id) => self.focus_window(id),
                     WindowCommand::Close(id) => {
                         self.close_window(id, event_loop);
                     }
@@ -949,6 +1041,9 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
         } else {
             return;
         }
+        if let Some(report) = drag_pointer(&event) {
+            self.shared.drag_and_drop.pointer(host_id, report);
+        }
         match event {
             WindowEvent::Resized(size) => {
                 if let Some(window) = self.windows.get_mut(&host_id) {
@@ -1019,6 +1114,10 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
             }
             WindowEvent::Destroyed => {
                 self.close_window(host_id, event_loop);
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            WindowEvent::ActivationTokenDone { serial, token } => {
+                self.finish_focus(event_loop, serial, token);
             }
             input => {
                 if let Some(window) = self.windows.get_mut(&host_id) {
@@ -1136,6 +1235,29 @@ fn initial_system_color_scheme(
         None
     } else {
         window.theme().map(ColorScheme::from)
+    }
+}
+
+/// What a window event means for drag gestures: the primary button and where the pointer is.
+fn drag_pointer(event: &WindowEvent) -> Option<crate::dnd::PointerReport> {
+    use crate::dnd::PointerReport;
+    match event {
+        WindowEvent::CursorMoved { position, .. } => {
+            Some(PointerReport::Moved(crate::input::Pointer {
+                x: position.x,
+                y: position.y,
+            }))
+        }
+        WindowEvent::MouseInput {
+            state,
+            button: winit::event::MouseButton::Left,
+            ..
+        } => Some(if state.is_pressed() {
+            PointerReport::Pressed
+        } else {
+            PointerReport::Released
+        }),
+        _ => None,
     }
 }
 

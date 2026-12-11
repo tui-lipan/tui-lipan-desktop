@@ -842,7 +842,7 @@ fn fading_and_sliding_modal_composites_on_gpu_with_zero_cells_converted() {
 // --- Compositable backdrop ColorTransform (dim & tint) ---
 
 struct ModalBackdropScenario {
-    backdrop: ColorTransform,
+    backdrop: Style,
     animated: bool,
 }
 
@@ -905,7 +905,7 @@ impl Component for ModalBackdropScenario {
             let mut modal = Modal::new()
                 .title("Picker")
                 .width(Length::Px(44))
-                .backdrop_style(Style::new().transform_bg(self.backdrop))
+                .backdrop_style(self.backdrop)
                 .on_close(ctx.link().callback(|()| ModalBackdropMsg::Toggle))
                 .child(
                     VStack::new()
@@ -1009,10 +1009,35 @@ fn step_backdrop_phase(
 }
 
 #[test]
+fn dim_by_backdrop_splits_and_dims_text_beneath_like_one_surface() {
+    let scenario = || ModalBackdropScenario {
+        backdrop: Style::new().dim_by(0.35),
+        animated: false,
+    };
+    let mut single = DrivenHost::new(scenario(), 100, 32, 1, true);
+    let mut multi = DrivenHost::new(scenario(), 100, 32, 16, true);
+    single.step_frame();
+    multi.step_frame();
+    let closed = multi.pixels();
+
+    single.hosted.dispatch(key(KeyCode::Char('m')));
+    multi.hosted.dispatch(key(KeyCode::Char('m')));
+    single.step_frame();
+    let (surfaces, _) = multi.step_frame().expect("open");
+    assert_eq!(surfaces, 2, "a dim_by backdrop composites on the host");
+    assert_eq!(
+        single.pixels(),
+        multi.pixels(),
+        "text beneath is dimmed as the one-surface merge dims it"
+    );
+    assert_ne!(multi.pixels(), closed);
+}
+
+#[test]
 fn backdrop_dim_animates_with_pixel_parity_and_zero_motion_cells() {
     let mut single = DrivenHost::new(
         ModalBackdropScenario {
-            backdrop: ColorTransform::dim(0.35),
+            backdrop: Style::new().transform_bg(ColorTransform::dim(0.35)),
             animated: true,
         },
         100,
@@ -1022,7 +1047,7 @@ fn backdrop_dim_animates_with_pixel_parity_and_zero_motion_cells() {
     );
     let mut multi = DrivenHost::new(
         ModalBackdropScenario {
-            backdrop: ColorTransform::dim(0.35),
+            backdrop: Style::new().transform_bg(ColorTransform::dim(0.35)),
             animated: true,
         },
         100,
@@ -1081,7 +1106,7 @@ fn backdrop_dim_animates_with_pixel_parity_and_zero_motion_cells() {
 fn backdrop_tint_composites_with_full_frame_pixel_parity() {
     let mut single = DrivenHost::new(
         ModalBackdropScenario {
-            backdrop: ColorTransform::tint(Color::Rgb(14, 28, 72), 0.45),
+            backdrop: Style::new().transform_bg(ColorTransform::tint(Color::Rgb(14, 28, 72), 0.45)),
             animated: false,
         },
         100,
@@ -1091,7 +1116,7 @@ fn backdrop_tint_composites_with_full_frame_pixel_parity() {
     );
     let mut multi = DrivenHost::new(
         ModalBackdropScenario {
-            backdrop: ColorTransform::tint(Color::Rgb(14, 28, 72), 0.45),
+            backdrop: Style::new().transform_bg(ColorTransform::tint(Color::Rgb(14, 28, 72), 0.45)),
             animated: false,
         },
         100,

@@ -1,0 +1,94 @@
+# Drag and drop
+
+tui-lipan already speaks drag and drop as kitty's OSC 72 protocol: an app sends
+`ProgramCommand`s through `HostServices::drag_and_drop` and receives `TerminalEvent`s as
+`HostEvent::DragAndDrop`. `Element::host_drag`, drop registrations and the multiplexer router are
+built on it. A desktop window plays the terminal's part, natively.
+[Protocol](https://sw.kovidgoyal.net/kitty/dnd-protocol/)
+
+Today the desktop answers `supports_drag_and_drop() == false`. Winit 0.30 gives file drops on
+X11, macOS and Windows (no positions, no text) and nothing on Wayland.
+
+## Shape
+
+- `window::dnd` owns one process-wide service. A drag spans windows, and on Wayland one data
+  device serves every surface of the client.
+- A platform-neutral core keeps the protocol state per window:
+  - whether it accepts drops, and the extra MIME types it registered;
+  - whether it offers drags, and the pending offer (operations, MIME types, data sent ahead, images);
+  - the drop in progress (offer, MIME types, outstanding data requests);
+  - the drag in progress (source, accepted type, action).
+- It converts pixels to cells with the window's viewport, and turns platform callbacks into
+  `TerminalEvent`s.
+- A backend per platform does the native work:
+  - start a drag with MIME types, operations and an image;
+  - answer a hovered drop with an operation and types;
+  - read a dropped type;
+  - write a requested type;
+  - finish or cancel.
+- Data never crosses the event thread synchronously. Reads and writes use pipes or platform
+  buffers on worker threads, which wake the window the way the clipboard service does.
+- The bridge in `desktop` routes commands to the service with the window id, and turns events
+  into `HostEvent::DragAndDrop`.
+- `supports_drag_and_drop()` is true where a backend is available.
+
+## Gestures
+
+A window that offers drags gets `DragGesture` when a button press moves past the drag threshold,
+as in kitty. The desktop also accepts `Offer` and `StartDrag` at any point while a button is
+held, so an app can turn its own pointer drag into a native one when the pointer leaves the
+window. Rozi does this to drag a pane into another window.
+
+## Wayland
+
+- Bind `wl_data_device_manager`, the seat, `wl_compositor` and `wl_shm` on winit's connection,
+  using the scoped foreign-display wrapper the activation adapter uses, with a queue of our own.
+  Drain that queue as part of host dispatch.
+- Drag source: `start_drag` needs the serial of the button press that holds the implicit grab.
+  - Mutter and KWin send the same serial to every pointer object of the client, so a pointer
+    bound on our queue sees it.
+  - Hyprland sends each seat object its own serial, but does not check `start_drag` serials.
+  - Activation tokens are the exception: Hyprland checks them against winit's seat object, and
+    winit 0.30 asks for a token without a serial, so on Hyprland a window we focus is only marked
+    urgent.
+- Drag image: an `wl_shm` buffer on an icon surface, drawn from `PresentImage` (RGBA, or text
+  rendered with the window's fonts).
+- Drop target: `wl_data_offer` with enter, motion, drop and leave, `accept`, and
+  `set_actions` from `DropStatus`. `receive` into a pipe read on a worker thread.
+- Source writes: `send` on a worker thread, from data sent ahead or from `DragDataRequested`.
+- Files are `text/uri-list` both ways.
+
+## macOS
+
+- Drop target: winit's view registers for file names only. Register our types on the content
+  view and implement the `NSDraggingDestination` callbacks on it (`draggingEntered`, `Updated`,
+  `Exited`, `performDragOperation`), reading `NSPasteboard` types for the requested MIME types.
+  Check that this does not break winit's own file-drop events, or replace them.
+- Drag source: `beginDraggingSessionWithItems:event:source:` from the current mouse event, with
+  an `NSDraggingSource` object for operations and the end callback. Items are pasteboard items
+  with lazy data providers, so `DragDataRequested` answers them.
+- To verify in the macOS lab.
+
+## Windows
+
+- Drop target: create the window with winit's drag and drop off, then `RegisterDragDrop` an
+  `IDropTarget` of our own, reading `IDataObject` formats (`CF_HDROP`, `CF_UNICODETEXT`, and
+  registered formats for other MIME types).
+- Drag source: `DoDragDrop` with an `IDataObject` and `IDropSource`. It runs a modal loop on the
+  UI thread; check that winit's window procedure and our other windows keep working inside it.
+- To verify in the Windows lab.
+
+## X11
+
+XDND is out of scope for now. X11 keeps winit's file drops (`FilesDropped`).
+
+## Order
+
+1. Core, bridge and a Wayland drop target. Files and text from other apps arrive as protocol
+   events. Rozi gets file drops on Wayland.
+2. Wayland drag source with an image. `Element::host_drag` works. Rozi drags panes between its
+   windows.
+3. Windows: drop target, then source.
+4. macOS: drop target, then source.
+
+Each step needs a lab check on the real platform before it is called done.

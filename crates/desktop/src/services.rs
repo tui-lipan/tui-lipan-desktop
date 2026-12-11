@@ -31,6 +31,16 @@ pub(crate) enum WindowOp {
     },
     Focus(HostWindowId),
     Close(HostWindowId),
+    DragAndDrop(tui_lipan::dnd::TaggedCommand),
+    /// A text drag image to draw with the window's fonts, then send on as pixels.
+    DragLabel {
+        client_id: Option<u32>,
+        image: u32,
+        text: String,
+        /// The font size relative to the window's, as a fraction.
+        scale: (u32, u32),
+        opaque: bool,
+    },
 }
 
 /// Font changes are applied before the host's next layout and frame.
@@ -49,6 +59,7 @@ pub(crate) enum AppearanceRequest {
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
 enum WindowAction {
     SetTitle(String),
+    DragAndDrop(tui_lipan::dnd::TaggedCommand),
     Activate(Option<ActivationToken>, Reply<ActivationOutcome>),
     SetPointer(PointerCursor),
     SetCaretArea(Option<CellRect>),
@@ -66,6 +77,10 @@ enum WindowAction {
 }
 
 struct BridgeState {
+    window: Option<HostWindowId>,
+    drag_and_drop: bool,
+    /// A text drag image still arriving.
+    drag_label: Vec<u8>,
     clipboard: Option<Arc<ClipboardService>>,
     live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
     color_scheme: Option<ColorScheme>,
@@ -88,6 +103,7 @@ pub(crate) struct ServiceBridge {
 
 impl ServiceBridge {
     pub(crate) fn new(
+        window: Option<HostWindowId>,
         clipboard: Option<Arc<ClipboardService>>,
         live_windows: Rc<RefCell<HashSet<HostWindowId>>>,
         color_scheme: Option<ColorScheme>,
@@ -95,6 +111,9 @@ impl ServiceBridge {
     ) -> Self {
         Self {
             state: Rc::new(RefCell::new(BridgeState {
+                window,
+                drag_and_drop: false,
+                drag_label: Vec::new(),
                 clipboard,
                 live_windows,
                 color_scheme,
@@ -108,6 +127,11 @@ impl ServiceBridge {
                 pending_notifications: HashMap::new(),
             })),
         }
+    }
+
+    /// Whether the window takes part in drag and drop; set before the app starts.
+    pub(crate) fn set_drag_and_drop(&self, supported: bool) {
+        self.state.borrow_mut().drag_and_drop = supported;
     }
 
     pub(crate) fn host_services(&self) -> DesktopHostServices {
@@ -132,6 +156,36 @@ impl ServiceBridge {
         self.state.borrow_mut().palette = palette.to_host_colors();
     }
 
+    /// The window op for a drag-and-drop command; a text image is collected until it is whole.
+    fn drag_op(&self, command: tui_lipan::dnd::TaggedCommand) -> Option<WindowOp> {
+        use tui_lipan::dnd::{DragImageFormat, ProgramCommand};
+        let ProgramCommand::PresentImage {
+            image,
+            format: DragImageFormat::Text,
+            width,
+            height,
+            opacity,
+            bytes,
+            end,
+        } = command.command
+        else {
+            return Some(WindowOp::DragAndDrop(command));
+        };
+        let mut state = self.state.borrow_mut();
+        state.drag_label.extend_from_slice(&bytes);
+        if !end {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&std::mem::take(&mut state.drag_label)).into_owned();
+        Some(WindowOp::DragLabel {
+            client_id: command.client_id,
+            image,
+            text,
+            scale: (width, height),
+            opaque: opacity >= 512,
+        })
+    }
+
     /// Applies queued host service actions onto the active native window, returning any
     /// multi-window lifecycle operations for `DesktopApp` to execute.
     pub(crate) fn flush(
@@ -144,6 +198,9 @@ impl ServiceBridge {
         for action in actions {
             match action {
                 WindowAction::SetTitle(title) => window.set_title(&title),
+                WindowAction::DragAndDrop(command) => {
+                    window_ops.extend(self.drag_op(command));
+                }
                 WindowAction::Activate(token, reply) => window.activate(token, reply),
                 WindowAction::SetPointer(cursor) => window.set_pointer(cursor),
                 WindowAction::SetCaretArea(Some(area)) => {
@@ -410,6 +467,25 @@ impl HostServices for DesktopHostServices {
         true
     }
 
+    fn window_id(&self) -> Option<HostWindowId> {
+        self.state.borrow().window
+    }
+
+    fn supports_drag_and_drop(&self) -> bool {
+        self.state.borrow().drag_and_drop
+    }
+
+    fn drag_and_drop(&mut self, command: &tui_lipan::dnd::TaggedCommand) -> ServiceResult {
+        let mut state = self.state.borrow_mut();
+        if !state.drag_and_drop {
+            return Err(HostServiceError::Unsupported);
+        }
+        state
+            .actions
+            .push(WindowAction::DragAndDrop(command.clone()));
+        Ok(())
+    }
+
     fn open_window(&mut self, request: WindowRequest, reply: Reply<HostWindowId>) {
         self.state
             .borrow_mut()
@@ -599,9 +675,16 @@ mod tests {
     fn host_services_bridge_reports_palette_scheme_and_immediate_actions() {
         let palette = Palette::dark();
         let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
-        let bridge = ServiceBridge::new(None, live, Some(ColorScheme::Dark), &palette);
+        let bridge = ServiceBridge::new(
+            Some(HostWindowId(1)),
+            None,
+            live,
+            Some(ColorScheme::Dark),
+            &palette,
+        );
         let mut host = bridge.host_services();
 
+        assert_eq!(host.window_id(), Some(HostWindowId(1)));
         assert_eq!(host.color_scheme(), Ok(HostColorScheme::Dark));
         assert_eq!(host.palette(), Ok(palette.to_host_colors()));
         assert!(!host.supports_drag_and_drop());
@@ -628,7 +711,13 @@ mod tests {
     fn async_replies_round_trip_through_service_bridge_events() {
         let palette = Palette::dark();
         let live = Rc::new(RefCell::new(HashSet::from([HostWindowId(1)])));
-        let bridge = ServiceBridge::new(None, live, Some(ColorScheme::Dark), &palette);
+        let bridge = ServiceBridge::new(
+            Some(HostWindowId(1)),
+            None,
+            live,
+            Some(ColorScheme::Dark),
+            &palette,
+        );
         let profile = HostProfile::new(
             40,
             4,
@@ -716,6 +805,7 @@ mod tests {
     #[test]
     fn host_services_queues_live_window_controls() {
         let bridge = ServiceBridge::new(
+            None,
             None,
             Rc::new(RefCell::new(HashSet::new())),
             None,

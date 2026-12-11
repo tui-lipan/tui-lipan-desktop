@@ -136,8 +136,11 @@ struct Geometry {
     clip: Area,
     opacity: f32,
     backdrop: Option<BackdropKey>,
+    backdrop_text: bool,
     corner_radius: u32,
     shadow: Option<ShadowKey>,
+    shadow_clip: Option<Area>,
+    chrome_box: Option<Area>,
     columns: u16,
     rows: usize,
 }
@@ -149,8 +152,11 @@ impl Geometry {
             clip: surface.clip.into(),
             opacity: layout::opacity(surface),
             backdrop: backdrop_key(surface.backdrop),
+            backdrop_text: surface.backdrop_text,
             corner_radius: layout::corner_radius(surface).to_bits(),
             shadow: shadow_key(surface.shadow),
+            shadow_clip: surface.shadow_clip.map(Area::from),
+            chrome_box: surface.chrome_box.map(Area::from),
             columns: surface.columns,
             rows: surface.rows.len(),
         }
@@ -439,12 +445,20 @@ fn same_stacking(old: &[ShownSurface], new: &[Surface]) -> bool {
 }
 
 fn same_backdrops(old: &[ShownSurface], new: &[Surface]) -> bool {
-    let old_backdrops = old
-        .iter()
-        .filter_map(|surface| Some((surface.id, surface.geometry.backdrop?)));
-    let new_backdrops = new
-        .iter()
-        .filter_map(|surface| Some((surface.id, backdrop_key(surface.backdrop)?)));
+    let old_backdrops = old.iter().filter_map(|surface| {
+        Some((
+            surface.id,
+            surface.geometry.backdrop?,
+            surface.geometry.backdrop_text,
+        ))
+    });
+    let new_backdrops = new.iter().filter_map(|surface| {
+        Some((
+            surface.id,
+            backdrop_key(surface.backdrop)?,
+            surface.backdrop_text,
+        ))
+    });
     old_backdrops.eq(new_backdrops)
 }
 
@@ -527,8 +541,11 @@ mod tests {
                 },
                 opacity: 1.0,
                 backdrop: None,
+                backdrop_text: false,
                 corner_radius: 0.0,
                 shadow: None,
+                shadow_clip: None,
+                chrome_box: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
                 images: Vec::new(),
@@ -614,8 +631,11 @@ mod tests {
                 },
                 opacity: 1.0,
                 backdrop: None,
+                backdrop_text: false,
                 corner_radius: 0.0,
                 shadow: None,
+                shadow_clip: None,
+                chrome_box: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
                 images: Vec::new(),

@@ -58,7 +58,12 @@ pub(crate) fn corner_radius(surface: &Surface) -> f32 {
 }
 
 /// The surface's unclipped cell rectangle in window pixels.
+/// The box a surface's corners round on and its shadow casts from: its chrome box when it has
+/// one, otherwise its cells at its origin.
 pub(crate) fn surface_box(surface: &Surface, metrics: &CellMetrics) -> Area {
+    if let Some(chrome_box) = surface.chrome_box {
+        return chrome_box.into();
+    }
     let origin = origin(surface);
     Area::at(
         origin.x,
@@ -147,7 +152,8 @@ pub(crate) fn shadow(
         right: caster.right.saturating_add(reach),
         bottom: caster.bottom.saturating_add(reach),
     }
-    .intersect(window);
+    .intersect(window)
+    .intersect(surface.shadow_clip.map_or(window, Area::from));
     if area.is_empty() {
         return None;
     }

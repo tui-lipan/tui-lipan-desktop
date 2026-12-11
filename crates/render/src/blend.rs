@@ -97,6 +97,22 @@ pub(crate) fn apply_backdrops(scene: &Scene, surface: Option<usize>, mut color: 
     color
 }
 
+/// Apply every backdrop transform above `surface` that reaches text, back to front.
+pub(crate) fn apply_text_backdrops(scene: &Scene, surface: usize, mut color: Rgba) -> Rgba {
+    for above in scene
+        .surfaces
+        .get(surface.saturating_add(1)..)
+        .unwrap_or(&[])
+    {
+        if above.backdrop_text
+            && let Some(backdrop) = above.backdrop
+        {
+            color = backdrop.apply(color);
+        }
+    }
+    color
+}
+
 /// What text in a cell of `scene.surfaces[surface]` is drawn over.
 pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16) -> Rgba {
     let Some(top) = scene.surfaces.get(surface) else {

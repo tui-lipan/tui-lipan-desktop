@@ -50,10 +50,18 @@ bounded deadline so a stalled peer cannot hang the window.
 
 ## Drag and drop
 
-Hovering, cancelling and dropping files onto the window are supported on X11, macOS and Windows.
-Dropped files are delivered as `HostEvent::FilesDropped` and also exposed to `tui-lipan`'s
-drag-and-drop service as `text/uri-list`. Wayland file drops and plain-text drops are not yet
-supported (winit 0.30 limitation).
+On Wayland, a window speaks `tui-lipan`'s drag-and-drop protocol both ways, as a terminal that
+supports it would:
+
+- An app that accepts drops gets their position, offered types and data. Files dropped on a window
+  that does not accept drops arrive as `HostEvent::FilesDropped`.
+- An app drags out by offering a drag while the left button is held, either in answer to a
+  `DragGesture` or on its own. The drag image beside the pointer is the app's picture, or its text
+  label drawn in the window's font and colors.
+
+On X11, macOS and Windows, dropping files onto the window delivers `HostEvent::FilesDropped`, and
+`tui-lipan`'s drag-and-drop service sees them as `text/uri-list`. Text drops are not supported
+there yet. Dragging out of a window is supported on Wayland only.
 
 ## Open documents from macOS
 

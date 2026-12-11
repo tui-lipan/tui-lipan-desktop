@@ -80,17 +80,7 @@ fn request_focus(
             .window_handle()
             .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
         {
-            // Winit only accepts Wayland tokens while creating a window. An existing window
-            // needs xdg_activation.activate on the same display connection as its surface.
-            return token.is_some_and(|token| {
-                let (window, display) = (window.clone(), display.clone());
-                std::thread::Builder::new()
-                    .name("wayland-activation".into())
-                    .spawn(move || {
-                        let _ = wayland::activate(&window, &display, token, deadline);
-                    })
-                    .is_ok()
-            });
+            return token.is_some_and(|token| activate_wayland(window, display, token, deadline));
         }
         if let Some(token) = token
             && x11::activate(window, token, true)
@@ -105,6 +95,42 @@ fn request_focus(
     window.set_minimized(false);
     window.focus_window();
     true
+}
+
+/// Whether `window` is a Wayland surface, where only an activation token can move focus.
+pub(crate) fn is_wayland(window: &Window) -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        window
+            .window_handle()
+            .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+/// Activate an existing Wayland window with `token`, off the event loop thread.
+///
+/// Winit only accepts Wayland tokens while creating a window. An existing window needs
+/// `xdg_activation.activate` on the same display connection as its surface.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn activate_wayland(
+    window: &Arc<Window>,
+    display: &OwnedDisplayHandle,
+    token: ActivationToken,
+    deadline: Instant,
+) -> bool {
+    let (window, display) = (window.clone(), display.clone());
+    std::thread::Builder::new()
+        .name("wayland-activation".into())
+        .spawn(move || {
+            let _ = wayland::activate(&window, &display, token, deadline);
+        })
+        .is_ok()
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

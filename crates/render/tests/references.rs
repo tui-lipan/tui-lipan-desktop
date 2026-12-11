@@ -858,6 +858,158 @@ fn rounded_clip_and_soft_shadow_match_full_redraw_across_partial_motion() {
     );
 }
 
+/// A shadow clip keeps a surface's shadow off chrome beside its container, like a workbar below
+/// a floating pane, and a partial redraw after the clip changes matches a fresh one.
+#[test]
+fn shadow_clip_keeps_shadow_inside_its_container() {
+    use tui_lipan_desktop_render::{Damage, PixelPoint, SurfaceShadow};
+    use tui_lipan_desktop_text::{PixelOffset, PixelRect, PixelSize};
+
+    let mut fonts = fonts(1.0);
+    let base_bg = Rgba([220, 224, 232, 255]);
+    let card_bg = Rgba([28, 36, 52, 255]);
+    let mut scene = scene(&fonts, 30, 12, base_bg);
+    add(
+        &mut scene,
+        1,
+        (0.0, 0.0),
+        30,
+        (0..12)
+            .map(|_| Line::default().background(0..30, base_bg))
+            .collect(),
+    );
+    let cw = scene.metrics.cell.width;
+    let ch = scene.metrics.cell.height;
+    let card_x = 8 * cw;
+    let card_y = 3 * ch;
+    let card_bottom = card_y + 5 * ch;
+    let as_f32 = |v: u32| f32::from(u16::try_from(v).expect("small test pixel"));
+    add(
+        &mut scene,
+        2,
+        (as_f32(card_x), as_f32(card_y)),
+        12,
+        (0..5)
+            .map(|_| Line::default().background(0..12, card_bg))
+            .collect(),
+    );
+    scene.surfaces[1].shadow = Some(SurfaceShadow {
+        offset: PixelPoint { x: 0.0, y: 6.0 },
+        blur: 16.0,
+        spread: 0.0,
+        color: [0, 0, 0],
+        opacity: 0.5,
+    });
+    let container = |bottom: u32| PixelRect {
+        origin: PixelOffset::default(),
+        size: PixelSize {
+            width: scene.size.width,
+            height: bottom,
+        },
+    };
+    scene.surfaces[1].shadow_clip = Some(container(card_bottom));
+
+    let mut r = renderer();
+    let clipped = draw(&mut r, &mut fonts, &scene);
+    let below = Pixels {
+        size: scene.size,
+        rgba: clipped.rgba.clone(),
+    };
+    assert_eq!(
+        pixel_at(&below, card_x + 30, card_bottom + 3),
+        base_bg.0,
+        "no shadow past the container"
+    );
+    assert!(
+        pixel_at(&below, card_x - 3, card_y + 2 * ch)[0] < base_bg.0[0],
+        "the shadow still falls inside the container"
+    );
+
+    scene.surfaces[0].damage = Damage::None;
+    scene.surfaces[1].damage = Damage::None;
+    scene.surfaces[1].shadow_clip = Some(container(scene.size.height));
+    let partial = draw(&mut r, &mut fonts, &scene);
+    let mut fresh = renderer();
+    let full = draw(&mut fresh, &mut fonts, &scene);
+    assert_eq!(
+        partial.rgba, full.rgba,
+        "widening the clip repaints the shadow"
+    );
+    assert_ne!(partial.rgba, clipped.rgba);
+}
+
+/// A surface whose cells outgrow its visible box, as a pane does while it shrinks, casts its
+/// shadow from its chrome box, not from where its old cells reach.
+#[test]
+fn chrome_box_casts_the_shadow_instead_of_the_cells() {
+    use tui_lipan_desktop_render::{PixelPoint, SurfaceShadow};
+    use tui_lipan_desktop_text::{PixelOffset, PixelRect, PixelSize};
+
+    let mut fonts = fonts(1.0);
+    let base_bg = Rgba([220, 224, 232, 255]);
+    let card_bg = Rgba([28, 36, 52, 255]);
+    let mut scene = scene(&fonts, 30, 12, base_bg);
+    add(
+        &mut scene,
+        1,
+        (0.0, 0.0),
+        30,
+        (0..12)
+            .map(|_| Line::default().background(0..30, base_bg))
+            .collect(),
+    );
+    let cw = scene.metrics.cell.width;
+    let ch = scene.metrics.cell.height;
+    let as_f32 = |v: u32| f32::from(u16::try_from(v).expect("small test pixel"));
+    // Twenty columns of cells, of which the clip shows the first eight.
+    add(
+        &mut scene,
+        2,
+        (as_f32(2 * cw), as_f32(2 * ch)),
+        20,
+        (0..6)
+            .map(|_| Line::default().background(0..20, card_bg))
+            .collect(),
+    );
+    let shown = PixelRect {
+        origin: PixelOffset {
+            x: i32::try_from(2 * cw).expect("small"),
+            y: i32::try_from(2 * ch).expect("small"),
+        },
+        size: PixelSize {
+            width: 8 * cw,
+            height: 6 * ch,
+        },
+    };
+    scene.surfaces[1].clip = shown;
+    scene.surfaces[1].shadow = Some(SurfaceShadow {
+        offset: PixelPoint { x: 0.0, y: 0.0 },
+        blur: 12.0,
+        spread: 0.0,
+        color: [0, 0, 0],
+        opacity: 0.6,
+    });
+    let beside_old_cells = (16 * cw, 2 * ch - 4);
+
+    let stale = draw(&mut renderer(), &mut fonts, &scene);
+    assert!(
+        pixel_at(&stale, beside_old_cells.0, beside_old_cells.1)[0] < base_bg.0[0],
+        "without a chrome box the shadow follows the cells"
+    );
+
+    scene.surfaces[1].chrome_box = Some(shown);
+    let followed = draw(&mut renderer(), &mut fonts, &scene);
+    assert_eq!(
+        pixel_at(&followed, beside_old_cells.0, beside_old_cells.1),
+        base_bg.0,
+        "no shadow above cells the clip hides"
+    );
+    assert!(
+        pixel_at(&followed, 2 * cw + 4 * cw, 2 * ch - 4)[0] < base_bg.0[0],
+        "the shadow falls around the box that is shown"
+    );
+}
+
 fn pixel_at(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
     let w = usize::try_from(pixels.size.width).unwrap_or(0);
     let at = (usize::try_from(y).unwrap_or(0) * w + usize::try_from(x).unwrap_or(0)) * 4;

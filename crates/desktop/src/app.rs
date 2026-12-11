@@ -49,7 +49,9 @@ pub const CAPTURE_DELAY_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE_DELAY_MS";
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(16);
 const LOSS_RECOVERY_DELAY: Duration = Duration::from_millis(50);
 const MAX_LOSS_RECOVERIES: u8 = 5;
-const DEFAULT_MAX_SURFACES: usize = 16;
+/// Room for every pane of a busy workspace to keep a surface of its own, twice over while a
+/// workspace switch shows two, plus the overlays above them.
+const DEFAULT_MAX_SURFACES: usize = 32;
 
 /// Errors returned by [`run`], [`run_with_props`], [`render_offscreen`], and
 /// [`render_offscreen_with_props`].
@@ -1263,9 +1265,57 @@ impl DesktopApp {
                 }
                 WindowOp::Focus(id) => window.focus_window(id),
                 WindowOp::Close(id) => window.close_window(id),
+                WindowOp::DragAndDrop(command) => window.drag_and_drop(command),
+                WindowOp::DragLabel {
+                    client_id,
+                    image,
+                    text,
+                    scale,
+                    opaque,
+                } => {
+                    if let Some(command) = self.drag_label(window, image, &text, scale, opaque)? {
+                        window.drag_and_drop(tui_lipan::dnd::TaggedCommand { client_id, command });
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Draw a text drag image with `window`'s fonts and colors, as the pixels to send on.
+    fn drag_label(
+        &mut self,
+        window: &WindowServices<'_>,
+        image: u32,
+        text: &str,
+        (numerator, denominator): (u32, u32),
+        opaque: bool,
+    ) -> Result<Option<tui_lipan::dnd::ProgramCommand>, DesktopError> {
+        let relative = if numerator == 0 || denominator == 0 {
+            1.0
+        } else {
+            (f64::from(numerator) / f64::from(denominator)).clamp(0.25, 4.0)
+        };
+        let id = window.id();
+        let fonts = self.shared_fonts_for_window(id);
+        let palette = self.windows.get(&id).map_or_else(
+            || self.options.palette.resolve(window.color_scheme()),
+            |entry| entry.scene.palette().clone(),
+        );
+        let scale = self.effective_font_scale(window.viewport().scale);
+        let mut fonts = fonts.at_scale(ScaleFactor(scale.0 * relative))?;
+        let Some(label) = crate::drag_label::render(&mut fonts, text, &palette, opaque) else {
+            return Ok(None);
+        };
+        Ok(Some(tui_lipan::dnd::ProgramCommand::PresentImage {
+            image,
+            format: tui_lipan::dnd::DragImageFormat::Rgba,
+            width: label.width,
+            height: label.height,
+            opacity: 1024,
+            bytes: label.pixels,
+            end: true,
+        }))
     }
 
     fn apply_font_requests(&mut self, id: HostWindowId) -> Result<bool, DesktopError> {
@@ -1388,6 +1438,7 @@ impl DesktopApp {
         let origin = viewport.content_origin();
         let origin_changed = entry.scene.set_content_origin(origin);
         entry.input.set_content_origin(origin);
+        entry.input.set_window_size(viewport.physical_size);
         if origin_changed {
             WindowEntry::sync_accessibility(&mut entry.hosted, window, entry.cell_pixels, true);
         }
@@ -1638,11 +1689,13 @@ impl WindowApp for DesktopApp {
         }
 
         let bridge = ServiceBridge::new(
+            Some(id),
             Some(window.clipboard_handle()),
             Rc::clone(&self.live_windows),
             effective_scheme,
             scene.palette(),
         );
+        bridge.set_drag_and_drop(window.drag_and_drop_supported());
         let mut profile = HostProfile::new(
             grid[0],
             grid[1],
@@ -1678,6 +1731,7 @@ impl WindowApp for DesktopApp {
 
         let mut input = InputAdapter::default();
         input.set_content_origin(viewport.content_origin());
+        input.set_window_size(viewport.physical_size);
         let mut entry = WindowEntry {
             shared_fonts,
             hosted: mounted.hosted,
@@ -2683,6 +2737,7 @@ mod tests {
 
     fn test_bridge(live: &Rc<RefCell<HashSet<HostWindowId>>>) -> ServiceBridge {
         ServiceBridge::new(
+            None,
             None,
             Rc::clone(live),
             Some(ColorScheme::Dark),

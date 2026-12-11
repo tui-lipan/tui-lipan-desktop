@@ -214,8 +214,11 @@ impl<'a> Ink<'a> {
         )
     }
 
-    fn color(&self, color: Rgba) -> Rgba {
-        self.recolor.map_or(color, |recolor| recolor.text)
+    fn color(&self, scene: &Scene, color: Rgba) -> Rgba {
+        self.recolor.map_or_else(
+            || blend::apply_text_backdrops(scene, self.index, color),
+            |recolor| recolor.text,
+        )
     }
 }
 
@@ -492,7 +495,7 @@ impl<'a> Painter<'a> {
         if let Ok(Some(sprite)) = sprite {
             let quad = Quad {
                 area: area.intersect(ink.clip),
-                color: ink.color(glyph.color),
+                color: ink.color(self.scene, glyph.color),
                 paint: Paint::Glyph {
                     sprite,
                     under: ink.under(self.scene, row, glyph.placed.column),
@@ -504,7 +507,7 @@ impl<'a> Painter<'a> {
 
     fn decoration(&mut self, ink: &Ink<'_>, row: usize, decoration: &Decoration) {
         let metrics = &self.scene.metrics;
-        let color = ink.color(decoration.color);
+        let color = ink.color(self.scene, decoration.color);
         let lines = layout::lines(ink.surface, row, decoration, metrics);
         for line in lines.into_iter().flatten() {
             let start = PixelOffset {
