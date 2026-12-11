@@ -21,8 +21,11 @@ The desktop frontend translates platform input into `tui_lipan::host::HostEvent`
 - **Scroll**: vertical and horizontal wheel notches (`Notches`) and trackpad pixel deltas (`Pixels`)
   are forwarded unrounded with their cell position, sub-cell offset, and modifiers so `tui-lipan`
   owns fractional accumulation and direction-reversal resets.
-- **Window state**: focus changes, cell-aware resizes, scale changes, color scheme updates, palette
-  updates, and close requests (which the application answers via `Component::on_close_requested`).
+- **Window state**: focus changes, cell-aware resizes, scale changes, color scheme updates, observed
+  palette updates, effective render palette overrides (`HostServices::set_render_palette`, keeping
+  symbolic colors and drag labels aligned with the active app theme without overwriting the
+  observed host palette), and close requests (which the application answers via
+  `Component::on_close_requested`).
 
 ## Keyboard layouts
 

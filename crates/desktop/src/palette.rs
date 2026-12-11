@@ -99,6 +99,21 @@ impl Palette {
         }
     }
 
+    /// Builds an effective rendering palette from `colors`, preserving policy flags such as
+    /// `bold_is_bright` and `faint_alpha` (and any non-RGB fallback slot) from `base`.
+    pub fn from_host_colors(colors: HostTerminalColors, base: &Self) -> Self {
+        let rgb = |color: Color, fallback: [u8; 3]| {
+            color.to_rgb().map_or(fallback, |(r, g, b)| [r, g, b])
+        };
+        Self {
+            foreground: rgb(colors.fg, base.foreground),
+            background: rgb(colors.bg, base.background),
+            ansi: std::array::from_fn(|index| rgb(colors.ansi[index], base.ansi[index])),
+            bold_is_bright: base.bold_is_bright,
+            faint_alpha: base.faint_alpha,
+        }
+    }
+
     pub(crate) fn resolve(&self, color: Color, fallback: [u8; 3], brighten: bool) -> [u8; 3] {
         let index = match color {
             Color::Indexed(index) => Some(usize::from(index)),
@@ -197,5 +212,29 @@ mod tests {
                 .underline,
             [8, 8, 8, 96]
         );
+    }
+
+    #[test]
+    fn from_host_colors_preserves_policy_flags_and_exact_ansi_slots() {
+        let mut base = Palette::dark();
+        base.bold_is_bright = true;
+        base.faint_alpha = 96;
+        let mut ansi = [Color::Rgb(0, 0, 0); 16];
+        for index in 0u8..16 {
+            ansi[usize::from(index)] = Color::Rgb(index * 10, index * 11, index * 12);
+        }
+        let host = HostTerminalColors {
+            ansi,
+            ansi_reported: HostTerminalColors::ALL_ANSI_REPORTED,
+            fg: Color::Rgb(205, 214, 244),
+            bg: Color::Rgb(30, 30, 46),
+            cursor: None,
+        };
+        let resolved = Palette::from_host_colors(host, &base);
+        assert_eq!(resolved.foreground, [205, 214, 244]);
+        assert_eq!(resolved.background, [30, 30, 46]);
+        assert_eq!(resolved.ansi[4], [40, 44, 48]);
+        assert!(resolved.bold_is_bright);
+        assert_eq!(resolved.faint_alpha, 96);
     }
 }
