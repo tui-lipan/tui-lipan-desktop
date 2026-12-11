@@ -5,8 +5,8 @@ the GPU, without a terminal. The same widgets, layout and input handling work in
 
 ```toml
 [dependencies]
-tui-lipan = "0.51"
-tui-lipan-desktop = "0.5"
+tui-lipan = "0.55"
+tui-lipan-desktop = "0.6"
 ```
 
 ```rust,no_run
