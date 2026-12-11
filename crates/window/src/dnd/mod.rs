@@ -147,7 +147,9 @@ impl DragAndDrop {
                 waker,
                 ..
             } = service;
-            core.command(id, command, &mut native.backend(&data.0, waker));
+            if core.command(id, command, &mut native.backend(&data.0, waker)) {
+                let _ = waker.wake();
+            }
         }
     }
 
