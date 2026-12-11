@@ -38,5 +38,9 @@ and delete tests in a file you touch when these rules rule them out.
   surface, host service).
 - Isolation: tests never read or write the developer's config, state, live data, or a live rozi
   session.
+- Live platform tests are `#[ignore]`d and refuse a live session. Run them in one of their own:
+  `env -u DBUS_SESSION_BUS_ADDRESS TUI_LIPAN_ISOLATED_DBUS_TEST=1 dbus-run-session -- cargo test
+  -p tui-lipan-desktop-window --lib live_isolated_dbus -- --ignored` (no notification server on
+  that bus; add `TUI_LIPAN_EXPECT_DAEMON=1` with one).
 - Before trusting a new fixture-driven test, break the assertion once and see it fail.
 - GPU tests need no window and no system font, and run on a software adapter.

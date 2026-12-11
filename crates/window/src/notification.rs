@@ -489,10 +489,26 @@ mod platform {
             }
         }
 
-        fn reset_connection(&mut self) {
-            self.connection = None;
+        /// After a failed request: ask the server's capabilities again, as another server may
+        /// answer next, and reconnect next time if the bus connection itself went away. A server
+        /// that is missing from a live bus keeps the connection and its listener.
+        fn recover(&mut self) {
             self.body_markup = None;
-            self.listener = None;
+            if self.connection.as_ref().is_some_and(Connection::is_closed) {
+                self.disconnect();
+            }
+        }
+
+        /// Close the connection and join its listener. The listener's stream holds the
+        /// connection open, and ends only once it is closed.
+        fn disconnect(&mut self) {
+            self.body_markup = None;
+            if let Some(connection) = self.connection.take() {
+                let _ = zbus::block_on(connection.close());
+            }
+            if let Some(listener) = self.listener.take() {
+                let _ = listener.join();
+            }
         }
 
         /// Listen on `conn` before a notification is sent on it: some servers send their signals
@@ -541,6 +557,16 @@ mod platform {
                 })
         }
 
+        /// The connection, and whether its listener runs.
+        #[cfg(test)]
+        pub(super) fn state(&self) -> (Option<&Connection>, bool) {
+            let listening = self
+                .listener
+                .as_ref()
+                .is_some_and(|listener| !listener.is_finished());
+            (self.connection.as_ref(), listening)
+        }
+
         async fn supports_body_markup(&mut self, proxy: &Proxy<'_>) -> bool {
             if let Some(supported) = self.body_markup {
                 return supported;
@@ -556,6 +582,12 @@ mod platform {
             };
             self.body_markup = Some(supported);
             supported
+        }
+    }
+
+    impl Drop for PlatformBackend {
+        fn drop(&mut self) {
+            self.disconnect();
         }
     }
 
@@ -614,8 +646,7 @@ mod platform {
                 Ok(NotificationId(assigned))
             });
             if result.is_err() {
-                // Reconnect and re-query capabilities on the next request if the bus restarted.
-                self.reset_connection();
+                self.recover();
             }
             result
         }
@@ -632,7 +663,7 @@ mod platform {
                     .map_err(|err| dbus_failed(&err))
             });
             if result.is_err() {
-                self.reset_connection();
+                self.recover();
             }
             result
         }
@@ -1335,6 +1366,33 @@ mod tests {
                 ),
                 "expected failure without a notification daemon, got {first:?}"
             );
+            failed_sends_keep_one_listener();
         }
+    }
+
+    /// A bus without a server keeps one connection and one listener however many sends fail,
+    /// and dropping the backend closes the connection, which ends the listener it joins.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn failed_sends_keep_one_listener() {
+        let mut backend = PlatformBackend::new(String::from("tui-lipan-test"));
+        backend.listen(Arc::new(|_| {}));
+        let mut first = None;
+        for _ in 0..8 {
+            let sent = backend.send(Notification {
+                summary: String::from("again"),
+                body: String::new(),
+                urgency: NotificationUrgency::Normal,
+                timeout: NotificationTimeout::Default,
+                replaces: None,
+            });
+            assert!(sent.is_err());
+            let (connection, listening) = backend.state();
+            let connection = connection.expect("the bus is live").clone();
+            assert!(listening);
+            let first = first.get_or_insert_with(|| connection.clone());
+            assert_eq!(connection.unique_name(), first.unique_name());
+        }
+        drop(backend);
+        assert!(first.expect("sent").is_closed());
     }
 }
