@@ -10,6 +10,7 @@ Supported operating systems, display servers and native window services.
 | IME enable and caret rectangle | Supported (X11 uses position only) | Supported | Supported |
 | Attention request (bell) | `xdg_activation_v1` on Wayland; `WM_HINTS` on X11 (cleared on focus) | Dock bounce | Taskbar flash |
 | Launcher activation | Wayland activation token or X11 startup ID; the window manager decides focus | Rozi second launch checked in the desktop session. Finder pending. | Rozi second launch checked in the desktop session. Explorer pending. |
+| Open a window at the pointer (`WindowRequest::at_pointer`) | Unsupported | Supported | Supported |
 | Focus another window (`focus_window`) | Wayland: a token from the focused window, else an attention request; X11: supported | Supported | Supported |
 | System color scheme and live changes | XDG Desktop Portal (`org.freedesktop.appearance`) | Supported | Supported |
 | Window chrome | Light or dark Wayland client-side decorations. The compositor or window manager draws server-side decorations. | Themed title bar with native controls, or the system title bar | Windows 11 caption and text colors adapt to the app background |
@@ -17,8 +18,9 @@ Supported operating systems, display servers and native window services.
 | Scale changes and display moves | Supported | Supported | Supported |
 | Clipboard (text, image, file list) | Wayland (`data-control`) and X11 | Supported | Supported |
 | Primary selection | Wayland (`data-control` v2+) and X11 | Unsupported | Unsupported |
-| Drag and drop (files) | X11 only (Wayland unsupported) | Supported | Supported |
-| Drag and drop (text) | Unsupported | Unsupported | Unsupported |
+| Drag and drop (files) | Supported | Supported | Supported |
+| Drag and drop (text) | Wayland | Supported | Supported |
+| Dragging out of a window | Wayland | Supported, with data sent ahead | Supported, with data sent ahead |
 | Open URL | `xdg-open` (no shell) | `/usr/bin/open` (no shell) | `ShellExecuteExW` (no shell) |
 | Desktop notifications | Freedesktop D-Bus (`org.freedesktop.Notifications`) | `UNUserNotificationCenter` (app bundle required) | Windows Toast (`ToastNotificationManager`) |
 | Clicking a notification brings its window forward | With servers that support actions. On Wayland, the window takes focus only if the server sends an activation token. | Supported | While the app runs, also from Notification Center |

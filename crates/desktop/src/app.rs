@@ -463,6 +463,7 @@ where
         macos_option_as_alt: options.macos_option_as_alt,
         macos_titlebar: options.macos_titlebar,
         icon: options.icon.clone(),
+        at_pointer: false,
     };
 
     let initial_mount = InitialMount {
@@ -1065,6 +1066,8 @@ struct InitialMount {
 
 struct PendingMount {
     shared_fonts: Rc<PooledFonts>,
+    /// The opener's fonts, at its zoom.
+    font: WindowFonts,
     request: WindowRequest,
     reply: Reply<HostWindowId>,
     initial_logical_size: [f64; 2],
@@ -1077,6 +1080,8 @@ struct WindowEntry {
     bridge: ServiceBridge,
     font: WindowFonts,
     scene: FrameScene,
+    observed_palette: Palette,
+    render_palette: Option<tui_lipan::style::HostTerminalColors>,
     font_scale: ScaleFactor,
     grid: [u16; 2],
     cell_pixels: [u32; 2],
@@ -1093,6 +1098,13 @@ struct WindowEntry {
 }
 
 impl WindowEntry {
+    fn effective_palette(&self) -> Palette {
+        match self.render_palette {
+            Some(colors) => Palette::from_host_colors(colors, &self.observed_palette),
+            None => self.observed_palette.clone(),
+        }
+    }
+
     fn maybe_request_initial_cell_size(
         &mut self,
         viewport: Viewport,
@@ -1223,10 +1235,22 @@ impl DesktopApp {
             match op {
                 WindowOp::Open { request, reply } => {
                     let shared_fonts = self.fonts.latest();
-                    let cell = shared_fonts
-                        .at_scale(self.effective_font_scale(1.0))?
-                        .metrics()
-                        .cell;
+                    let scale = self.effective_font_scale(1.0);
+                    let (font, cell) = {
+                        let shared = shared_fonts.at_scale(scale)?;
+                        // A window opens at the zoom of the window that asked for it.
+                        let mut font = match self.windows.get(&window.id()) {
+                            Some(opener) => {
+                                opener.font.inherited(&self.options.font, &shared, scale)?
+                            }
+                            None => WindowFonts::default(),
+                        };
+                        let cell = match font.at_scale(scale, false)? {
+                            Some(fonts) => fonts.metrics().cell,
+                            None => shared.metrics().cell,
+                        };
+                        (font, cell)
+                    };
                     let size_spec = match request.size {
                         Some(WindowSizeHint::Cells { columns, rows }) => {
                             WindowSize::Cells { columns, rows }
@@ -1252,12 +1276,14 @@ impl DesktopApp {
                         macos_option_as_alt: self.options.macos_option_as_alt,
                         macos_titlebar: self.options.macos_titlebar,
                         icon: self.options.icon.clone(),
+                        at_pointer: request.at_pointer,
                     };
                     let new_id = window.open_window(win_opts);
                     self.pending_mounts.insert(
                         new_id,
                         PendingMount {
                             shared_fonts,
+                            font,
                             request,
                             reply,
                             initial_logical_size: logical_size,
@@ -1403,6 +1429,14 @@ impl DesktopApp {
                         changed = true;
                     }
                 }
+                AppearanceRequest::RenderPalette(palette) => {
+                    entry.render_palette = palette;
+                    let effective = entry.effective_palette();
+                    if entry.scene.set_palette(effective) {
+                        window.set_chrome_background(entry.scene.palette().background);
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
@@ -1467,7 +1501,7 @@ impl DesktopApp {
     fn handle_color_scheme_change(&mut self, id: HostWindowId, system_scheme: Option<ColorScheme>) {
         self.system_color_scheme = system_scheme;
         let effective = self.effective_color_scheme();
-        let next_palette = self.options.palette.resolve(effective);
+        let next_observed = self.options.palette.resolve(effective);
         let Some(entry) = self.windows.get_mut(&id) else {
             return;
         };
@@ -1477,11 +1511,16 @@ impl DesktopApp {
                 .hosted
                 .dispatch(HostEvent::ColorScheme(to_host_color_scheme(scheme)));
         }
-        if entry.scene.set_palette(next_palette) {
-            entry.bridge.set_palette(entry.scene.palette());
+        if entry.observed_palette != next_observed {
+            entry.observed_palette = next_observed;
+            entry.bridge.set_palette(&entry.observed_palette);
             entry
                 .hosted
-                .dispatch(HostEvent::Palette(entry.scene.palette().to_host_colors()));
+                .dispatch(HostEvent::Palette(entry.observed_palette.to_host_colors()));
+            // Update the renderer only when it follows the observed palette (or when policy flags
+            // such as `bold_is_bright` changed). An explicit app render palette stays intact.
+            let next_effective = entry.effective_palette();
+            entry.scene.set_palette(next_effective);
         }
     }
 
@@ -1671,10 +1710,18 @@ impl WindowApp for DesktopApp {
 
         let font_scale = self.effective_font_scale(viewport.scale);
         let shared_fonts = self.shared_fonts_for_window(id);
-        let cell = shared_fonts.at_scale(font_scale)?.metrics().cell;
+        let mut font = self
+            .pending_mounts
+            .get_mut(&id)
+            .map(|pending| std::mem::take(&mut pending.font))
+            .unwrap_or_default();
+        let cell = match font.at_scale(font_scale, true)? {
+            Some(fonts) => fonts.metrics().cell,
+            None => shared_fonts.at_scale(font_scale)?.metrics().cell,
+        };
         let effective_scheme = self.effective_color_scheme();
-        let palette = self.options.palette.resolve(effective_scheme);
-        let mut scene = FrameScene::new(palette);
+        let observed_palette = self.options.palette.resolve(effective_scheme);
+        let mut scene = FrameScene::new(observed_palette.clone());
         scene.set_background_opacity(self.background_opacity);
         scene.set_background_opacity_cells(self.options.background_opacity_cells);
         scene.set_content_origin(viewport.content_origin());
@@ -1714,19 +1761,13 @@ impl WindowApp for DesktopApp {
             if let Some(entry) = self.windows.get_mut(&id) {
                 entry.surface = WindowSurfaceState::Unconfigured(target);
                 entry.scene.mark_full_damage();
-                let wake_handle = waker;
-                entry.hosted.set_waker(Arc::new(move || {
-                    let _ = wake_handle.wake();
-                }));
+                entry.hosted.set_waker(wake_with(waker));
                 // The next update synchronizes the viewport with this window's current fonts.
             }
             return Ok(());
         };
 
-        let wake_handle = waker;
-        mounted.hosted.set_waker(Arc::new(move || {
-            let _ = wake_handle.wake();
-        }));
+        mounted.hosted.set_waker(wake_with(waker));
 
         self.live_windows.borrow_mut().insert(id);
         let ops = bridge.flush(window, cell_pixels);
@@ -1738,8 +1779,10 @@ impl WindowApp for DesktopApp {
             shared_fonts,
             hosted: mounted.hosted,
             bridge,
-            font: WindowFonts::default(),
+            font,
             scene,
+            observed_palette,
+            render_palette: None,
             font_scale,
             grid,
             cell_pixels,
@@ -2065,6 +2108,13 @@ impl MetricsLog {
     }
 }
 
+/// A hosted app's wake callback that wakes its window.
+fn wake_with(waker: Waker) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let _ = waker.wake();
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -2341,6 +2391,32 @@ mod tests {
         };
         let fixed = ThemePalette::Fixed(custom.clone());
         assert_eq!(fixed.resolve(Some(ColorScheme::Light)), custom);
+    }
+
+    #[test]
+    fn explicit_render_palette_stays_intact_across_observed_palette_changes() {
+        let mut observed = Palette::dark();
+        observed.bold_is_bright = true;
+        let explicit = tui_lipan::HostTerminalColors::from_theme(&tui_lipan::Theme::nord())
+            .expect("nord produces concrete host colors");
+
+        // Explicit render palette overrides colors while preserving host policy flags.
+        let mut scene = FrameScene::new(observed.clone());
+        let effective_dark = Palette::from_host_colors(explicit, &observed);
+        assert!(scene.set_palette(effective_dark.clone()));
+        assert_eq!(scene.palette().background, [46, 52, 64]);
+        assert!(scene.palette().bold_is_bright);
+
+        // Switching observed OS palette from dark to light leaves the explicit theme intact.
+        let mut observed_light = Palette::light();
+        observed_light.bold_is_bright = true;
+        let effective_after_os_switch = Palette::from_host_colors(explicit, &observed_light);
+        assert_eq!(effective_after_os_switch, effective_dark);
+        assert!(!scene.set_palette(effective_after_os_switch));
+
+        // Clearing the explicit render palette reverts to the observed light palette.
+        assert!(scene.set_palette(observed_light.clone()));
+        assert_eq!(scene.palette(), &observed_light);
     }
 
     struct TestHarness {

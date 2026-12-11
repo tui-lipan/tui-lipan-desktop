@@ -88,10 +88,12 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// What the native drag reported.
 pub(crate) enum SourceReport {
     /// The target under the pointer would take this type, or none.
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Accepted(Option<String>),
     /// The target would do this.
     Action(tui_lipan::dnd::DropOperation),
     /// The target wants this type, written to `sink`.
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Send {
         mime: String,
         sink: Box<dyn Write + Send>,
@@ -100,8 +102,10 @@ pub(crate) enum SourceReport {
     Dropped,
     /// The target finished with the drop.
     Finished,
-    /// The drag ended without a drop, or the target refused it.
+    /// The user canceled the drag.
     Cancelled,
+    /// The drag ended without a target taking it.
+    Refused,
 }
 
 /// An image the app is still sending.
@@ -208,6 +212,15 @@ impl Source {
     /// The image at zero-based `index`, if there is a usable one.
     pub(crate) fn image(&self, index: usize) -> Option<&Image> {
         self.images.get(index).and_then(Option::as_ref)
+    }
+
+    /// The data sent ahead in full for the type at zero-based `index`.
+    #[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
+    pub(crate) fn sent(&self, index: usize) -> Option<&[u8]> {
+        match self.sent.get(index) {
+            Some((data, true)) => Some(data),
+            _ => None,
+        }
     }
 
     /// The zero-based index of `mime` among the offered types.

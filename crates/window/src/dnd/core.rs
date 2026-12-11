@@ -30,18 +30,16 @@ pub(crate) trait Backend {
     fn read(&mut self, offer: OfferId, index: u32, mime: &str) -> Result<(), DndError>;
     /// The drop is over: `operation` is what the window did, [`DropOperation::None`] if nothing.
     fn finish(&mut self, offer: OfferId, operation: DropOperation, dropped: bool);
-    /// Start dragging out of `window`, which holds the pointer, showing `image` beside it.
-    fn start_drag(
-        &mut self,
-        window: HostWindowId,
-        mimes: &[Arc<str>],
-        operations: DropOperations,
-        image: Option<&Image>,
-    ) -> Result<(), DndError>;
+    /// Start the drag `source` offers out of its window, which holds the pointer, showing its
+    /// first image beside it.
+    fn start_drag(&mut self, source: &Source) -> Result<(), DndError>;
     /// Show another image during the drag, or none.
     fn show_image(&mut self, image: Option<&Image>);
     /// End the drag under way.
     fn cancel_drag(&mut self);
+    /// `window` accepts drops, with these extra types. Platforms that deliver only the types a
+    /// window registered beforehand register them here.
+    fn accept(&mut self, _window: HostWindowId, _mimes: &[Arc<str>]) {}
 }
 
 /// The pointer in a window, as far as drag gestures go.
@@ -176,9 +174,10 @@ impl Core {
                     None,
                 );
             }
-            ProgramCommand::AcceptDrops { .. } => {
+            ProgramCommand::AcceptDrops { mimes } => {
                 state.accepting = true;
                 state.client_id = command.client_id;
+                backend.accept(window, &mimes);
             }
             ProgramCommand::StopAcceptingDrops => {
                 state.accepting = false;
@@ -276,8 +275,7 @@ impl Core {
                     self.drag_failed(window, ErrorCode::PermissionDenied);
                     return;
                 };
-                let started =
-                    backend.start_drag(window, &source.mimes, source.operations, source.image(0));
+                let started = backend.start_drag(source);
                 match started {
                     Ok(()) => {
                         source.started = true;
@@ -311,14 +309,7 @@ impl Core {
                 };
                 if source.started {
                     backend.cancel_drag();
-                    self.emit(
-                        window,
-                        TerminalEvent::DragFinished {
-                            canceled: true,
-                            operation: None,
-                        },
-                        None,
-                    );
+                    self.emit(window, canceled(), None);
                 }
             }
             // A local drop has no remote entries or directory handles to free.
@@ -328,6 +319,16 @@ impl Core {
 
     fn drag_failed(&mut self, window: HostWindowId, code: ErrorCode) {
         self.emit(window, TerminalEvent::DragFailed(DndError::new(code)), None);
+    }
+
+    /// The user pressed Esc. A drag out under way ends as canceled; whether there was one.
+    pub(crate) fn escape(&mut self, backend: &mut dyn Backend) -> bool {
+        let Some(source) = self.source.take_if(|source| source.started) else {
+            return false;
+        };
+        backend.cancel_drag();
+        self.emit(source.window, canceled(), None);
+        true
     }
 
     /// The pointer moved, or its primary button went down or up, in `window`.
@@ -402,13 +403,19 @@ impl Core {
                 TerminalEvent::DragDataRequested { mime_index }
             }
             SourceReport::Dropped => TerminalEvent::DragDropped,
-            SourceReport::Finished | SourceReport::Cancelled => {
-                let canceled = matches!(report, SourceReport::Cancelled);
+            SourceReport::Finished | SourceReport::Cancelled | SourceReport::Refused => {
                 self.source = None;
                 backend.cancel_drag();
-                TerminalEvent::DragFinished {
-                    canceled,
-                    operation: None,
+                match report {
+                    SourceReport::Cancelled => canceled(),
+                    SourceReport::Refused => TerminalEvent::DragFinished {
+                        canceled: false,
+                        operation: Some(DropOperation::None),
+                    },
+                    _ => TerminalEvent::DragFinished {
+                        canceled: false,
+                        operation: None,
+                    },
                 }
             }
         };
@@ -547,6 +554,7 @@ impl Core {
     }
 
     /// The source changed what it allows.
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     pub(crate) fn actions(&mut self, operations: DropOperations) {
         if let Some(position) = self
             .drop
@@ -667,6 +675,14 @@ fn allowed(wanted: DropOperation, operations: DropOperations) -> DropOperation {
     }
 }
 
+/// The drag ended because the user or the app canceled it.
+fn canceled() -> TerminalEvent {
+    TerminalEvent::DragFinished {
+        canceled: true,
+        operation: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,15 +714,9 @@ mod tests {
             self.0.push(Call::Finish(operation, dropped));
         }
 
-        fn start_drag(
-            &mut self,
-            _: HostWindowId,
-            mimes: &[Arc<str>],
-            _: DropOperations,
-            image: Option<&Image>,
-        ) -> Result<(), DndError> {
-            let mimes = mimes.iter().map(ToString::to_string).collect();
-            let size = image.map(|image| (image.width, image.height));
+        fn start_drag(&mut self, source: &Source) -> Result<(), DndError> {
+            let mimes = source.mimes.iter().map(ToString::to_string).collect();
+            let size = source.image(0).map(|image| (image.width, image.height));
             self.0.push(Call::Start(mimes, size));
             Ok(())
         }
@@ -982,7 +992,56 @@ mod tests {
             events(&mut core)[..],
             [TerminalEvent::DragFinished {
                 canceled: false,
-                ..
+                operation: None
+            }]
+        ));
+    }
+
+    /// Esc ends a drag as canceled, and a drop nothing took ends it with nothing done: apps treat
+    /// the two differently.
+    #[test]
+    fn esc_cancels_a_drag_and_a_drop_nothing_took_is_not_a_cancel() {
+        let start = |core: &mut Core, native: &mut Recorder| {
+            let _ = core.command(
+                WINDOW,
+                command(ProgramCommand::OfferDrags { machine_id: None }),
+                native,
+            );
+            core.pointer(WINDOW, PointerReport::Moved(AT));
+            core.pointer(WINDOW, PointerReport::Pressed);
+            core.pointer(WINDOW, PointerReport::Moved(Pointer { x: 30.0, y: 20.0 }));
+            for command_ in [
+                ProgramCommand::Offer {
+                    operations: DropOperations::COPY,
+                    mimes: mimes(&["text/plain"]),
+                },
+                ProgramCommand::StartDrag,
+            ] {
+                let _ = core.command(WINDOW, command(command_), native);
+            }
+            core.take();
+        };
+        let (mut core, mut native) = (Core::default(), Recorder::default());
+        assert!(!core.escape(&mut native), "no drag, so the key goes on");
+
+        start(&mut core, &mut native);
+        assert!(core.escape(&mut native));
+        assert_eq!(native.0.last(), Some(&Call::Cancel));
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragFinished {
+                canceled: true,
+                operation: None
+            }]
+        ));
+
+        start(&mut core, &mut native);
+        core.source_report(SourceReport::Refused, &mut native);
+        assert!(matches!(
+            events(&mut core)[..],
+            [TerminalEvent::DragFinished {
+                canceled: false,
+                operation: Some(DropOperation::None)
             }]
         ));
     }

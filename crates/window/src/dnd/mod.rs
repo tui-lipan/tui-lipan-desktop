@@ -3,21 +3,14 @@
 //! One service serves every window of the process: a drag spans windows, and on Wayland one data
 //! device receives the drags for all of a client's surfaces. See `dev/design/drag-and-drop.md`.
 
-// Only Wayland has a native backend yet. Elsewhere the shared core waits for one, unused.
-#![cfg_attr(
-    not(all(unix, not(target_os = "macos"))),
-    allow(
-        dead_code,
-        unused_imports,
-        unused_variables,
-        clippy::needless_pass_by_value
-    )
-)]
-
 mod core;
 mod drag;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod wayland;
+#[cfg(windows)]
+mod win32;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -37,17 +30,42 @@ use crate::input::Pointer;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 type Native = wayland::Wayland;
+#[cfg(windows)]
+type Native = win32::Windows;
+#[cfg(target_os = "macos")]
+type Native = macos::Mac;
+
+/// What a platform whose callbacks name the window itself reported, in order. Positions are in
+/// physical pixels within the window.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) enum Report {
+    Enter {
+        window: HostWindowId,
+        offer: OfferId,
+        position: Pointer,
+        operations: tui_lipan::dnd::DropOperations,
+        mimes: Vec<Arc<str>>,
+    },
+    Motion {
+        position: Pointer,
+        operations: tui_lipan::dnd::DropOperations,
+    },
+    Leave,
+    Drop,
+    /// About the drag out of one of our windows.
+    Source(drag::SourceReport),
+}
 
 /// Data read for a drop: the offer, the one-based index of its type, and the chunk.
 type Read = (OfferId, u32, Chunk);
 
 struct Service {
     core: Core,
-    #[cfg(all(unix, not(target_os = "macos")))]
     native: Native,
     /// Windows by the protocol id of their surface, with the window to read its scale from.
     surfaces: HashMap<u32, (HostWindowId, Arc<Window>)>,
     /// The scale of the window the current drag is over: Wayland reports logical positions.
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     scale: f64,
     data: (Sender<Read>, Receiver<Read>),
     waker: Waker,
@@ -81,8 +99,15 @@ impl DragAndDrop {
             data: channel(),
             waker,
         });
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
-        let service = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        let service = Native::new(&waker).map(|native| Service {
+            core: Core::default(),
+            native,
+            surfaces: HashMap::new(),
+            scale: 1.0,
+            data: channel(),
+            waker,
+        });
         *self.service.borrow_mut() = service;
     }
 
@@ -102,6 +127,19 @@ impl DragAndDrop {
             service.surfaces.insert(surface, (id, Arc::clone(window)));
             service.native.open(id, window);
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        service.native.open(id, window);
+    }
+
+    /// Whether a native drag runs a modal loop of its own, inside which the host must run its
+    /// loop passes from wake-ups.
+    #[cfg_attr(not(windows), allow(clippy::unused_self))]
+    pub(crate) fn modal(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(service) = self.service.borrow().as_ref() {
+            return service.native.modal();
+        }
+        false
     }
 
     /// The pointer moved in window `id`, or its primary button went down or up.
@@ -111,6 +149,27 @@ impl DragAndDrop {
         }
     }
 
+    /// The user pressed Esc in a window: a drag out under way ends as canceled. Whether there was
+    /// one, so the key goes no further.
+    pub(crate) fn escape(&self) -> bool {
+        let mut service = self.service.borrow_mut();
+        let Some(service) = service.as_mut() else {
+            return false;
+        };
+        let Service {
+            core,
+            native,
+            data,
+            waker,
+            ..
+        } = service;
+        let ended = core.escape(&mut native.backend(&data.0, waker));
+        if ended {
+            waker.wake();
+        }
+        ended
+    }
+
     /// Forget a closed window.
     pub(crate) fn close(&self, id: HostWindowId) {
         let mut service = self.service.borrow_mut();
@@ -118,7 +177,6 @@ impl DragAndDrop {
             return;
         };
         service.surfaces.retain(|_, (window, _)| *window != id);
-        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let Service {
                 core,
@@ -138,7 +196,6 @@ impl DragAndDrop {
         let Some(service) = service.as_mut() else {
             return;
         };
-        #[cfg(all(unix, not(target_os = "macos")))]
         {
             let Service {
                 core,
@@ -206,6 +263,39 @@ impl DragAndDrop {
                     wayland::Report::Leave => core.leave(&mut backend),
                     wayland::Report::Drop => core.drop(&mut backend),
                     wayland::Report::Source(report) => core.source_report(report, &mut backend),
+                }
+            }
+            while let Ok((offer, index, chunk)) = data.1.try_recv() {
+                core.data(offer, index, chunk, &mut backend);
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let reports = service.native.dispatch();
+            let Service {
+                core,
+                native,
+                data,
+                waker,
+                ..
+            } = service;
+            let mut backend = native.backend(&data.0, waker);
+            for report in reports {
+                match report {
+                    Report::Enter {
+                        window,
+                        offer,
+                        position,
+                        operations,
+                        mimes,
+                    } => core.enter(window, offer, position, operations, mimes, &mut backend),
+                    Report::Motion {
+                        position,
+                        operations,
+                    } => core.motion(position, Some(operations)),
+                    Report::Leave => core.leave(&mut backend),
+                    Report::Drop => core.drop(&mut backend),
+                    Report::Source(report) => core.source_report(report, &mut backend),
                 }
             }
             while let Ok((offer, index, chunk)) = data.1.try_recv() {

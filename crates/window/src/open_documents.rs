@@ -120,7 +120,7 @@ impl Drop for Registration {
     }
 }
 
-fn local_path(url: &NSURL) -> Option<PathBuf> {
+pub(crate) fn local_path(url: &NSURL) -> Option<PathBuf> {
     if !url.isFileURL()
         || url.host().is_some_and(|host| {
             let host = host.to_string();

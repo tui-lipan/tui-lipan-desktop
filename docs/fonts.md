@@ -36,7 +36,8 @@ bounds the cell height to half through twice its natural height.
 `tui_lipan::host::WindowFont` service. One point is 4/3 logical pixels. A font change
 preserves the window's pixel dimensions and sends the app a resize when the grid or its
 cell dimensions change. Window zoom moves in one-point steps and resets to the configured
-size. Changing the base font also resets zoom in that window.
+size. Changing the base font also resets zoom in that window. A window an app opens starts at the
+zoom of the window that opened it.
 
 Apps with a font picker can share a catalog with the renderer using
 `DesktopOptions::with_system_fonts`. Call `SystemFonts::refresh_monospace_families` when opening

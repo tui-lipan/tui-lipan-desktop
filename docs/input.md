@@ -21,8 +21,11 @@ The desktop frontend translates platform input into `tui_lipan::host::HostEvent`
 - **Scroll**: vertical and horizontal wheel notches (`Notches`) and trackpad pixel deltas (`Pixels`)
   are forwarded unrounded with their cell position, sub-cell offset, and modifiers so `tui-lipan`
   owns fractional accumulation and direction-reversal resets.
-- **Window state**: focus changes, cell-aware resizes, scale changes, color scheme updates, palette
-  updates, and close requests (which the application answers via `Component::on_close_requested`).
+- **Window state**: focus changes, cell-aware resizes, scale changes, color scheme updates, observed
+  palette updates, effective render palette overrides (`HostServices::set_render_palette`, keeping
+  symbolic colors and drag labels aligned with the active app theme without overwriting the
+  observed host palette), and close requests (which the application answers via
+  `Component::on_close_requested`).
 
 ## Keyboard layouts
 
@@ -50,8 +53,8 @@ bounded deadline so a stalled peer cannot hang the window.
 
 ## Drag and drop
 
-On Wayland, a window speaks `tui-lipan`'s drag-and-drop protocol both ways, as a terminal that
-supports it would:
+On Wayland, macOS and Windows, a window speaks `tui-lipan`'s drag-and-drop protocol both ways, as a
+terminal that supports it would:
 
 - An app that accepts drops gets their position, offered types and data. Files dropped on a window
   that does not accept drops arrive as `HostEvent::FilesDropped`.
@@ -59,9 +62,15 @@ supports it would:
   `DragGesture` or on its own. The drag image beside the pointer is the app's picture, or its text
   label drawn in the window's font and colors.
 
-On X11, macOS and Windows, dropping files onto the window delivers `HostEvent::FilesDropped`, and
-`tui-lipan`'s drag-and-drop service sees them as `text/uri-list`. Text drops are not supported
-there yet. Dragging out of a window is supported on Wayland only.
+On macOS and Windows, a drag out carries only the types the app sent ahead with `PresentData`, and
+keeps its first image. On macOS, a window receives types beyond files and text only when its app
+lists them in `AcceptDrops`. A drop onto a window is always a copy: the app is offered only `Copy`,
+because both systems settle a drop before the app has finished it, and a source told of a move
+deletes its original.
+
+On X11, dropping files onto the window delivers `HostEvent::FilesDropped`, and `tui-lipan`'s
+drag-and-drop service sees them as `text/uri-list`. Text drops and dragging out are not supported
+there yet.
 
 ## Open documents from macOS
 
