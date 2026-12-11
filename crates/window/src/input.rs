@@ -16,7 +16,6 @@ use winit::keyboard::{
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::clipboard::ClipboardEvent;
-use crate::drag_drop::DragDrop;
 use crate::notification::NotificationEvent;
 use crate::services::ColorScheme;
 use crate::url::UrlEvent;
@@ -248,8 +247,8 @@ pub enum Input {
     ColorSchemeChanged(Option<ColorScheme>),
     TextScaleChanged(f64),
     Clipboard(ClipboardEvent),
-    DragDrop(DragDrop),
-    /// Drag and drop through the protocol, or files for a window outside it.
+    /// Drag and drop through the protocol, or the files dropped on a window outside it (on X11,
+    /// the only drops there are).
     DragAndDrop(crate::dnd::DndInput),
     UrlOpened(UrlEvent),
     Notification(NotificationEvent),

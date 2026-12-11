@@ -50,7 +50,7 @@ bounded deadline so a stalled peer cannot hang the window.
 
 ## Drag and drop
 
-On Wayland and Windows, a window speaks `tui-lipan`'s drag-and-drop protocol both ways, as a
+On Wayland, macOS and Windows, a window speaks `tui-lipan`'s drag-and-drop protocol both ways, as a
 terminal that supports it would:
 
 - An app that accepts drops gets their position, offered types and data. Files dropped on a window
@@ -59,13 +59,15 @@ terminal that supports it would:
   `DragGesture` or on its own. The drag image beside the pointer is the app's picture, or its text
   label drawn in the window's font and colors.
 
-On Windows, a drag out carries only the types the app sent ahead with `PresentData`, and keeps its
-first image. A drop onto a window is always a copy: the app is offered only `Copy`, because Windows
-settles a drop before the app has finished it, and a source told of a move deletes its original.
+On macOS and Windows, a drag out carries only the types the app sent ahead with `PresentData`, and
+keeps its first image. On macOS, a window receives types beyond files and text only when its app
+lists them in `AcceptDrops`. A drop onto a window is always a copy: the app is offered only `Copy`,
+because both systems settle a drop before the app has finished it, and a source told of a move
+deletes its original.
 
-On X11 and macOS, dropping files onto the window delivers `HostEvent::FilesDropped`, and
-`tui-lipan`'s drag-and-drop service sees them as `text/uri-list`. Text drops and dragging out are
-not supported there yet.
+On X11, dropping files onto the window delivers `HostEvent::FilesDropped`, and `tui-lipan`'s
+drag-and-drop service sees them as `text/uri-list`. Text drops and dragging out are not supported
+there yet.
 
 ## Open documents from macOS
 

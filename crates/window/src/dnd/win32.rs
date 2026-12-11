@@ -61,6 +61,7 @@ use windows::core::{BOOL, HRESULT, PCWSTR, Ref, implement, w};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use super::Report;
 use super::core::{Backend, Chunk, OfferId};
 use super::drag::{Image, Source, SourceReport};
 use crate::host::Waker;
@@ -75,25 +76,6 @@ const START_DRAG: u32 = WM_APP + 1;
 /// pointer.
 const MAX_IMAGE: u32 = 256;
 const PLAIN_TEXT: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
-
-/// What the drop targets and the drag source reported, in order.
-pub(super) enum Report {
-    Enter {
-        window: HostWindowId,
-        offer: OfferId,
-        position: Pointer,
-        operations: DropOperations,
-        mimes: Vec<Arc<str>>,
-    },
-    Motion {
-        position: Pointer,
-        operations: DropOperations,
-    },
-    Leave,
-    Drop,
-    /// About the drag out of one of our windows.
-    Source(SourceReport),
-}
 
 /// A drag over one of our windows: its types as clipboard formats, and what the app answered.
 struct Offer {

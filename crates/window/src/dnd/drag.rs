@@ -88,12 +88,12 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// What the native drag reported.
 pub(crate) enum SourceReport {
     /// The target under the pointer would take this type, or none.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Accepted(Option<String>),
     /// The target would do this.
     Action(tui_lipan::dnd::DropOperation),
     /// The target wants this type, written to `sink`.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Send {
         mime: String,
         sink: Box<dyn Write + Send>,
@@ -213,7 +213,7 @@ impl Source {
     }
 
     /// The data sent ahead in full for the type at zero-based `index`.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
     pub(crate) fn sent(&self, index: usize) -> Option<&[u8]> {
         match self.sent.get(index) {
             Some((data, true)) => Some(data),

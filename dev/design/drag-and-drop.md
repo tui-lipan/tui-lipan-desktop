@@ -60,13 +60,20 @@ window. Rozi does this to drag a pane into another window.
 
 ## macOS
 
-- Drop target: winit's view registers for file names only. Register our types on the content
-  view and implement the `NSDraggingDestination` callbacks on it (`draggingEntered`, `Updated`,
-  `Exited`, `performDragOperation`), reading `NSPasteboard` types for the requested MIME types.
-  Check that this does not break winit's own file-drop events, or replace them.
-- Drag source: `beginDraggingSessionWithItems:event:source:` from the current mouse event, with
-  an `NSDraggingSource` object for operations and the end callback. Items are pasteboard items
-  with lazy data providers, so `DragDataRequested` answers them.
+- Drop target: winit registers the window for file names. Each window gets a view of ours over
+  winit's view, registered for file URLs, strings, and the types its app lists in `AcceptDrops`;
+  AppKit prefers it to the window. Its `hitTest:` returns nil, so mouse events reach winit's view.
+  - Other MIME types travel as `dev.tui-lipan.mime.` plus the MIME type, every byte but letters
+    and digits written `-xx` in hex.
+  - As with OLE, the view answers with the app's last `DropStatus`; `draggingUpdated` brings a
+    newer one. Every type is read in `performDragOperation`.
+  - Drops are offered as copies only (`Copy`, or `Generic` from a source that allows only that),
+    as on Windows: AppKit settles the drop when `performDragOperation` returns.
+- Drag source: `beginDraggingSessionWithItems:event:source:` from the current mouse event, or one
+  made at the pointer. Pasteboard items hold the data sent ahead: AppKit asks for data during the
+  drop, sooner than the app can answer `DragDataRequested`. Each local file of a `text/uri-list` is
+  an item of its own. The session is not modal and keeps its first image; it cannot be ended
+  early, so a cancelled drag only stops reporting.
 - To verify in the macOS lab.
 
 ## Windows

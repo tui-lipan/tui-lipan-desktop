@@ -44,10 +44,10 @@
   the owner-thread join so a stalled backend cannot hang window close. On Wayland, `arboard`'s
   `wayland-data-control` backend isolates reads from the owner thread so a stalled peer cannot
   block subsequent writes or the event loop.
-- Drag and drop via winit 0.30 delivers file hover/cancel/drop only on X11, macOS and Windows
-  (nothing on Wayland, no text drops, no coordinates). `WindowServices::drag_drop_support()`
-  reports `Unsupported` on Wayland at runtime. Wayland and text drops require a `wl_data_device`
-  (or winit 0.31+) integration reading offered pipes off-thread with a deadline.
+- Drag and drop runs through `window::dnd` (`dev/design/drag-and-drop.md`) on Wayland, Windows and
+  macOS. Every file drop reaches the window API one way, `Input::DragAndDrop(DndInput::Files)`: on
+  X11, where no native backend runs yet, the host gathers winit's per-file `DroppedFile` events
+  into it, and ignores winit's hover and cancel events.
 - URL opening validates URL structure without imposing scheme policy: Linux/macOS launch
   `xdg-open`/`/usr/bin/open` directly without a shell in their own process group with null stdio,
   reporting success after a 300 ms grace period while a detached reaper reaps the child; Windows
