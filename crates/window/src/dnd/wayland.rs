@@ -87,6 +87,11 @@ struct Queue {
     /// A pointer of our own, for the serial of the press that a drag out needs.
     pointer: Option<WlPointer>,
     press_serial: Option<u32>,
+    /// The drag out was dropped (`dnd_drop_performed`), whatever happens to it next.
+    dropped: bool,
+    /// Esc reaches the app during a drag, which then ends the drag itself, so a drag the
+    /// compositor cancels without a drop was dropped where nothing took it.
+    escape_reaches_app: bool,
 }
 
 /// A drag out of one of our windows, and the image beside the pointer.
@@ -126,13 +131,22 @@ impl Wayland {
             unsafe { WaylandBackend::from_foreign_display(handle.display.as_ptr().cast()) };
         let connection = Connection::from_backend(backend);
         let (globals, mut queue) = registry_queue_init::<Queue>(&connection).ok()?;
+        // Hyprland leaves keys to the focused window during a drag. Mutter and KWin take Esc and
+        // cancel the drag, which a drop on nothing also does.
+        let escape_reaches_app = globals.contents().with_list(|list| {
+            list.iter()
+                .any(|global| global.interface.starts_with("hyprland_"))
+        });
         let handle = queue.handle();
         let manager: WlDataDeviceManager = globals.bind(&handle, 3..=3, ()).ok()?;
         let seat: WlSeat = globals.bind(&handle, 1..=5, ()).ok()?;
         let compositor: Option<WlCompositor> = globals.bind(&handle, 4..=4, ()).ok();
         let shm: Option<WlShm> = globals.bind(&handle, 1..=1, ()).ok();
         let device = manager.get_data_device(&seat, &handle, ());
-        let mut state = Queue::default();
+        let mut state = Queue {
+            escape_reaches_app,
+            ..Queue::default()
+        };
         queue.roundtrip(&mut state).ok()?;
         let reader = Reader::spawn(connection.clone(), waker.clone())?;
         Some(Self {
@@ -481,6 +495,7 @@ impl Backend for NativeDrop<'_> {
             .ok_or_else(|| DndError::new(ErrorCode::Invalid))?;
         let queue = wayland.queue.handle();
         let source = wayland.manager.create_data_source(&queue, ());
+        wayland.state.dropped = false;
         for mime in mimes {
             source.offer(mime.to_string());
         }
@@ -640,10 +655,11 @@ impl Dispatch<WlDataSource, ()> for Queue {
                 mime: mime_type,
                 sink: Box::new(std::fs::File::from(fd)),
             },
-            // The compositor ends a drag nothing took. Esc reaches the window, which ends the
-            // drag itself; compositors that take Esc report it here too.
-            wl_data_source::Event::Cancelled => SourceReport::Refused,
-            wl_data_source::Event::DndDropPerformed => SourceReport::Dropped,
+            wl_data_source::Event::Cancelled => cancelled(state.dropped, state.escape_reaches_app),
+            wl_data_source::Event::DndDropPerformed => {
+                state.dropped = true;
+                SourceReport::Dropped
+            }
             wl_data_source::Event::DndFinished => SourceReport::Finished,
             wl_data_source::Event::Action { dnd_action } => {
                 let operations = operations(dnd_action);
@@ -658,6 +674,18 @@ impl Dispatch<WlDataSource, ()> for Queue {
             _ => return,
         };
         state.reports.push(Report::Source(report));
+    }
+}
+
+/// What a drag the compositor cancelled ended with. A compositor cancels both a drag dropped
+/// where nothing took it and, if it takes Esc itself (GNOME, KDE), one the user ended with Esc.
+/// Only a drop it reported, or a compositor that leaves Esc to the app, tells that the user
+/// dropped; otherwise the drag counts as canceled, which keeps what was dragged in place.
+fn cancelled(dropped: bool, escape_reaches_app: bool) -> SourceReport {
+    if dropped || escape_reaches_app {
+        SourceReport::Refused
+    } else {
+        SourceReport::Cancelled
     }
 }
 
@@ -761,4 +789,18 @@ impl Dispatch<WlDataDevice, ()> for Queue {
     wayland_client::event_created_child!(Queue, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SourceReport, cancelled};
+
+    /// A cancel the compositor sends is a drop on nothing only with evidence of a drop: one it
+    /// reported, or Esc that would have reached the app instead. Otherwise it may be Esc.
+    #[test]
+    fn a_cancel_is_a_drop_on_nothing_only_with_evidence() {
+        assert!(matches!(cancelled(true, false), SourceReport::Refused));
+        assert!(matches!(cancelled(false, true), SourceReport::Refused));
+        assert!(matches!(cancelled(false, false), SourceReport::Cancelled));
+    }
 }

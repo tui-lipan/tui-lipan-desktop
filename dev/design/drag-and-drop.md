@@ -42,8 +42,11 @@ window. Rozi does this to drag a pane into another window.
 A drag out ends canceled (`y=1`) only when the user pressed Esc or the app canceled it. One that
 nothing took finishes with `o=0`, so an app can tell the two apart. Windows sees Esc in
 `QueryContinueDrag`, macOS ends the session on the key event, and Hyprland leaves keys to the
-focused window, which ends the drag itself. A compositor that takes Esc itself reports it as a
-drop nothing took.
+focused window, which ends the drag itself. Mutter and KWin take Esc and cancel the drag, as they
+do one dropped where nothing took it, so a `cancelled` from them is ambiguous. It counts as a drop
+on nothing only after `dnd_drop_performed` (KWin sends it before cancelling a release) or on
+Hyprland (told by its `hyprland_*` globals); otherwise it is a cancel, which keeps what was dragged
+in place. On GNOME, a drop on nothing therefore ends as a cancel.
 
 ## Wayland
 

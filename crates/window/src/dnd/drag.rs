@@ -103,7 +103,6 @@ pub(crate) enum SourceReport {
     /// The target finished with the drop.
     Finished,
     /// The user canceled the drag.
-    #[cfg_attr(all(unix, not(target_os = "macos")), allow(dead_code))]
     Cancelled,
     /// The drag ended without a target taking it.
     Refused,
