@@ -67,6 +67,8 @@ window. Rozi does this to drag a pane into another window.
     and digits written `-xx` in hex.
   - As with OLE, the view answers with the app's last `DropStatus`; `draggingUpdated` brings a
     newer one. Every type is read in `performDragOperation`.
+  - Drops are offered as copies only (`Copy`, or `Generic` from a source that allows only that),
+    as on Windows: AppKit settles the drop when `performDragOperation` returns.
 - Drag source: `beginDraggingSessionWithItems:event:source:` from the current mouse event, or one
   made at the pointer. Pasteboard items hold the data sent ahead: AppKit asks for data during the
   drop, sooner than the app can answer `DragDataRequested`. Each local file of a `text/uri-list` is

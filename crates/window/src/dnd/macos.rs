@@ -181,7 +181,7 @@ impl DropView {
         let pasteboard = sender.draggingPasteboard();
         let formats = formats(&pasteboard);
         let position = self.position(sender);
-        let operations = operations(sender.draggingSourceOperationMask());
+        let operations = operations(incoming(sender.draggingSourceOperationMask()));
         let mut shared = self.ivars().shared.borrow_mut();
         let offer = shared.next_offer;
         shared.next_offer += 1;
@@ -207,7 +207,7 @@ impl DropView {
 
     fn moved(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) {
         let position = self.position(sender);
-        let operations = operations(sender.draggingSourceOperationMask());
+        let operations = operations(incoming(sender.draggingSourceOperationMask()));
         let mut shared = self.ivars().shared.borrow_mut();
         if let Some((_, last, last_operations)) = shared.current.as_mut()
             && (*last != position || *last_operations != operations)
@@ -228,7 +228,7 @@ impl DropView {
             .current
             .and_then(|(offer, ..)| shared.offers.get(&offer))
             .map_or(DropOperation::None, |offer| offer.operation);
-        native(answer, sender.draggingSourceOperationMask())
+        native(answer, incoming(sender.draggingSourceOperationMask()))
     }
 
     fn dropped(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
@@ -518,6 +518,13 @@ fn read(pasteboard: &NSPasteboard, mime: &str, format: Format) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// What a drop onto us may do, of what the source allows: copy only. The system settles the drop
+/// when `performDragOperation:` returns, before the app has read the data or finished the drop,
+/// and a source told of a move deletes its original.
+fn incoming(mask: NSDragOperation) -> NSDragOperation {
+    mask & (NSDragOperation::Copy | NSDragOperation::Generic)
+}
+
 fn operations(mask: NSDragOperation) -> DropOperations {
     DropOperations {
         copy: mask.intersects(NSDragOperation::Copy | NSDragOperation::Generic),
@@ -780,7 +787,7 @@ mod tests {
     use objc2_app_kit::NSDragOperation;
     use tui_lipan::dnd::DropOperation;
 
-    use super::{mime_of, named_type, native};
+    use super::{incoming, mime_of, named_type, native, operations};
 
     /// A copy the app takes is answered with an operation the source allows, `Generic` from one
     /// that allows only that, so the drop is not refused.
@@ -798,6 +805,16 @@ mod tests {
             NSDragOperation::Move
         );
         assert_eq!(native(DropOperation::None, generic), NSDragOperation::None);
+    }
+
+    /// A drop onto us is never a move: the source would delete its original before the app has
+    /// the data.
+    #[test]
+    fn a_drop_onto_a_window_is_a_copy() {
+        let either = incoming(NSDragOperation::Copy | NSDragOperation::Move);
+        assert!(!operations(either).move_);
+        assert_eq!(native(DropOperation::Move, either), NSDragOperation::None);
+        assert_eq!(incoming(NSDragOperation::Move), NSDragOperation::None);
     }
 
     #[test]

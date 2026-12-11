@@ -61,9 +61,9 @@ terminal that supports it would:
 
 On macOS and Windows, a drag out carries only the types the app sent ahead with `PresentData`, and
 keeps its first image. On macOS, a window receives types beyond files and text only when its app
-lists them in `AcceptDrops`. On Windows, a drop onto a window is always a copy: the app is offered
-only `Copy`, because Windows settles a drop before the app has finished it, and a source told of a
-move deletes its original.
+lists them in `AcceptDrops`. A drop onto a window is always a copy: the app is offered only `Copy`,
+because both systems settle a drop before the app has finished it, and a source told of a move
+deletes its original.
 
 On X11, dropping files onto the window delivers `HostEvent::FilesDropped`, and `tui-lipan`'s
 drag-and-drop service sees them as `text/uri-list`. Text drops and dragging out are not supported
