@@ -60,7 +60,8 @@ terminal that supports it would:
   label drawn in the window's font and colors.
 
 On Windows, a drag out carries only the types the app sent ahead with `PresentData`, and keeps its
-first image.
+first image. A drop onto a window is always a copy: the app is offered only `Copy`, because Windows
+settles a drop before the app has finished it, and a source told of a move deletes its original.
 
 On X11 and macOS, dropping files onto the window delivers `HostEvent::FilesDropped`, and
 `tui-lipan`'s drag-and-drop service sees them as `text/uri-list`. Text drops and dragging out are
