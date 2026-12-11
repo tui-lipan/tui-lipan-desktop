@@ -300,7 +300,14 @@ impl Core {
                 };
                 if source.started {
                     backend.cancel_drag();
-                    self.emit(window, TerminalEvent::DragFinished { canceled: true }, None);
+                    self.emit(
+                        window,
+                        TerminalEvent::DragFinished {
+                            canceled: true,
+                            operation: None,
+                        },
+                        None,
+                    );
                 }
             }
             // A local drop has no remote entries or directory handles to free.
@@ -388,7 +395,10 @@ impl Core {
                 let canceled = matches!(report, SourceReport::Cancelled);
                 self.source = None;
                 backend.cancel_drag();
-                TerminalEvent::DragFinished { canceled }
+                TerminalEvent::DragFinished {
+                    canceled,
+                    operation: None,
+                }
             }
         };
         self.emit(window, event, None);
@@ -961,7 +971,10 @@ mod tests {
         assert_eq!(native.0.last(), Some(&Call::Cancel));
         assert!(matches!(
             events(&mut core)[..],
-            [TerminalEvent::DragFinished { canceled: false }]
+            [TerminalEvent::DragFinished {
+                canceled: false,
+                ..
+            }]
         ));
     }
 
