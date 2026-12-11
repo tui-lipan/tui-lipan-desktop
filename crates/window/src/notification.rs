@@ -1,6 +1,9 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+
+use tui_lipan::host::ActivationToken;
 
 use crate::host::Waker;
 use crate::services::ServiceError;
@@ -45,11 +48,19 @@ pub struct Notification {
     pub replaces: Option<NotificationId>,
 }
 
-/// Completion result for an asynchronous notification operation.
+/// Completion result for an asynchronous notification operation, or what became of the
+/// notification a [`send`](NotificationService::send) posted.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NotificationOutcome {
     Sent(Result<NotificationId, ServiceError>),
     Closed(Result<(), ServiceError>),
+    /// The user clicked the notification. A token, where the platform gives one, lets a window
+    /// take focus.
+    Clicked(Option<ActivationToken>),
+    /// The notification went away without a click, or too many came after it to keep following
+    /// it.
+    Dismissed,
 }
 
 /// Completed notification operation delivered to the application.
@@ -144,11 +155,81 @@ fn build_windows_toast_xml(notification: &Notification) -> String {
     }
 }
 
+/// The AUMID Windows shows the app's toasts under: its app id, or else its executable's name.
+/// Whitespace and backslashes, which an AUMID and its registry key cannot hold, become dashes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_app_id(app_id: Option<&str>, executable: Option<&str>) -> String {
+    const LONGEST: usize = 128;
+    [app_id, executable, Some("tui-lipan-desktop")]
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            name.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .map(|c| {
+                    if c.is_whitespace() || c == '\\' {
+                        '-'
+                    } else {
+                        c
+                    }
+                })
+                .take(LONGEST)
+                .collect::<String>()
+        })
+        .find(|id| !id.is_empty())
+        .unwrap_or_default()
+}
+
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
+/// What a platform tells of a notification it shows.
+#[derive(Debug)]
+enum Signal {
+    Clicked(NotificationId, Option<ActivationToken>),
+    /// macOS does not tell when a notification goes away.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Closed(NotificationId),
+}
+
+/// Where a backend reports [`Signal`]s, from any thread.
+type Signals = Arc<dyn Fn(Signal) + Send + Sync>;
+
 trait NotificationBackend: Send + 'static {
+    /// Report clicks and closes of the notifications sent from now on through `signals`.
+    fn listen(&mut self, signals: Signals);
     fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError>;
     fn close(&mut self, id: NotificationId) -> Result<(), ServiceError>;
+}
+
+/// How many posted notifications are followed for clicks. The oldest is dismissed past it, so a
+/// server that never reports closes does not make the list grow.
+const FOLLOWED: usize = 64;
+
+/// The notifications posted and not yet clicked or closed, oldest first.
+#[derive(Default)]
+struct Posted(VecDeque<(NotificationId, NotificationRequestId)>);
+
+impl Posted {
+    fn take(&mut self, id: NotificationId) -> Option<NotificationRequestId> {
+        let index = self.0.iter().position(|(posted, _)| *posted == id)?;
+        self.0.remove(index).map(|(_, request)| request)
+    }
+
+    /// Follow `id`, posted by `request`, and return the requests no longer followed: the one it
+    /// replaced, and the oldest past [`FOLLOWED`].
+    fn post(
+        &mut self,
+        id: NotificationId,
+        request: NotificationRequestId,
+    ) -> Vec<NotificationRequestId> {
+        let mut dropped: Vec<_> = self.take(id).into_iter().collect();
+        self.0.push_back((id, request));
+        while self.0.len() > FOLLOWED {
+            dropped.extend(self.0.pop_front().map(|(_, request)| request));
+        }
+        dropped
+    }
 }
 
 enum Command {
@@ -160,6 +241,7 @@ enum Command {
         request: NotificationRequestId,
         id: NotificationId,
     },
+    Signal(Signal),
     Shutdown,
 }
 
@@ -191,11 +273,12 @@ pub struct NotificationService {
 }
 
 impl NotificationService {
-    /// Creates a notification service using `app_name` as the platform application identifier.
-    pub fn new(app_name: impl Into<String>, waker: Waker) -> Self {
+    /// Creates a notification service for the app people know as `app_name`, which the system
+    /// knows as `app_id` where it keys notifications on an id (Windows).
+    pub fn new(app_name: impl Into<String>, app_id: Option<&str>, waker: Waker) -> Self {
         let app_name = sanitize_plain_text(&app_name.into());
         Self::from_backend(
-            PlatformBackend::new(app_name),
+            PlatformBackend::new(app_name, app_id),
             Arc::new(move || {
                 waker.wake();
             }),
@@ -338,29 +421,45 @@ fn spawn_worker<B: NotificationBackend>(
     worker_wake: WakeFn,
 ) -> Result<RunningWorker, String> {
     let (commands, cmd_rx) = mpsc::channel();
+    let signals = commands.clone();
     let handle = thread::Builder::new()
         .name(String::from("notifications"))
         .spawn(move || {
+            backend.listen(Arc::new(move |signal| {
+                let _ = signals.send(Command::Signal(signal));
+            }));
+            let mut posted = Posted::default();
+            let emit = |id, outcome| {
+                let _ = worker_tx.send(NotificationEvent { id, outcome });
+                worker_wake();
+            };
             while let Ok(command) = cmd_rx.recv() {
                 match command {
                     Command::Send {
                         request,
                         notification,
                     } => {
-                        let outcome = NotificationOutcome::Sent(backend.send(notification));
-                        let _ = worker_tx.send(NotificationEvent {
-                            id: request,
-                            outcome,
-                        });
-                        worker_wake();
+                        let sent = backend.send(notification);
+                        let dropped = sent
+                            .as_ref()
+                            .map_or_else(|_| Vec::new(), |id| posted.post(*id, request));
+                        emit(request, NotificationOutcome::Sent(sent));
+                        for request in dropped {
+                            emit(request, NotificationOutcome::Dismissed);
+                        }
                     }
                     Command::Close { request, id } => {
-                        let outcome = NotificationOutcome::Closed(backend.close(id));
-                        let _ = worker_tx.send(NotificationEvent {
-                            id: request,
-                            outcome,
-                        });
-                        worker_wake();
+                        emit(request, NotificationOutcome::Closed(backend.close(id)));
+                    }
+                    Command::Signal(Signal::Clicked(id, token)) => {
+                        if let Some(request) = posted.take(id) {
+                            emit(request, NotificationOutcome::Clicked(token));
+                        }
+                    }
+                    Command::Signal(Signal::Closed(id)) => {
+                        if let Some(request) = posted.take(id) {
+                            emit(request, NotificationOutcome::Dismissed);
+                        }
                     }
                     Command::Shutdown => break,
                 }
@@ -373,15 +472,23 @@ fn spawn_worker<B: NotificationBackend>(
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
     use std::collections::HashMap;
+    use std::pin::Pin;
+    use std::thread::{self, JoinHandle};
 
+    use futures_core::Stream;
+    use tui_lipan::host::ActivationToken;
+    use zbus::message::Type;
     use zbus::wire::Variant;
-    use zbus::{Connection, Proxy};
+    use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
     use super::{
         Notification, NotificationBackend, NotificationId, NotificationTimeout,
-        NotificationUrgency, format_freedesktop_body, sanitize_plain_text,
+        NotificationUrgency, Signal, Signals, format_freedesktop_body, sanitize_plain_text,
     };
     use crate::services::ServiceError;
+
+    /// The action a server invokes when the notification itself is clicked.
+    const DEFAULT_ACTION: &str = "default";
 
     const NOTIFY_SERVICE: &str = "org.freedesktop.Notifications";
     const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
@@ -393,20 +500,72 @@ mod platform {
         /// Cached `body-markup` capability for the active D-Bus connection.
         /// `None` means not queried yet; an unknown/failing answer defaults to `true`.
         body_markup: Option<bool>,
+        signals: Option<Signals>,
+        /// Reads the server's signals on the active connection.
+        listener: Option<JoinHandle<()>>,
     }
 
     impl PlatformBackend {
-        pub(super) fn new(app_name: String) -> Self {
+        pub(super) fn new(app_name: String, _app_id: Option<&str>) -> Self {
             Self {
                 app_name,
                 connection: None,
                 body_markup: None,
+                signals: None,
+                listener: None,
             }
         }
 
-        fn reset_connection(&mut self) {
-            self.connection = None;
+        /// After a failed request: ask the server's capabilities again, as another server may
+        /// answer next, and reconnect next time if the bus connection itself went away. A server
+        /// that is missing from a live bus keeps the connection and its listener.
+        fn recover(&mut self) {
             self.body_markup = None;
+            if self.connection.as_ref().is_some_and(Connection::is_closed) {
+                self.disconnect();
+            }
+        }
+
+        /// Close the connection and join its listener. The listener's stream holds the
+        /// connection open, and ends only once it is closed.
+        fn disconnect(&mut self) {
+            self.body_markup = None;
+            if let Some(connection) = self.connection.take() {
+                let _ = zbus::block_on(connection.close());
+            }
+            if let Some(listener) = self.listener.take() {
+                let _ = listener.join();
+            }
+        }
+
+        /// Listen on `conn` before a notification is sent on it: some servers send their signals
+        /// to the sender's connection alone.
+        async fn ensure_listener(&mut self, conn: &Connection) {
+            let Some(signals) = self.signals.clone() else {
+                return;
+            };
+            if self
+                .listener
+                .as_ref()
+                .is_some_and(|listener| !listener.is_finished())
+            {
+                return;
+            }
+            let Ok(rule) = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .interface(NOTIFY_INTERFACE)
+                .path(NOTIFY_PATH)
+                .build()
+            else {
+                return;
+            };
+            let Ok(stream) = MessageStream::for_match_rule(rule, conn, None).await else {
+                return;
+            };
+            self.listener = thread::Builder::new()
+                .name(String::from("notification-signals"))
+                .spawn(move || listen(stream, &signals))
+                .ok();
         }
 
         async fn ensure_connection(&mut self) -> Result<&Connection, ServiceError> {
@@ -423,6 +582,16 @@ mod platform {
                     service: "notifications",
                     detail: String::from("D-Bus session connection unavailable"),
                 })
+        }
+
+        /// The connection, and whether its listener runs.
+        #[cfg(test)]
+        pub(super) fn state(&self) -> (Option<&Connection>, bool) {
+            let listening = self
+                .listener
+                .as_ref()
+                .is_some_and(|listener| !listener.is_finished());
+            (self.connection.as_ref(), listening)
         }
 
         async fn supports_body_markup(&mut self, proxy: &Proxy<'_>) -> bool {
@@ -443,7 +612,17 @@ mod platform {
         }
     }
 
+    impl Drop for PlatformBackend {
+        fn drop(&mut self) {
+            self.disconnect();
+        }
+    }
+
     impl NotificationBackend for PlatformBackend {
+        fn listen(&mut self, signals: Signals) {
+            self.signals = Some(signals);
+        }
+
         fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
             let app_name = self.app_name.clone();
             let replaces_id = notification.replaces.map_or(0, |id| id.0);
@@ -467,7 +646,12 @@ mod platform {
                     .map_err(|err| dbus_failed(&err))?;
                 let supports_markup = self.supports_body_markup(&proxy).await;
                 let body = format_freedesktop_body(&raw_body, supports_markup);
-                let actions: Vec<&str> = Vec::new();
+                self.ensure_listener(&conn).await;
+                let actions = if self.listener.is_some() {
+                    vec![DEFAULT_ACTION, "Open"]
+                } else {
+                    Vec::new()
+                };
                 let mut hints: HashMap<&str, Variant<'_>> = HashMap::with_capacity(1);
                 hints.insert("urgency", Variant::U8(urgency));
                 let assigned: u32 = proxy
@@ -489,8 +673,7 @@ mod platform {
                 Ok(NotificationId(assigned))
             });
             if result.is_err() {
-                // Reconnect and re-query capabilities on the next request if the bus restarted.
-                self.reset_connection();
+                self.recover();
             }
             result
         }
@@ -507,10 +690,52 @@ mod platform {
                     .map_err(|err| dbus_failed(&err))
             });
             if result.is_err() {
-                self.reset_connection();
+                self.recover();
             }
             result
         }
+    }
+
+    /// Report clicks and closes until the connection goes away. A server sends a click's
+    /// activation token just before the click itself.
+    fn listen(mut stream: MessageStream, signals: &Signals) {
+        let mut tokens: HashMap<u32, String> = HashMap::new();
+        zbus::block_on(async {
+            while let Some(Ok(message)) =
+                std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+            {
+                let header = message.header();
+                let Some(member) = header.member() else {
+                    continue;
+                };
+                let body = message.body();
+                match member.as_str() {
+                    "ActivationToken" => {
+                        if let Ok((id, token)) = body.deserialize::<(u32, String)>() {
+                            if tokens.len() >= super::FOLLOWED {
+                                tokens.clear();
+                            }
+                            tokens.insert(id, token);
+                        }
+                    }
+                    "ActionInvoked" => {
+                        if let Ok((id, action)) = body.deserialize::<(u32, String)>()
+                            && action == DEFAULT_ACTION
+                        {
+                            let token = tokens.remove(&id).map(ActivationToken::new);
+                            signals(Signal::Clicked(NotificationId(id), token));
+                        }
+                    }
+                    "NotificationClosed" => {
+                        if let Ok((id, _reason)) = body.deserialize::<(u32, u32)>() {
+                            tokens.remove(&id);
+                            signals(Signal::Closed(NotificationId(id)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 
     fn dbus_failed(err: &zbus::Error) -> ServiceError {
@@ -520,6 +745,9 @@ mod platform {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -533,8 +761,10 @@ mod platform {
         UNNotificationRequest, UNNotificationSound, UNUserNotificationCenter,
     };
 
+    use super::macos::identifier_for;
     use super::{
-        Notification, NotificationBackend, NotificationId, NotificationUrgency, sanitize_plain_text,
+        Notification, NotificationBackend, NotificationId, NotificationUrgency, Signals,
+        sanitize_plain_text,
     };
     use crate::services::ServiceError;
 
@@ -547,7 +777,7 @@ mod platform {
     }
 
     impl PlatformBackend {
-        pub(super) fn new(_app_name: String) -> Self {
+        pub(super) fn new(_app_name: String, _app_id: Option<&str>) -> Self {
             Self {
                 next_id: 1,
                 authorized: false,
@@ -597,11 +827,16 @@ mod platform {
         NSBundle::mainBundle().bundleIdentifier().is_some()
     }
 
-    fn identifier_for(id: NotificationId) -> String {
-        format!("tui-lipan-{}", id.0)
-    }
-
     impl NotificationBackend for PlatformBackend {
+        fn listen(&mut self, signals: Signals) {
+            if has_app_bundle() {
+                super::macos::listen(
+                    &UNUserNotificationCenter::currentNotificationCenter(),
+                    signals,
+                );
+            }
+        }
+
         fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
             if !has_app_bundle() {
                 return Err(ServiceError::Unsupported {
@@ -670,29 +905,54 @@ mod platform {
 }
 
 #[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
 mod platform {
     use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::core::HSTRING;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        ToastDismissalReason, ToastDismissedEventArgs, ToastNotification, ToastNotificationManager,
+    };
+    use windows::core::{HSTRING, IInspectable, Ref};
 
-    use super::{Notification, NotificationBackend, NotificationId, build_windows_toast_xml};
+    use super::{
+        Notification, NotificationBackend, NotificationId, Signal, Signals,
+        build_windows_toast_xml, windows_app_id,
+    };
     use crate::services::ServiceError;
 
     const TOAST_GROUP: &str = "tui-lipan";
 
     pub(super) struct PlatformBackend {
+        /// The AUMID toasts are shown under.
         app_id: String,
+        /// The name shown on them.
+        display_name: String,
+        registered: bool,
         next_id: u32,
+        signals: Option<Signals>,
     }
 
     impl PlatformBackend {
-        pub(super) fn new(app_name: String) -> Self {
-            let app_id = if app_name.is_empty() {
-                String::from("tui-lipan-desktop")
+        pub(super) fn new(app_name: String, app_id: Option<&str>) -> Self {
+            let executable = std::env::current_exe().ok().and_then(|path| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            });
+            let app_id = windows_app_id(app_id, executable.as_deref());
+            let display_name = if app_name.trim().is_empty() {
+                app_id.clone()
             } else {
                 app_name
             };
-            Self { app_id, next_id: 1 }
+            Self {
+                app_id,
+                display_name,
+                registered: false,
+                next_id: 1,
+                signals: None,
+            }
         }
 
         fn alloc_id(&mut self, replaces: Option<NotificationId>) -> NotificationId {
@@ -716,8 +976,44 @@ mod platform {
         }
     }
 
+    /// Report a click on `toast` or its going away through `signals`, while the app runs. One that
+    /// timed out waits in the notification center, where it can still be clicked.
+    fn follow(
+        toast: &ToastNotification,
+        id: NotificationId,
+        signals: &Signals,
+    ) -> windows::core::Result<()> {
+        let clicked = signals.clone();
+        toast.Activated(&TypedEventHandler::new(
+            move |_: Ref<ToastNotification>, _: Ref<IInspectable>| {
+                clicked(Signal::Clicked(id, None));
+                Ok(())
+            },
+        ))?;
+        let closed = signals.clone();
+        toast.Dismissed(&TypedEventHandler::new(
+            move |_: Ref<ToastNotification>, args: Ref<ToastDismissedEventArgs>| {
+                let reason = args.ok().ok().and_then(|args| args.Reason().ok());
+                if reason != Some(ToastDismissalReason::TimedOut) {
+                    closed(Signal::Closed(id));
+                }
+                Ok(())
+            },
+        ))?;
+        Ok(())
+    }
+
     impl NotificationBackend for PlatformBackend {
+        fn listen(&mut self, signals: Signals) {
+            self.signals = Some(signals);
+        }
+
         fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
+            if !self.registered {
+                super::windows::register(&self.app_id, &self.display_name)
+                    .map_err(|err| win_failed(&err))?;
+                self.registered = true;
+            }
             let id = self.alloc_id(notification.replaces);
             let xml_text = build_windows_toast_xml(&notification);
             let xml = XmlDocument::new().map_err(|err| win_failed(&err))?;
@@ -730,6 +1026,9 @@ mod platform {
             toast
                 .SetGroup(&HSTRING::from(TOAST_GROUP))
                 .map_err(|err| win_failed(&err))?;
+            if let Some(signals) = &self.signals {
+                follow(&toast, id, signals).map_err(|err| win_failed(&err))?;
+            }
 
             let notifier =
                 ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&self.app_id))
@@ -759,12 +1058,14 @@ mod platform {
     pub(super) struct PlatformBackend;
 
     impl PlatformBackend {
-        pub(super) fn new(_app_name: String) -> Self {
+        pub(super) fn new(_app_name: String, _app_id: Option<&str>) -> Self {
             Self
         }
     }
 
     impl NotificationBackend for PlatformBackend {
+        fn listen(&mut self, _signals: super::Signals) {}
+
         fn send(&mut self, _notification: Notification) -> Result<NotificationId, ServiceError> {
             Err(ServiceError::Unsupported {
                 service: "notifications",
@@ -801,6 +1102,22 @@ mod tests {
     }
 
     #[test]
+    fn names_windows_toasts_after_the_app_id_or_else_the_executable() {
+        assert_eq!(
+            windows_app_id(Some("dev.rozi.desktop"), Some("rozi")),
+            "dev.rozi.desktop"
+        );
+        assert_eq!(
+            windows_app_id(Some(" my app\\x "), None),
+            "my-app-x",
+            "an AUMID holds no whitespace, and a registry key name no backslash"
+        );
+        assert_eq!(windows_app_id(Some(" "), Some("rozi")), "rozi");
+        assert_eq!(windows_app_id(None, None), "tui-lipan-desktop");
+        assert_eq!(windows_app_id(Some(&"a".repeat(200)), None).len(), 128);
+    }
+
+    #[test]
     fn builds_escaped_windows_toast_xml_for_urgency_and_timeout() {
         let xml = build_windows_toast_xml(&Notification {
             summary: String::from("A & B"),
@@ -831,9 +1148,14 @@ mod tests {
         next_id: u32,
         last_sent: Option<Notification>,
         closed: Vec<NotificationId>,
+        signals: Arc<Mutex<Option<Signals>>>,
     }
 
     impl NotificationBackend for FakeBackend {
+        fn listen(&mut self, signals: Signals) {
+            *self.signals.lock().expect("lock") = Some(signals);
+        }
+
         fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
             let id = notification.replaces.unwrap_or_else(|| {
                 let id = NotificationId(self.next_id);
@@ -852,35 +1174,9 @@ mod tests {
 
     #[test]
     fn dispatches_send_replace_close_and_validation_via_waker() {
-        let signal = Arc::new((Mutex::new(0usize), Condvar::new()));
-        let signal_wake = Arc::clone(&signal);
-        let service = NotificationService::from_backend(
-            FakeBackend {
-                next_id: 10,
-                last_sent: None,
-                closed: Vec::new(),
-            },
-            Arc::new(move || {
-                let mut count = signal_wake.0.lock().expect("lock");
-                *count += 1;
-                signal_wake.1.notify_all();
-            }),
-        );
-
-        let wait_event = || -> NotificationEvent {
-            let mut seen = *signal.0.lock().expect("lock");
-            loop {
-                if let Some(event) = service.drain_events().into_iter().next() {
-                    return event;
-                }
-                let guard = signal.0.lock().expect("lock");
-                let guard = signal
-                    .1
-                    .wait_while(guard, |count| *count == seen)
-                    .expect("condvar");
-                seen = *guard;
-            }
-        };
+        let fake = Fake::new();
+        let service = &fake.service;
+        let wait_event = || fake.wait();
 
         // Empty notification is rejected immediately without starting the worker thread.
         assert!(matches!(
@@ -935,6 +1231,14 @@ mod tests {
                 outcome: NotificationOutcome::Sent(Ok(NotificationId(10))),
             }
         );
+        assert_eq!(
+            wait_event(),
+            NotificationEvent {
+                id: req1,
+                outcome: NotificationOutcome::Dismissed,
+            },
+            "the replaced notification is no longer followed"
+        );
 
         let req3 = service.close(NotificationId(10));
         assert_eq!(
@@ -944,6 +1248,101 @@ mod tests {
                 outcome: NotificationOutcome::Closed(Ok(())),
             }
         );
+    }
+
+    #[test]
+    fn a_click_reaches_the_request_that_posted_the_notification_once() {
+        let fake = Fake::new();
+        let posted = fake.service.send(Notification {
+            summary: String::from("Agent"),
+            body: String::from("Waiting"),
+            urgency: NotificationUrgency::Normal,
+            timeout: NotificationTimeout::Default,
+            replaces: None,
+        });
+        assert!(matches!(
+            fake.wait(),
+            NotificationEvent { id, outcome: NotificationOutcome::Sent(Ok(NotificationId(10))) }
+                if id == posted
+        ));
+
+        // The platform reports by notification, and may report it again or close it after.
+        let token = ActivationToken::new(String::from("clicked"));
+        fake.report(Signal::Clicked(NotificationId(99), None));
+        fake.report(Signal::Clicked(NotificationId(10), Some(token.clone())));
+        fake.report(Signal::Clicked(NotificationId(10), None));
+        fake.report(Signal::Closed(NotificationId(10)));
+        let closed = fake.service.close(NotificationId(10));
+        assert_eq!(
+            fake.wait(),
+            NotificationEvent {
+                id: posted,
+                outcome: NotificationOutcome::Clicked(Some(token)),
+            }
+        );
+        assert!(matches!(
+            fake.wait(),
+            NotificationEvent { id, outcome: NotificationOutcome::Closed(Ok(())) } if id == closed
+        ));
+    }
+
+    /// A service over [`FakeBackend`], numbering notifications from 10.
+    struct Fake {
+        service: NotificationService,
+        platform: Arc<Mutex<Option<Signals>>>,
+        woken: Arc<(Mutex<usize>, Condvar)>,
+        queued: std::cell::RefCell<std::collections::VecDeque<NotificationEvent>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            let woken = Arc::new((Mutex::new(0usize), Condvar::new()));
+            let wake = Arc::clone(&woken);
+            let platform: Arc<Mutex<Option<Signals>>> = Arc::default();
+            let service = NotificationService::from_backend(
+                FakeBackend {
+                    next_id: 10,
+                    last_sent: None,
+                    closed: Vec::new(),
+                    signals: Arc::clone(&platform),
+                },
+                Arc::new(move || {
+                    let mut count = wake.0.lock().expect("lock");
+                    *count += 1;
+                    wake.1.notify_all();
+                }),
+            );
+            Self {
+                service,
+                platform,
+                woken,
+                queued: std::cell::RefCell::default(),
+            }
+        }
+
+        /// The next event, in the order the service sent them.
+        fn wait(&self) -> NotificationEvent {
+            let mut seen = *self.woken.0.lock().expect("lock");
+            loop {
+                self.queued.borrow_mut().extend(self.service.drain_events());
+                if let Some(event) = self.queued.borrow_mut().pop_front() {
+                    return event;
+                }
+                let guard = self.woken.0.lock().expect("lock");
+                let guard = self
+                    .woken
+                    .1
+                    .wait_while(guard, |count| *count == seen)
+                    .expect("condvar");
+                seen = *guard;
+            }
+        }
+
+        /// What the platform tells of a notification it shows.
+        fn report(&self, signal: Signal) {
+            let platform = self.platform.lock().expect("lock");
+            (platform.as_ref().expect("the worker listens"))(signal);
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -962,7 +1361,7 @@ mod tests {
         let signal = Arc::new((Mutex::new(0usize), Condvar::new()));
         let signal_wake = Arc::clone(&signal);
         let service = NotificationService::from_backend(
-            PlatformBackend::new(String::from("tui-lipan-test")),
+            PlatformBackend::new(String::from("tui-lipan-test"), None),
             Arc::new(move || {
                 let mut count = signal_wake.0.lock().expect("lock");
                 *count += 1;
@@ -1030,6 +1429,33 @@ mod tests {
                 ),
                 "expected failure without a notification daemon, got {first:?}"
             );
+            failed_sends_keep_one_listener();
         }
+    }
+
+    /// A bus without a server keeps one connection and one listener however many sends fail,
+    /// and dropping the backend closes the connection, which ends the listener it joins.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn failed_sends_keep_one_listener() {
+        let mut backend = PlatformBackend::new(String::from("tui-lipan-test"), None);
+        backend.listen(Arc::new(|_| {}));
+        let mut first = None;
+        for _ in 0..8 {
+            let sent = backend.send(Notification {
+                summary: String::from("again"),
+                body: String::new(),
+                urgency: NotificationUrgency::Normal,
+                timeout: NotificationTimeout::Default,
+                replaces: None,
+            });
+            assert!(sent.is_err());
+            let (connection, listening) = backend.state();
+            let connection = connection.expect("the bus is live").clone();
+            assert!(listening);
+            let first = first.get_or_insert_with(|| connection.clone());
+            assert_eq!(connection.unique_name(), first.unique_name());
+        }
+        drop(backend);
+        assert!(first.expect("sent").is_closed());
     }
 }

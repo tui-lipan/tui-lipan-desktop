@@ -43,6 +43,7 @@ required-features = ["key-fixtures"]
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
 zbus.workspace = true
+futures-core = { version = "0.3.31", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std"] }
 wayland-client = { version = "0.31.11", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
@@ -77,6 +78,7 @@ objc2-user-notifications.workspace = true
 [target.'cfg(windows)'.dependencies]
 open.workspace = true
 windows = { workspace = true, features = [
+    "Foundation",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -85,6 +87,7 @@ windows = { workspace = true, features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

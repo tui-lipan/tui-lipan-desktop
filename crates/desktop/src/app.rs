@@ -189,7 +189,8 @@ impl std::fmt::Debug for OpenDocumentsHandler {
 pub struct DesktopOptions {
     /// Token issued by a desktop launcher when this process was started.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
-    /// Application ID used by Wayland and as the X11 window class.
+    /// Application ID used by Wayland, as the X11 window class, and as the AUMID of Windows
+    /// notifications.
     pub app_id: Option<String>,
     pub title: String,
     pub size: WindowSize,
@@ -297,7 +298,8 @@ impl DesktopOptions {
         self
     }
 
-    /// Use the same ID as the installed desktop file, without the `.desktop` suffix.
+    /// Use the same ID as the installed desktop file, without the `.desktop` suffix. Windows shows
+    /// the app's notifications under it.
     #[must_use]
     pub fn with_app_id(mut self, id: impl Into<String>) -> Self {
         self.app_id = Some(id.into());
@@ -1759,19 +1761,13 @@ impl WindowApp for DesktopApp {
             if let Some(entry) = self.windows.get_mut(&id) {
                 entry.surface = WindowSurfaceState::Unconfigured(target);
                 entry.scene.mark_full_damage();
-                let wake_handle = waker;
-                entry.hosted.set_waker(Arc::new(move || {
-                    let _ = wake_handle.wake();
-                }));
+                entry.hosted.set_waker(wake_with(waker));
                 // The next update synchronizes the viewport with this window's current fonts.
             }
             return Ok(());
         };
 
-        let wake_handle = waker;
-        mounted.hosted.set_waker(Arc::new(move || {
-            let _ = wake_handle.wake();
-        }));
+        mounted.hosted.set_waker(wake_with(waker));
 
         self.live_windows.borrow_mut().insert(id);
         let ops = bridge.flush(window, cell_pixels);
@@ -2110,6 +2106,13 @@ impl MetricsLog {
             let _ = writeln!(file, "key_to_present_us={latency_us}");
         }
     }
+}
+
+/// A hosted app's wake callback that wakes its window.
+fn wake_with(waker: Waker) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let _ = waker.wake();
+    })
 }
 
 #[cfg(test)]
