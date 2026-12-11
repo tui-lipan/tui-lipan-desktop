@@ -36,7 +36,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IDataObject,
-    STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    IStream, STATFLAG_NONAME, STATSTG, STGMEDIUM, STGMEDIUM_0, STREAM_SEEK_SET, TYMED_HGLOBAL,
+    TYMED_ISTREAM,
 };
 use windows::Win32::System::DataExchange::{GetClipboardFormatNameW, RegisterClipboardFormatW};
 use windows::Win32::System::Memory::{
@@ -50,7 +51,7 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
     CLSID_DragDropHelper, DROPFILES, DragQueryFileW, HDROP, IDragSourceHelper, IDropTargetHelper,
-    SHCreateDataObject, SHDRAGIMAGE,
+    SHCreateDataObject, SHCreateMemStream, SHDRAGIMAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, KillTimer, PostMessageW,
@@ -81,6 +82,8 @@ struct Offer {
     data: IDataObject,
     formats: Vec<(Arc<str>, u16)>,
     effect: DROPEFFECT,
+    /// The type the app said it would take.
+    mime: Option<Arc<str>>,
     /// Each type read at the drop.
     read: Option<Vec<Result<Vec<u8>, ErrorCode>>>,
 }
@@ -359,7 +362,7 @@ impl Target {
             .current
             .and_then(|(offer, ..)| shared.offers.get(&offer))
             .map_or(DROPEFFECT_NONE, |offer| offer.effect);
-        DROPEFFECT(effect.0 & allowed.0)
+        DROPEFFECT(effect.0 & incoming(allowed).0)
     }
 }
 
@@ -387,10 +390,11 @@ impl IDropTarget_Impl for Target_Impl {
                     data: data.clone(),
                     formats,
                     effect: DROPEFFECT_NONE,
+                    mime: None,
                     read: None,
                 },
             );
-            let operations = operations(allowed);
+            let operations = operations(incoming(allowed));
             shared.current = Some((offer, position, operations));
             shared.report(Report::Enter {
                 window: self.window,
@@ -422,7 +426,7 @@ impl IDropTarget_Impl for Target_Impl {
         // SAFETY: OLE passes a valid effect to answer through.
         let allowed = unsafe { *effect };
         let position = self.position(point);
-        let operations = operations(allowed);
+        let operations = operations(incoming(allowed));
         {
             let mut shared = self.shared.borrow_mut();
             if let Some((_, last, last_operations)) = shared.current.as_mut()
@@ -473,7 +477,7 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> windows::core::Result<()> {
         // SAFETY: OLE passes a valid effect to answer through.
         let allowed = unsafe { *effect };
-        let answer = self.effect(allowed);
+        let mut answer = self.effect(allowed);
         let position = self.position(point);
         {
             let mut shared = self.shared.borrow_mut();
@@ -484,13 +488,23 @@ impl IDropTarget_Impl for Target_Impl {
             } else if let Some((offer, last, operations)) = current
                 && let Some(found) = shared.offers.get_mut(&offer)
             {
-                found.read = Some(
+                let read: Vec<_> = found
+                    .formats
+                    .iter()
+                    .map(|(_, format)| read(&found.data, *format))
+                    .collect();
+                // Taking a type that could not be read is no drop, whatever the app answered.
+                let unreadable = found.mime.as_ref().is_some_and(|mime| {
                     found
                         .formats
                         .iter()
-                        .map(|(_, format)| read(&found.data, *format))
-                        .collect(),
-                );
+                        .zip(&read)
+                        .any(|((offered, _), read)| offered == mime && read.is_err())
+                });
+                if unreadable {
+                    answer = DROPEFFECT_NONE;
+                }
+                found.read = Some(read);
                 if last != position {
                     shared.report(Report::Motion {
                         position,
@@ -534,7 +548,7 @@ fn formats(data: &IDataObject) -> Vec<(Arc<str>, u16)> {
             break;
         }
         let [format] = format;
-        if format.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
+        if format.tymed & medium(format.cfFormat) == 0 {
             continue;
         }
         match format.cfFormat {
@@ -560,6 +574,17 @@ fn formats(data: &IDataObject) -> Vec<(Arc<str>, u16)> {
     found
 }
 
+/// The media `format` is read from: global memory for the standard formats, and for a registered
+/// type also a stream, which alone knows its exact length. A global block may be larger than
+/// what was put in it.
+fn medium(format: u16) -> u32 {
+    if format == CF_HDROP.0 || format == CF_UNICODETEXT.0 {
+        TYMED_HGLOBAL.0 as u32
+    } else {
+        (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32
+    }
+}
+
 /// Read `format` from `data`, text as UTF-8 and files as a `text/uri-list`.
 fn read(data: &IDataObject, format: u16) -> Result<Vec<u8>, ErrorCode> {
     let request = FORMATETC {
@@ -567,11 +592,17 @@ fn read(data: &IDataObject, format: u16) -> Result<Vec<u8>, ErrorCode> {
         ptd: std::ptr::null_mut(),
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
+        tymed: medium(format),
     };
-    // SAFETY: a live data object, asked for global memory.
+    // SAFETY: a live data object, asked for media we read below.
     let mut medium = unsafe { data.GetData(&raw const request) }.map_err(|_| ErrorCode::Io)?;
-    let bytes = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+    let bytes = if medium.tymed == TYMED_ISTREAM.0 as u32 {
+        // SAFETY: the medium holds a stream, as its tymed says.
+        match unsafe { &*medium.u.pstm } {
+            Some(stream) => stream_bytes(stream),
+            None => Err(ErrorCode::Io),
+        }
+    } else if medium.tymed == TYMED_HGLOBAL.0 as u32 {
         // SAFETY: the medium holds global memory, as its tymed says.
         let global = unsafe { medium.u.hGlobal };
         if format == CF_HDROP.0 {
@@ -593,6 +624,41 @@ fn read(data: &IDataObject, format: u16) -> Result<Vec<u8>, ErrorCode> {
     let bytes = bytes?;
     if bytes.len() > MAX_READ {
         return Err(ErrorCode::TooBig);
+    }
+    Ok(bytes)
+}
+
+/// Everything in `stream`, from its start.
+fn stream_bytes(stream: &IStream) -> Result<Vec<u8>, ErrorCode> {
+    let mut stat = STATSTG::default();
+    // SAFETY: a live stream, asked for its size and no name.
+    unsafe { stream.Stat(&raw mut stat, STATFLAG_NONAME) }.map_err(|_| ErrorCode::Io)?;
+    let size = usize::try_from(stat.cbSize).map_err(|_| ErrorCode::TooBig)?;
+    if size > MAX_READ {
+        return Err(ErrorCode::TooBig);
+    }
+    // SAFETY: as above.
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.map_err(|_| ErrorCode::Io)?;
+    let mut bytes = vec![0u8; size];
+    let mut filled = 0;
+    while filled < size {
+        let mut read = 0u32;
+        let want = u32::try_from(size - filled).unwrap_or(u32::MAX);
+        // SAFETY: room for `want` bytes past `filled`.
+        let result = unsafe {
+            stream.Read(
+                bytes[filled..].as_mut_ptr().cast(),
+                want,
+                Some(&raw mut read),
+            )
+        };
+        if result.is_err() || read == 0 {
+            break;
+        }
+        filled += read as usize;
+    }
+    if filled != size {
+        return Err(ErrorCode::Io);
     }
     Ok(bytes)
 }
@@ -644,6 +710,13 @@ fn file_list(global: HGLOBAL) -> Vec<u8> {
         }
     }
     list.into_bytes()
+}
+
+/// What a drop onto us may do, of what the source allows: copy only. OLE takes the effect when
+/// `Drop` returns, before the app has read the data or finished the drop, and a source told of a
+/// move deletes its original, files included, of which the app got only the paths.
+fn incoming(allowed: DROPEFFECT) -> DROPEFFECT {
+    DROPEFFECT(allowed.0 & DROPEFFECT_COPY.0)
 }
 
 fn operations(effect: DROPEFFECT) -> DropOperations {
@@ -710,6 +783,35 @@ fn set(data: &IDataObject, format: u16, bytes: &[u8]) -> bool {
     }
     // SAFETY: not taken by the data object.
     let _ = unsafe { GlobalFree(Some(memory)) };
+    false
+}
+
+/// Put `bytes` on `data` as `format`, in a stream of exactly their length.
+fn set_stream(data: &IDataObject, format: u16, bytes: &[u8]) -> bool {
+    // SAFETY: copies `bytes` into a new stream.
+    let Some(stream) = (unsafe { SHCreateMemStream(Some(bytes)) }) else {
+        return false;
+    };
+    let request = FORMATETC {
+        cfFormat: format,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_ISTREAM.0 as u32,
+    };
+    let medium = STGMEDIUM {
+        tymed: TYMED_ISTREAM.0 as u32,
+        u: STGMEDIUM_0 {
+            pstm: std::mem::ManuallyDrop::new(Some(stream)),
+        },
+        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+    };
+    // SAFETY: with `fRelease`, the data object owns the stream's reference once this succeeds.
+    if unsafe { data.SetData(&raw const request, &raw const medium, true) }.is_ok() {
+        return true;
+    }
+    // SAFETY: not taken by the data object: release our reference.
+    drop(std::mem::ManuallyDrop::into_inner(unsafe { medium.u.pstm }));
     false
 }
 
@@ -855,9 +957,10 @@ pub(super) struct NativeDrop<'a> {
 }
 
 impl Backend for NativeDrop<'_> {
-    fn answer(&mut self, offer: OfferId, operation: DropOperation, _: Option<&str>) {
+    fn answer(&mut self, offer: OfferId, operation: DropOperation, mime: Option<&str>) {
         if let Some(found) = self.windows.shared.borrow_mut().offers.get_mut(&offer) {
             found.effect = effect(operation);
+            found.mime = mime.map(Arc::from);
         }
     }
 
@@ -909,7 +1012,7 @@ impl Backend for NativeDrop<'_> {
                 continue;
             };
             if let Some(format) = registered(mime) {
-                offered |= set(&data, format, bytes);
+                offered |= set_stream(&data, format, bytes);
             }
             if &**mime == URI_LIST
                 && let Some(files) = drop_files(bytes)
@@ -983,7 +1086,40 @@ impl Backend for NativeDrop<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Image, fit};
+    use windows::Win32::System::Ole::{CF_UNICODETEXT, OleInitialize};
+    use windows::Win32::UI::Shell::SHCreateDataObject;
+
+    use super::{Image, fit, formats, read, registered, set, set_stream};
+
+    /// A registered type comes back from a data object as long as it went in: a global block,
+    /// which a reader sizes with `GlobalSize`, may be longer than what was put in it.
+    #[test]
+    fn a_registered_type_keeps_its_exact_length() {
+        const MIME: &str = "application/x-tui-lipan-length-test";
+        // SAFETY: once on this test's thread, before any OLE call.
+        unsafe { OleInitialize(None) }.expect("OLE");
+        let format = registered(MIME).expect("a registered format");
+        for length in [0, 1, 7, 8, 9, 15, 16, 17, 4095, 4097] {
+            let bytes: Vec<u8> = (0..length)
+                .map(|at| u8::try_from(at % 251 + 1).unwrap())
+                .collect();
+            // SAFETY: OLE is initialized on this thread.
+            let data = unsafe { SHCreateDataObject(None, None, None) }.expect("a data object");
+            assert!(set_stream(&data, format, &bytes));
+            assert!(formats(&data).iter().any(|(mime, _)| &**mime == MIME));
+            assert_eq!(read(&data, format), Ok(bytes), "{length} bytes");
+        }
+        // Text keeps its terminator, and reads up to it.
+        // SAFETY: as above.
+        let data = unsafe { SHCreateDataObject(None, None, None) }.expect("a data object");
+        let wide: Vec<u8> = "pane 7"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(set(&data, CF_UNICODETEXT.0, &wide));
+        assert_eq!(read(&data, CF_UNICODETEXT.0), Ok(b"pane 7".to_vec()));
+    }
 
     #[test]
     fn a_wide_drag_image_shrinks_to_fit_without_darkening_its_edges() {

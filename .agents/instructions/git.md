@@ -47,3 +47,10 @@ From then on:
 - The body follows `.github/PULL_REQUEST_TEMPLATE.md`.
 - **Every PR that changes what users see includes captures** (before and after when
   something changed, a short recording for motion), made with the `desktop-capture` skill.
+- Attach captures with `gh` itself: `gh pr create` and `gh pr comment` take
+  `--attach './shot.png#alt text'` (repeatable). A body reference like `![alt](./shot.png)` becomes
+  the uploaded file.
+- A PR that needs another project's unreleased change (a new tui-lipan version, for example) opens
+  as a draft (`gh pr create --draft`) with one line above `## Summary`:
+  `> **Blocked:** waits for <project> <version or PR link>.`
+  Once that release ships, update the dependency, delete the line and run `gh pr ready`.

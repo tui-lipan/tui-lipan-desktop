@@ -145,12 +145,23 @@ impl Core {
     }
 
     /// The app in `window` sent `command`.
+    ///
+    /// Returns whether windows now have something to hear and had nothing before. Apps send
+    /// commands after the loop has drained this core, so the caller must wake the loop then, or
+    /// a reply such as `Supported` waits for an unrelated event.
+    #[must_use]
     pub(crate) fn command(
         &mut self,
         window: HostWindowId,
         command: TaggedCommand,
         backend: &mut dyn Backend,
-    ) {
+    ) -> bool {
+        let idle = self.out.is_empty();
+        self.apply(window, command, backend);
+        idle && !self.out.is_empty()
+    }
+
+    fn apply(&mut self, window: HostWindowId, command: TaggedCommand, backend: &mut dyn Backend) {
         let state = self.windows.entry(window).or_default();
         match command.command {
             ProgramCommand::Query => {
@@ -729,7 +740,7 @@ mod tests {
     #[test]
     fn an_accepting_window_answers_drops_and_reads_what_it_asked_for() {
         let (mut core, mut native) = (Core::default(), Recorder::default());
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::AcceptDrops { mimes: Vec::new() }),
             &mut native,
@@ -742,7 +753,7 @@ mod tests {
             mimes(&["text/plain", "image/png"]),
             &mut native,
         );
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::DropStatus {
                 operation: DropOperation::Copy,
@@ -751,14 +762,14 @@ mod tests {
             &mut native,
         );
         core.drop(&mut native);
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::RequestData(DataTarget::Mime { index: 1 })),
             &mut native,
         );
         core.data(7, 1, Chunk::Bytes(b"hi".to_vec()), &mut native);
         core.data(7, 1, Chunk::End, &mut native);
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::FinishDrop {
                 operation: DropOperation::Copy,
@@ -791,7 +802,7 @@ mod tests {
     #[test]
     fn a_request_before_the_drop_is_refused_and_the_drop_goes_on() {
         let (mut core, mut native) = (Core::default(), Recorder::default());
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::AcceptDrops { mimes: Vec::new() }),
             &mut native,
@@ -804,7 +815,7 @@ mod tests {
             mimes(&["text/plain"]),
             &mut native,
         );
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::RequestData(DataTarget::Mime { index: 1 })),
             &mut native,
@@ -871,7 +882,7 @@ mod tests {
     #[test]
     fn a_drag_out_starts_from_a_gesture_and_answers_the_target() {
         let (mut core, mut native) = (Core::default(), Recorder::default());
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::OfferDrags { machine_id: None }),
             &mut native,
@@ -912,7 +923,7 @@ mod tests {
             },
             ProgramCommand::StartDrag,
         ] {
-            core.command(WINDOW, command(command_), &mut native);
+            let _ = core.command(WINDOW, command(command_), &mut native);
         }
         assert_eq!(
             native.0,
@@ -947,7 +958,7 @@ mod tests {
             events(&mut core)[..],
             [TerminalEvent::DragDataRequested { mime_index: 1 }]
         ));
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::DragData {
                 mime_index: 1,
@@ -973,7 +984,7 @@ mod tests {
     #[test]
     fn an_offer_without_a_held_button_fails() {
         let (mut core, mut native) = (Core::default(), Recorder::default());
-        core.command(
+        let _ = core.command(
             WINDOW,
             command(ProgramCommand::Offer {
                 operations: DropOperations::COPY,
@@ -981,11 +992,29 @@ mod tests {
             }),
             &mut native,
         );
-        core.command(WINDOW, command(ProgramCommand::StartDrag), &mut native);
+        let _ = core.command(WINDOW, command(ProgramCommand::StartDrag), &mut native);
         assert!(native.0.is_empty());
         assert!(matches!(
             events(&mut core)[..],
             [TerminalEvent::DragFailed(_), TerminalEvent::DragFailed(_)]
         ));
+    }
+
+    /// A reply made while the loop was idle asks for a wake, once until the windows hear it:
+    /// the app sends commands after the loop drained, and would otherwise wait for another event.
+    #[test]
+    fn a_reply_to_an_idle_loop_asks_for_one_wake() {
+        let (mut core, mut native) = (Core::default(), Recorder::default());
+        assert!(core.command(WINDOW, command(ProgramCommand::Query), &mut native));
+        assert!(!core.command(WINDOW, command(ProgramCommand::Query), &mut native));
+        assert_eq!(events(&mut core).len(), 2);
+        let offer = ProgramCommand::Offer {
+            operations: DropOperations::COPY,
+            mimes: mimes(&["text/plain"]),
+        };
+        assert!(core.command(WINDOW, command(offer), &mut native));
+        assert_eq!(events(&mut core).len(), 1);
+        let silent = ProgramCommand::AcceptDrops { mimes: Vec::new() };
+        assert!(!core.command(WINDOW, command(silent), &mut native));
     }
 }
