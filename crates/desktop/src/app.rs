@@ -1078,6 +1078,8 @@ struct WindowEntry {
     bridge: ServiceBridge,
     font: WindowFonts,
     scene: FrameScene,
+    observed_palette: Palette,
+    render_palette: Option<tui_lipan::style::HostTerminalColors>,
     font_scale: ScaleFactor,
     grid: [u16; 2],
     cell_pixels: [u32; 2],
@@ -1094,6 +1096,13 @@ struct WindowEntry {
 }
 
 impl WindowEntry {
+    fn effective_palette(&self) -> Palette {
+        match self.render_palette {
+            Some(colors) => Palette::from_host_colors(colors, &self.observed_palette),
+            None => self.observed_palette.clone(),
+        }
+    }
+
     fn maybe_request_initial_cell_size(
         &mut self,
         viewport: Viewport,
@@ -1418,6 +1427,14 @@ impl DesktopApp {
                         changed = true;
                     }
                 }
+                AppearanceRequest::RenderPalette(palette) => {
+                    entry.render_palette = palette;
+                    let effective = entry.effective_palette();
+                    if entry.scene.set_palette(effective) {
+                        window.set_chrome_background(entry.scene.palette().background);
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
@@ -1482,7 +1499,7 @@ impl DesktopApp {
     fn handle_color_scheme_change(&mut self, id: HostWindowId, system_scheme: Option<ColorScheme>) {
         self.system_color_scheme = system_scheme;
         let effective = self.effective_color_scheme();
-        let next_palette = self.options.palette.resolve(effective);
+        let next_observed = self.options.palette.resolve(effective);
         let Some(entry) = self.windows.get_mut(&id) else {
             return;
         };
@@ -1492,11 +1509,16 @@ impl DesktopApp {
                 .hosted
                 .dispatch(HostEvent::ColorScheme(to_host_color_scheme(scheme)));
         }
-        if entry.scene.set_palette(next_palette) {
-            entry.bridge.set_palette(entry.scene.palette());
+        if entry.observed_palette != next_observed {
+            entry.observed_palette = next_observed;
+            entry.bridge.set_palette(&entry.observed_palette);
             entry
                 .hosted
-                .dispatch(HostEvent::Palette(entry.scene.palette().to_host_colors()));
+                .dispatch(HostEvent::Palette(entry.observed_palette.to_host_colors()));
+            // Update the renderer only when it follows the observed palette (or when policy flags
+            // such as `bold_is_bright` changed). An explicit app render palette stays intact.
+            let next_effective = entry.effective_palette();
+            entry.scene.set_palette(next_effective);
         }
     }
 
@@ -1696,8 +1718,8 @@ impl WindowApp for DesktopApp {
             None => shared_fonts.at_scale(font_scale)?.metrics().cell,
         };
         let effective_scheme = self.effective_color_scheme();
-        let palette = self.options.palette.resolve(effective_scheme);
-        let mut scene = FrameScene::new(palette);
+        let observed_palette = self.options.palette.resolve(effective_scheme);
+        let mut scene = FrameScene::new(observed_palette.clone());
         scene.set_background_opacity(self.background_opacity);
         scene.set_background_opacity_cells(self.options.background_opacity_cells);
         scene.set_content_origin(viewport.content_origin());
@@ -1763,6 +1785,8 @@ impl WindowApp for DesktopApp {
             bridge,
             font,
             scene,
+            observed_palette,
+            render_palette: None,
             font_scale,
             grid,
             cell_pixels,
@@ -2364,6 +2388,32 @@ mod tests {
         };
         let fixed = ThemePalette::Fixed(custom.clone());
         assert_eq!(fixed.resolve(Some(ColorScheme::Light)), custom);
+    }
+
+    #[test]
+    fn explicit_render_palette_stays_intact_across_observed_palette_changes() {
+        let mut observed = Palette::dark();
+        observed.bold_is_bright = true;
+        let explicit = tui_lipan::HostTerminalColors::from_theme(&tui_lipan::Theme::nord())
+            .expect("nord produces concrete host colors");
+
+        // Explicit render palette overrides colors while preserving host policy flags.
+        let mut scene = FrameScene::new(observed.clone());
+        let effective_dark = Palette::from_host_colors(explicit, &observed);
+        assert!(scene.set_palette(effective_dark.clone()));
+        assert_eq!(scene.palette().background, [46, 52, 64]);
+        assert!(scene.palette().bold_is_bright);
+
+        // Switching observed OS palette from dark to light leaves the explicit theme intact.
+        let mut observed_light = Palette::light();
+        observed_light.bold_is_bright = true;
+        let effective_after_os_switch = Palette::from_host_colors(explicit, &observed_light);
+        assert_eq!(effective_after_os_switch, effective_dark);
+        assert!(!scene.set_palette(effective_after_os_switch));
+
+        // Clearing the explicit render palette reverts to the observed light palette.
+        assert!(scene.set_palette(observed_light.clone()));
+        assert_eq!(scene.palette(), &observed_light);
     }
 
     struct TestHarness {

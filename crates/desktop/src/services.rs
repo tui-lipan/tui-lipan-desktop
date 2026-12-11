@@ -54,6 +54,7 @@ pub(crate) enum FontRequest {
 pub(crate) enum AppearanceRequest {
     BackgroundOpacity(f32),
     WindowPadding([u16; 2]),
+    RenderPalette(Option<HostTerminalColors>),
 }
 
 /// Actions requested by `HostedApp` through `HostServices` and flushed to `WindowServices`.
@@ -463,6 +464,14 @@ impl HostServices for DesktopHostServices {
         Ok(self.state.borrow().palette)
     }
 
+    fn set_render_palette(&mut self, palette: Option<HostTerminalColors>) -> ServiceResult {
+        self.state
+            .borrow_mut()
+            .appearance
+            .push(AppearanceRequest::RenderPalette(palette));
+        Ok(())
+    }
+
     fn supports_windows(&self) -> bool {
         true
     }
@@ -814,13 +823,18 @@ mod tests {
         let mut services = bridge.host_services();
         services.set_background_opacity(0.75).unwrap();
         services.set_window_padding(12, 8).unwrap();
+        let override_colors = Palette::light().to_host_colors();
+        services.set_render_palette(Some(override_colors)).unwrap();
         services.set_fullscreen(WindowFullscreen::Toggle).unwrap();
 
+        // Observed host palette stays untouched when the app sets its effective render palette.
+        assert_eq!(services.palette(), Ok(Palette::dark().to_host_colors()));
         assert_eq!(
             bridge.take_appearance_requests(),
             vec![
                 AppearanceRequest::BackgroundOpacity(0.75),
                 AppearanceRequest::WindowPadding([12, 8]),
+                AppearanceRequest::RenderPalette(Some(override_colors)),
             ]
         );
         assert!(matches!(
