@@ -8,10 +8,13 @@ use winit::window::Icon;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SIDE: u32 = 1024;
 
-/// A validated PNG for native window and application icons.
+/// A validated PNG, or on Windows the executable's own icon, for window and application icons.
 #[derive(Clone, Debug)]
 pub struct WindowIcon {
     pub(crate) native: Icon,
+    /// Windows' large icon, for the taskbar and Alt+Tab.
+    #[cfg(windows)]
+    pub(crate) large: Icon,
     #[cfg(target_os = "macos")]
     pub(crate) encoded: std::sync::Arc<[u8]>,
 }
@@ -43,11 +46,32 @@ impl WindowIcon {
     /// Load PNG bytes, for example a bundled application icon.
     pub fn from_png(bytes: &[u8]) -> Result<Self, WindowIconError> {
         let (rgba, width, height) = decode(bytes)?;
+        let native = Icon::from_rgba(rgba, width, height)
+            .map_err(|error| WindowIconError::Native(error.to_string()))?;
         Ok(Self {
-            native: Icon::from_rgba(rgba, width, height)
-                .map_err(|error| WindowIconError::Native(error.to_string()))?,
+            #[cfg(windows)]
+            large: native.clone(),
+            native,
             #[cfg(target_os = "macos")]
             encoded: bytes.into(),
+        })
+    }
+
+    /// Load the icon resource `id` embedded in the executable, at the sizes Windows draws in the
+    /// title bar and in the taskbar, so each comes from its own image in the icon file.
+    #[cfg(windows)]
+    pub fn from_resource(id: u16) -> Result<Self, WindowIconError> {
+        use winit::dpi::PhysicalSize;
+        use winit::platform::windows::IconExtWindows;
+
+        let load = |side: u32| {
+            Icon::from_resource(id, Some(PhysicalSize::new(side, side)))
+                .map_err(|error| WindowIconError::Native(error.to_string()))
+        };
+        let (small, large) = crate::chrome::icon_sides();
+        Ok(Self {
+            native: load(small)?,
+            large: load(large)?,
         })
     }
 }

@@ -5,6 +5,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
     DwmSetWindowAttribute,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXICON, SM_CXSMICON, SYSTEM_METRICS_INDEX,
+};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -28,4 +31,15 @@ fn set_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
     // SAFETY: Winit owns the live HWND. These DWM attributes copy a four-byte BOOL or COLORREF
     // synchronously; the local value is alive throughout the call.
     let _ = unsafe { DwmSetWindowAttribute(hwnd, attribute, (&raw const value).cast(), 4) };
+}
+
+pub(super) fn icon_sides() -> (u32, u32) {
+    let side = |index: SYSTEM_METRICS_INDEX, fallback: u32| {
+        // SAFETY: GetSystemMetrics only reads a system setting.
+        u32::try_from(unsafe { GetSystemMetrics(index) })
+            .ok()
+            .filter(|&side| side > 0)
+            .unwrap_or(fallback)
+    };
+    (side(SM_CXSMICON, 16), side(SM_CXICON, 32))
 }

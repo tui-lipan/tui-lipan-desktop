@@ -35,7 +35,8 @@ macOS title bar. The title, traffic lights, dragging, and double-click action re
 background. On Wayland, the host selects light or dark for the decorations winit draws.
 
 Use `DesktopOptions::with_icon` with `WindowIcon::from_path` or `WindowIcon::from_png`. Images must
-be PNG files up to 1024 × 1024 pixels and 8 MiB. On Wayland, set `with_app_id` to match the
+be PNG files up to 1024 × 1024 pixels and 8 MiB. On Windows, `WindowIcon::from_resource` uses an
+icon embedded in the executable instead, drawn from its own image at each size. On Wayland, set `with_app_id` to match the
 installed desktop entry and its `Icon=` field. Winit 0.30 does not publish runtime toplevel icons
 on Wayland.
 
