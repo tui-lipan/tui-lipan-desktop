@@ -19,6 +19,11 @@ this repository owns windows, native input, text rasterization and pixel composi
   [framework.md](.agents/instructions/framework.md).
 - **One widget implementation.** Widgets paint cells in tui-lipan, once, for every frontend. Never
   draw, lay out or hit-test a widget here. Rules: [rendering.md](.agents/instructions/rendering.md).
+- **One vocabulary, best fidelity.** Draw what tui-lipan describes as well as a GPU can: smooth
+  motion, soft shadows, effects composited instead of baked into cells. Every such enhancement has
+  a cell fallback in tui-lipan. Never give apps desktop-only content or a reason to ask which host
+  they run on: that is a GUI that looks like a TUI. Spend desktop work on what the terminal protocol
+  limits (input, graphics, clipboard, windows, accessibility), not on pixel freedom.
 - **Commit every checkpoint.** A checkpoint is a coherent, green step. Rules:
   [git.md](.agents/instructions/git.md).
 - **Show visual changes.** Any change a user can see is captured and attached to the PR or the
