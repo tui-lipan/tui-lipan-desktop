@@ -839,18 +839,16 @@ mod tests {
             &mut native,
         );
         core.drop(&mut native);
-        core.data(
-            7,
-            2,
-            Chunk::Bytes(b"file:///tmp/a%20b\r\n".to_vec()),
-            &mut native,
-        );
+        // An absolute path on every platform.
+        let path = std::env::temp_dir().join("a b");
+        let list = format!("{}\r\n", tui_lipan::dnd::file_uri(&path).unwrap());
+        core.data(7, 2, Chunk::Bytes(list.into_bytes()), &mut native);
         core.data(7, 2, Chunk::End, &mut native);
 
         assert_eq!(native.0[1], Call::Read(2, URI_LIST.into()));
         assert_eq!(native.0[2], Call::Finish(DropOperation::Copy, true));
         let heard = core.take();
-        assert_eq!(heard, [(WINDOW, DndInput::Files(vec!["/tmp/a b".into()]))]);
+        assert_eq!(heard, [(WINDOW, DndInput::Files(vec![path]))]);
     }
 
     use std::io::Write;
