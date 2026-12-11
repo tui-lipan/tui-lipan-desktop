@@ -1,12 +1,14 @@
 #![allow(unsafe_code)]
-//! Clicks on the notifications macOS shows, through the notification center's delegate.
+//! The notification center's delegate: shows notifications while the app is in front, and
+//! reports clicks on them.
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::NSObject;
 use objc2_user_notifications::{
-    UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNNotification, UNNotificationPresentationOptions, UNNotificationResponse,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
 use super::{NotificationId, Signal, Signals};
@@ -22,6 +24,20 @@ define_class!(
     unsafe impl NSObjectProtocol for ClickDelegate {}
 
     unsafe impl UNUserNotificationCenterDelegate for ClickDelegate {
+        /// Show notifications while the app is in front too, as other platforms do. macOS
+        /// otherwise only lists them in Notification Center, with no banner and no sound.
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            completion.call((UNNotificationPresentationOptions::Banner
+                | UNNotificationPresentationOptions::List
+                | UNNotificationPresentationOptions::Sound,));
+        }
+
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn did_receive(
             &self,
