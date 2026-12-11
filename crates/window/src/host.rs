@@ -118,7 +118,8 @@ impl Waker {
 pub struct WindowOptions {
     /// A compositor token to use when creating the window.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
-    /// Application ID used by Wayland and as the X11 window class.
+    /// Application ID used by Wayland, as the X11 window class, and as the AUMID of Windows
+    /// notifications.
     pub app_id: Option<String>,
     pub title: String,
     /// Initial width and height in logical pixels.
@@ -268,7 +269,11 @@ pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowErr
         .then(|| crate::open_documents::Registration::new(proxy.clone()));
 
     let waker = Waker::all(proxy.clone());
-    let shared = SharedServices::new(&options.title, Waker::service(proxy.clone()));
+    let shared = SharedServices::new(
+        &options.title,
+        options.app_id.as_deref(),
+        Waker::service(proxy.clone()),
+    );
     let mut host = Host {
         initial_options: Some(options),
         #[cfg(target_os = "macos")]
@@ -303,11 +308,11 @@ struct SharedServices {
 }
 
 impl SharedServices {
-    fn new(app_name: &str, waker: Waker) -> Self {
+    fn new(app_name: &str, app_id: Option<&str>, waker: Waker) -> Self {
         Self {
             clipboard: Arc::new(ClipboardService::new(waker.clone())),
             urls: UrlOpener::new(waker.clone()),
-            notifications: NotificationService::new(app_name, waker.clone()),
+            notifications: NotificationService::new(app_name, app_id, waker.clone()),
             color_scheme_watcher: ColorSchemeWatcher::start(waker),
             drag_and_drop: crate::dnd::DragAndDrop::new(),
             system_color_scheme: None,

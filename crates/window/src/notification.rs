@@ -155,6 +155,32 @@ fn build_windows_toast_xml(notification: &Notification) -> String {
     }
 }
 
+/// The AUMID Windows shows the app's toasts under: its app id, or else its executable's name.
+/// Whitespace and backslashes, which an AUMID and its registry key cannot hold, become dashes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_app_id(app_id: Option<&str>, executable: Option<&str>) -> String {
+    const LONGEST: usize = 128;
+    [app_id, executable, Some("tui-lipan-desktop")]
+        .into_iter()
+        .flatten()
+        .map(|name| {
+            name.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .map(|c| {
+                    if c.is_whitespace() || c == '\\' {
+                        '-'
+                    } else {
+                        c
+                    }
+                })
+                .take(LONGEST)
+                .collect::<String>()
+        })
+        .find(|id| !id.is_empty())
+        .unwrap_or_default()
+}
+
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 /// What a platform tells of a notification it shows.
@@ -247,11 +273,12 @@ pub struct NotificationService {
 }
 
 impl NotificationService {
-    /// Creates a notification service using `app_name` as the platform application identifier.
-    pub fn new(app_name: impl Into<String>, waker: Waker) -> Self {
+    /// Creates a notification service for the app people know as `app_name`, which the system
+    /// knows as `app_id` where it keys notifications on an id (Windows).
+    pub fn new(app_name: impl Into<String>, app_id: Option<&str>, waker: Waker) -> Self {
         let app_name = sanitize_plain_text(&app_name.into());
         Self::from_backend(
-            PlatformBackend::new(app_name),
+            PlatformBackend::new(app_name, app_id),
             Arc::new(move || {
                 waker.wake();
             }),
@@ -479,7 +506,7 @@ mod platform {
     }
 
     impl PlatformBackend {
-        pub(super) fn new(app_name: String) -> Self {
+        pub(super) fn new(app_name: String, _app_id: Option<&str>) -> Self {
             Self {
                 app_name,
                 connection: None,
@@ -750,7 +777,7 @@ mod platform {
     }
 
     impl PlatformBackend {
-        pub(super) fn new(_app_name: String) -> Self {
+        pub(super) fn new(_app_name: String, _app_id: Option<&str>) -> Self {
             Self {
                 next_id: 1,
                 authorized: false,
@@ -878,6 +905,9 @@ mod platform {
 }
 
 #[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
 mod platform {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
@@ -887,27 +917,39 @@ mod platform {
     use windows::core::{HSTRING, IInspectable, Ref};
 
     use super::{
-        Notification, NotificationBackend, NotificationId, Signal, Signals, build_windows_toast_xml,
+        Notification, NotificationBackend, NotificationId, Signal, Signals,
+        build_windows_toast_xml, windows_app_id,
     };
     use crate::services::ServiceError;
 
     const TOAST_GROUP: &str = "tui-lipan";
 
     pub(super) struct PlatformBackend {
+        /// The AUMID toasts are shown under.
         app_id: String,
+        /// The name shown on them.
+        display_name: String,
+        registered: bool,
         next_id: u32,
         signals: Option<Signals>,
     }
 
     impl PlatformBackend {
-        pub(super) fn new(app_name: String) -> Self {
-            let app_id = if app_name.is_empty() {
-                String::from("tui-lipan-desktop")
+        pub(super) fn new(app_name: String, app_id: Option<&str>) -> Self {
+            let executable = std::env::current_exe().ok().and_then(|path| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            });
+            let app_id = windows_app_id(app_id, executable.as_deref());
+            let display_name = if app_name.trim().is_empty() {
+                app_id.clone()
             } else {
                 app_name
             };
             Self {
                 app_id,
+                display_name,
+                registered: false,
                 next_id: 1,
                 signals: None,
             }
@@ -967,6 +1009,11 @@ mod platform {
         }
 
         fn send(&mut self, notification: Notification) -> Result<NotificationId, ServiceError> {
+            if !self.registered {
+                super::windows::register(&self.app_id, &self.display_name)
+                    .map_err(|err| win_failed(&err))?;
+                self.registered = true;
+            }
             let id = self.alloc_id(notification.replaces);
             let xml_text = build_windows_toast_xml(&notification);
             let xml = XmlDocument::new().map_err(|err| win_failed(&err))?;
@@ -1011,7 +1058,7 @@ mod platform {
     pub(super) struct PlatformBackend;
 
     impl PlatformBackend {
-        pub(super) fn new(_app_name: String) -> Self {
+        pub(super) fn new(_app_name: String, _app_id: Option<&str>) -> Self {
             Self
         }
     }
@@ -1052,6 +1099,22 @@ mod tests {
             "<a href=\"http://evil\">R&D 'alert'</a>\nline\t2"
         );
         assert_eq!(sanitize_plain_text("Build\ndone\t\x00\x1b"), "Build done ");
+    }
+
+    #[test]
+    fn names_windows_toasts_after_the_app_id_or_else_the_executable() {
+        assert_eq!(
+            windows_app_id(Some("dev.rozi.desktop"), Some("rozi")),
+            "dev.rozi.desktop"
+        );
+        assert_eq!(
+            windows_app_id(Some(" my app\\x "), None),
+            "my-app-x",
+            "an AUMID holds no whitespace, and a registry key name no backslash"
+        );
+        assert_eq!(windows_app_id(Some(" "), Some("rozi")), "rozi");
+        assert_eq!(windows_app_id(None, None), "tui-lipan-desktop");
+        assert_eq!(windows_app_id(Some(&"a".repeat(200)), None).len(), 128);
     }
 
     #[test]
@@ -1298,7 +1361,7 @@ mod tests {
         let signal = Arc::new((Mutex::new(0usize), Condvar::new()));
         let signal_wake = Arc::clone(&signal);
         let service = NotificationService::from_backend(
-            PlatformBackend::new(String::from("tui-lipan-test")),
+            PlatformBackend::new(String::from("tui-lipan-test"), None),
             Arc::new(move || {
                 let mut count = signal_wake.0.lock().expect("lock");
                 *count += 1;
@@ -1374,7 +1437,7 @@ mod tests {
     /// and dropping the backend closes the connection, which ends the listener it joins.
     #[cfg(all(unix, not(target_os = "macos")))]
     fn failed_sends_keep_one_listener() {
-        let mut backend = PlatformBackend::new(String::from("tui-lipan-test"));
+        let mut backend = PlatformBackend::new(String::from("tui-lipan-test"), None);
         backend.listen(Arc::new(|_| {}));
         let mut first = None;
         for _ in 0..8 {

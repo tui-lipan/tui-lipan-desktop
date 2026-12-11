@@ -189,7 +189,8 @@ impl std::fmt::Debug for OpenDocumentsHandler {
 pub struct DesktopOptions {
     /// Token issued by a desktop launcher when this process was started.
     pub activation_token: Option<tui_lipan::host::ActivationToken>,
-    /// Application ID used by Wayland and as the X11 window class.
+    /// Application ID used by Wayland, as the X11 window class, and as the AUMID of Windows
+    /// notifications.
     pub app_id: Option<String>,
     pub title: String,
     pub size: WindowSize,
@@ -297,7 +298,8 @@ impl DesktopOptions {
         self
     }
 
-    /// Use the same ID as the installed desktop file, without the `.desktop` suffix.
+    /// Use the same ID as the installed desktop file, without the `.desktop` suffix. Windows shows
+    /// the app's notifications under it.
     #[must_use]
     pub fn with_app_id(mut self, id: impl Into<String>) -> Self {
         self.app_id = Some(id.into());
