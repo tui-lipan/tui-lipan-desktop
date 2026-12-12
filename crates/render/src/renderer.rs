@@ -337,7 +337,7 @@ impl WindowTarget {
         let region = self.tracker.advance(scene, &mut |glyph| {
             glyphs
                 .measure(fonts, glyph.placed.key)
-                .map(|(_, extent)| extent)
+                .map(|measured| measured.extent)
         });
         if !region.is_empty() {
             paint::paint(

@@ -419,8 +419,17 @@ impl<'a> Painter<'a> {
                     }
                 }
                 Part::Glyphs => {
+                    // An opaque background run has the same result under every
+                    // glyph in its range, including any backdrop transforms.
+                    let uniform = match row.backgrounds.as_slice() {
+                        [run] if run.color.0[3] == u8::MAX && !row.glyphs.is_empty() => Some((
+                            &run.columns,
+                            ink.under(self.scene, index, run.columns.start),
+                        )),
+                        _ => None,
+                    };
                     for glyph in &row.glyphs {
-                        self.glyph(ink, index, glyph);
+                        self.glyph(ink, index, glyph, uniform);
                     }
                 }
                 Part::Backgrounds | Part::Images(_) => {}
@@ -475,12 +484,24 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn glyph(&mut self, ink: &Ink<'_>, row: usize, glyph: &Glyph) {
+    fn glyph(
+        &mut self,
+        ink: &Ink<'_>,
+        row: usize,
+        glyph: &Glyph,
+        uniform: Option<(&Range<u16>, Rgba)>,
+    ) {
         let key = glyph.placed.key;
-        let Some((format, extent)) = self.gpu.glyphs.measure(self.fonts, key) else {
+        let Some(measured) = self.gpu.glyphs.measure(self.fonts, key) else {
             return;
         };
-        let area = layout::glyph(ink.surface, row, glyph, extent, &self.scene.metrics);
+        let area = layout::glyph(
+            ink.surface,
+            row,
+            glyph,
+            measured.extent,
+            &self.scene.metrics,
+        );
         if !area.intersects(ink.clip) {
             return;
         }
@@ -488,12 +509,12 @@ impl<'a> Painter<'a> {
             x: area.left,
             y: area.top,
         };
-        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, format, at);
+        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
         if sprite.is_err() {
             // What is batched uses every stored glyph. Draw it, so they may be evicted.
             self.flush();
             self.gpu.glyphs.begin();
-            sprite = self.gpu.glyphs.sprite(self.fonts, key, format, at);
+            sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
         }
         if let Ok(Some(sprite)) = sprite {
             let quad = Quad {
@@ -501,7 +522,12 @@ impl<'a> Painter<'a> {
                 color: ink.color(self.scene, glyph.color),
                 paint: Paint::Glyph {
                     sprite,
-                    under: ink.under(self.scene, row, glyph.placed.column),
+                    under: uniform
+                        .filter(|(range, _)| range.contains(&glyph.placed.column))
+                        .map_or_else(
+                            || ink.under(self.scene, row, glyph.placed.column),
+                            |(_, color)| color,
+                        ),
                 },
             };
             self.push(Draw::Cells, &quad);

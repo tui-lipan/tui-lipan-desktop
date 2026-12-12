@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use tui_lipan_desktop_text::{
-    Atlas, AtlasError, AtlasLimits, CellMetrics, Fonts, GlyphFormat, GlyphKey, PixelOffset,
-    PixelRect, PixelSize,
+    Atlas, AtlasError, AtlasLimits, AtlasSlot, CellMetrics, Fonts, GlyphFormat, GlyphKey,
+    PixelOffset, PixelRect, PixelSize,
 };
 
 use crate::layout::Extent;
@@ -44,14 +44,41 @@ pub(crate) struct Sprite {
 #[derive(Debug)]
 pub(crate) struct Full;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Measurement {
+    pub(crate) extent: Extent,
+    format: GlyphFormat,
+    pinned: Option<Pinned>,
+}
+
+/// Atlas entries touched since `begin()` stay pinned until the next batch.
+/// Keep only the page and origin needed to draw each glyph.
+#[derive(Clone, Copy)]
+struct Pinned {
+    batch: u64,
+    page: u16,
+    origin: PixelOffset,
+}
+
+impl Pinned {
+    fn new(batch: u64, slot: AtlasSlot) -> Self {
+        Self {
+            batch,
+            page: slot.page,
+            origin: slot.rect.origin,
+        }
+    }
+}
+
 pub(crate) struct Glyphs {
+    batch: u64,
     metrics: Option<CellMetrics>,
     page: u32,
     budget: Budget,
     max_page: u32,
     masks: Pages,
     colors: Pages,
-    measured: HashMap<GlyphKey, Option<(GlyphFormat, Extent)>>,
+    measured: HashMap<GlyphKey, Option<Measurement>, foldhash::fast::RandomState>,
 }
 
 struct Pages {
@@ -71,7 +98,8 @@ impl Glyphs {
             max_page,
             masks: Pages::new(device, GlyphFormat::Mask, page, budget.mask_pages),
             colors: Pages::new(device, GlyphFormat::Color, page, budget.color_pages),
-            measured: HashMap::new(),
+            measured: HashMap::default(),
+            batch: 0,
         }
     }
 
@@ -105,16 +133,13 @@ impl Glyphs {
 
     /// Starts a batch: glyphs of earlier ones may be evicted.
     pub(crate) fn begin(&mut self) {
+        self.batch += 1;
         self.masks.atlas.begin_frame();
         self.colors.atlas.begin_frame();
     }
 
     /// Which atlas holds a glyph and where its ink is relative to its cell. `None` for no ink.
-    pub(crate) fn measure(
-        &mut self,
-        fonts: &mut Fonts,
-        key: GlyphKey,
-    ) -> Option<(GlyphFormat, Extent)> {
+    pub(crate) fn measure(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Measurement> {
         if let Some(known) = self.measured.get(&key) {
             return *known;
         }
@@ -131,8 +156,12 @@ impl Glyphs {
             };
             // Stored now so that drawing does not rasterize it again. When there is no room,
             // drawing makes some.
-            let _ = self.pages(image.format).atlas.insert(key, &image);
-            (image.format, extent)
+            let slot = self.pages(image.format).atlas.insert(key, &image).ok();
+            Measurement {
+                extent,
+                format: image.format,
+                pinned: slot.map(|slot| Pinned::new(self.batch, slot)),
+            }
         });
         self.measured.insert(key, measured);
         measured
@@ -143,28 +172,37 @@ impl Glyphs {
         &mut self,
         fonts: &mut Fonts,
         key: GlyphKey,
-        format: GlyphFormat,
+        mut measured: Measurement,
         at: PixelOffset,
     ) -> Result<Option<Sprite>, Full> {
-        let atlas = &mut self.pages(format).atlas;
-        let slot = if let Some(slot) = atlas.get(key) {
-            slot
+        let format = measured.format;
+        let location = if let Some(pinned) = measured.pinned.filter(|p| p.batch == self.batch) {
+            pinned
         } else {
-            let Some(image) = fonts.rasterize(key) else {
-                return Ok(None);
+            let atlas = &mut self.pages(format).atlas;
+            let slot = if let Some(slot) = atlas.get(key) {
+                slot
+            } else {
+                let Some(image) = fonts.rasterize(key) else {
+                    return Ok(None);
+                };
+                match atlas.insert(key, &image) {
+                    Ok(slot) => slot,
+                    Err(AtlasError::Full) => return Err(Full),
+                    Err(AtlasError::TooLarge | AtlasError::WrongFormat) => return Ok(None),
+                }
             };
-            match atlas.insert(key, &image) {
-                Ok(slot) => slot,
-                Err(AtlasError::Full) => return Err(Full),
-                Err(AtlasError::TooLarge | AtlasError::WrongFormat) => return Ok(None),
-            }
+            let pinned = Pinned::new(self.batch, slot);
+            measured.pinned = Some(pinned);
+            self.measured.insert(key, Some(measured));
+            pinned
         };
         Ok(Some(Sprite {
             format,
-            page: slot.page,
+            page: location.page,
             texel: PixelOffset {
-                x: slot.rect.origin.x.saturating_sub(at.x),
-                y: slot.rect.origin.y.saturating_sub(at.y),
+                x: location.origin.x.saturating_sub(at.x),
+                y: location.origin.y.saturating_sub(at.y),
             },
         }))
     }
