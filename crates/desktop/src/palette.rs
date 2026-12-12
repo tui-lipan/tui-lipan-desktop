@@ -116,6 +116,8 @@ impl Palette {
 
     pub(crate) fn resolve(&self, color: Color, fallback: [u8; 3], brighten: bool) -> [u8; 3] {
         let index = match color {
+            Color::Reset => return fallback,
+            Color::Rgb(r, g, b) => return [r, g, b],
             Color::Indexed(index) => Some(usize::from(index)),
             color => ANSI.iter().position(|&slot| slot == color),
         };

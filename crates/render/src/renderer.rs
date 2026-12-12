@@ -334,9 +334,11 @@ impl WindowTarget {
         gpu.begin_frame(scene.size, &scene.metrics);
         gpu.prepare_images(self.id, scene);
         let glyphs = &mut gpu.glyphs;
-        let region = self
-            .tracker
-            .advance(scene, &mut |glyph| glyphs.extent(fonts, glyph.placed.key));
+        let region = self.tracker.advance(scene, &mut |glyph| {
+            glyphs
+                .measure(fonts, glyph.placed.key)
+                .map(|(_, extent)| extent)
+        });
         if !region.is_empty() {
             paint::paint(
                 gpu,

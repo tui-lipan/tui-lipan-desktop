@@ -25,6 +25,8 @@ use crate::unicode;
 const CELL_CACHE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 /// Runs remembered per style.
 const RUN_CACHE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+/// Printable non-space ASCII characters per face style.
+const ASCII_COUNT: usize = (b'~' - b'!' + 1) as usize;
 
 /// Finds, shapes and rasterizes the glyphs of a cell grid.
 pub struct Fonts {
@@ -37,6 +39,7 @@ pub struct Fonts {
     rasterizer: Rasterizer,
     features: Vec<Feature>,
     choices: ByStyle<LruCache<Box<str>, Option<Choice>>>,
+    ascii: Box<[Option<Box<[Part]>>]>,
     cells: HashMap<CellClass, LruCache<Box<str>, Rc<[Part]>>>,
     runs: ByStyle<LruCache<Box<str>, Rc<[Part]>>>,
     buffer: UnicodeBuffer,
@@ -128,6 +131,7 @@ impl Fonts {
             rasterizer: Rasterizer::default(),
             features,
             choices: HashMap::new(),
+            ascii: vec![None; 4 * ASCII_COUNT].into_boxed_slice(),
             cells: HashMap::new(),
             runs: HashMap::new(),
             buffer: UnicodeBuffer::new(),
@@ -169,6 +173,7 @@ impl Fonts {
 
     fn clear_size_caches(&mut self) {
         self.epoch = next_epoch();
+        self.ascii.fill(None);
         self.cells.clear();
         self.runs.clear();
     }
@@ -187,8 +192,59 @@ impl Fonts {
     /// Cells that are next to each other may be passed together or apart. Passed together, they can
     /// form ligatures and joined scripts, and icons can see the blank after them.
     pub fn shape(&mut self, cells: &[ShapeCell<'_>], out: &mut Vec<PlacedGlyph>) {
+        let epoch = self.epoch;
         let mut start = 0;
         while let Some(cell) = cells.get(start) {
+            let place = |part: &Part| PlacedGlyph {
+                key: GlyphKey {
+                    epoch,
+                    source: part.source,
+                },
+                column: cell.column.saturating_add(part.cell),
+                offset: part.offset,
+            };
+            // These cells never join a script or borrow a neighboring cell. Keep all
+            // the parts produced by the configured font and its OpenType features.
+            if let [byte] = cell.grapheme.as_bytes()
+                && byte.is_ascii_graphic()
+                && cell.width == 1
+                && self.config.ligatures == Ligatures::Off
+            {
+                let index = cell.style as usize * ASCII_COUNT + usize::from(*byte - b'!');
+                let parts: &[Part] = if let Some(parts) = &self.ascii[index] {
+                    parts
+                } else {
+                    let class = CellClass {
+                        style: cell.style,
+                        width: 1,
+                        icon_width: 1,
+                    };
+                    let parts = self.shape_cell(cell.grapheme, class);
+                    self.ascii[index].insert(parts.into_boxed_slice())
+                };
+                out.extend(parts.iter().map(place));
+                start += 1;
+                continue;
+            }
+            // Keep blanks in the input for icon_width's lookahead.
+            if unicode::is_blank(cell.grapheme) {
+                start += 1;
+                continue;
+            }
+            if let Some(symbol) = unicode::single_char(cell.grapheme)
+                && sprite_supported(symbol)
+            {
+                out.push(place(&Part {
+                    source: GlyphSource::Sprite {
+                        symbol,
+                        width: cell.width.max(1),
+                    },
+                    cell: 0,
+                    offset: PixelOffset::default(),
+                }));
+                start += 1;
+                continue;
+            }
             let end = self.run_end(cells, start);
             let parts = if end - start > 1 {
                 self.run(&cells[start..end])
@@ -200,14 +256,7 @@ impl Fonts {
                 };
                 self.cell(cell.grapheme, class)
             };
-            out.extend(parts.iter().map(|part| PlacedGlyph {
-                key: GlyphKey {
-                    epoch: self.epoch,
-                    source: part.source,
-                },
-                column: cell.column.saturating_add(part.cell),
-                offset: part.offset,
-            }));
+            out.extend(parts.iter().map(place));
             start = end;
         }
     }
@@ -298,19 +347,6 @@ impl Fonts {
 
     /// The glyphs of a cell shaped on its own.
     fn cell(&mut self, grapheme: &str, class: CellClass) -> Rc<[Part]> {
-        if unicode::is_blank(grapheme) {
-            return Rc::new([]);
-        }
-        if let Some(symbol) = unicode::single_char(grapheme)
-            && sprite_supported(symbol)
-        {
-            let width = class.width.max(1);
-            return Rc::new([Part {
-                source: GlyphSource::Sprite { symbol, width },
-                cell: 0,
-                offset: PixelOffset::default(),
-            }]);
-        }
         if let Some(parts) = self
             .cells
             .get_mut(&class)

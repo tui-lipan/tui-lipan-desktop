@@ -109,10 +109,14 @@ impl Glyphs {
         self.colors.atlas.begin_frame();
     }
 
-    /// Where a glyph's ink is, relative to its cell. `None` when it has none.
-    pub(crate) fn extent(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Extent> {
+    /// Which atlas holds a glyph and where its ink is relative to its cell. `None` for no ink.
+    pub(crate) fn measure(
+        &mut self,
+        fonts: &mut Fonts,
+        key: GlyphKey,
+    ) -> Option<(GlyphFormat, Extent)> {
         if let Some(known) = self.measured.get(&key) {
-            return known.map(|(_, extent)| extent);
+            return *known;
         }
         if self.measured.len() >= MAX_MEASURED {
             self.measured.clear();
@@ -131,23 +135,17 @@ impl Glyphs {
             (image.format, extent)
         });
         self.measured.insert(key, measured);
-        measured.map(|(_, extent)| extent)
+        measured
     }
 
-    /// The stored image of a glyph whose image's top-left pixel goes to `at`. `None` when there is
-    /// nothing to draw.
+    /// Place a measured glyph at `at`. Its format survives atlas eviction, but its slot may move.
     pub(crate) fn sprite(
         &mut self,
         fonts: &mut Fonts,
         key: GlyphKey,
+        format: GlyphFormat,
         at: PixelOffset,
     ) -> Result<Option<Sprite>, Full> {
-        if self.extent(fonts, key).is_none() {
-            return Ok(None);
-        }
-        let Some((format, _)) = self.measured.get(&key).copied().flatten() else {
-            return Ok(None);
-        };
         let atlas = &mut self.pages(format).atlas;
         let slot = if let Some(slot) = atlas.get(key) {
             slot

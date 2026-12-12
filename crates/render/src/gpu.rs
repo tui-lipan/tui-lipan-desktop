@@ -301,6 +301,8 @@ pub(crate) struct Gpu {
     faults: SharedFaults,
     pipelines: Pipelines,
     frame: wgpu::Buffer,
+    frame_dimensions: Option<(PixelSize, u32)>,
+    pub(crate) batch: Batch,
     frame_bindings: wgpu::BindGroup,
     quads: wgpu::Buffer,
     image_quads: wgpu::Buffer,
@@ -452,6 +454,8 @@ impl Gpu {
             faults,
             pipelines,
             frame,
+            frame_dimensions: None,
+            batch: Batch::default(),
             frame_bindings,
             quads,
             image_quads,
@@ -520,18 +524,24 @@ impl Gpu {
         if self.glyphs.fit(&self.device, metrics) {
             self.bind();
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "texture sizes and cells are far below 2^24"
-        )]
-        let values = [
-            size.width as f32,
-            size.height as f32,
-            metrics.cell.width as f32,
-            0.0,
-        ];
-        let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_ne_bytes).collect();
-        self.queue.write_buffer(&self.frame, 0, &bytes);
+        // A shared GPU can alternate windows with different cell sizes.
+        let dimensions = (size, metrics.cell.width);
+        if self.frame_dimensions != Some(dimensions) {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "texture sizes and cells are far below 2^24"
+            )]
+            let values = [
+                size.width as f32,
+                size.height as f32,
+                metrics.cell.width as f32,
+                0.0,
+            ];
+            let bytes = values.map(f32::to_ne_bytes);
+            self.queue
+                .write_buffer(&self.frame, 0, bytes.as_flattened());
+            self.frame_dimensions = Some(dimensions);
+        }
         self.glyphs.begin();
     }
 
@@ -556,6 +566,9 @@ impl Gpu {
             (&mut self.quads, &batch.quads),
             (&mut self.image_quads, &batch.images),
         ] {
+            if bytes.is_empty() {
+                continue;
+            }
             let needed = bytes.len() as u64;
             if needed > buffer.size() {
                 *buffer = quad_buffer(&self.device, needed.next_power_of_two());

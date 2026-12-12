@@ -33,13 +33,14 @@ pub(crate) fn paint(
     let covers: Vec<Area> = (scene.surfaces.iter())
         .map(|surface| opaque_cover(surface, &scene.metrics, scene.background))
         .collect();
+    let batch = std::mem::take(&mut gpu.batch);
     let mut painter = Painter {
         gpu,
         buffers,
         target_id,
         fonts,
         scene,
-        batch: Batch::default(),
+        batch,
         pass: new_pass(Into::Target, false),
     };
     let translucent = scene.background.0[3] < u8::MAX;
@@ -70,6 +71,8 @@ pub(crate) fn paint(
         }
     }
     painter.flush();
+    // flush cleared the batch, leaving its allocations for the next paint.
+    painter.gpu.batch = painter.batch;
     if scene.surfaces.iter().all(|s| !needs_layer(s)) {
         buffers.drop_layer();
     }
@@ -474,7 +477,7 @@ impl<'a> Painter<'a> {
 
     fn glyph(&mut self, ink: &Ink<'_>, row: usize, glyph: &Glyph) {
         let key = glyph.placed.key;
-        let Some(extent) = self.gpu.glyphs.extent(self.fonts, key) else {
+        let Some((format, extent)) = self.gpu.glyphs.measure(self.fonts, key) else {
             return;
         };
         let area = layout::glyph(ink.surface, row, glyph, extent, &self.scene.metrics);
@@ -485,12 +488,12 @@ impl<'a> Painter<'a> {
             x: area.left,
             y: area.top,
         };
-        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, at);
+        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, format, at);
         if sprite.is_err() {
             // What is batched uses every stored glyph. Draw it, so they may be evicted.
             self.flush();
             self.gpu.glyphs.begin();
-            sprite = self.gpu.glyphs.sprite(self.fonts, key, at);
+            sprite = self.gpu.glyphs.sprite(self.fonts, key, format, at);
         }
         if let Ok(Some(sprite)) = sprite {
             let quad = Quad {

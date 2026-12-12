@@ -387,74 +387,68 @@ impl FrameScene {
         let (backdrop, corner_radius, shadow) = self.convert_surface_chrome(host);
         let backdrop_text = host.backdrop_channels == HostBackdropChannels::All;
 
-        if let (Some((mut prev_surface, mut prev_links)), HostDamage::Rows(damaged)) =
-            (previous, host.damage)
-            && prev_surface.columns == columns
-            && prev_surface.rows.len() == usize::from(height)
-            && prev_links.len() == usize::from(height)
-        {
-            let mut dirty_rows = Vec::with_capacity(damaged.len());
-            for row_damage in damaged {
-                if row_damage.row < height {
-                    debug_assert!(
-                        dirty_rows.last().is_none_or(|&prev| row_damage.row > prev),
-                        "Damage::Rows must be strictly ordered top-down without duplicates"
-                    );
-                    if dirty_rows.last().is_none_or(|&prev| row_damage.row > prev) {
-                        dirty_rows.push(row_damage.row);
-                    }
-                }
-            }
-            for &y in &dirty_rows {
-                let (row, links) = convert_row(
-                    host.cells.row(y),
-                    &self.palette,
-                    frame_bg,
-                    background_alpha,
-                    self.background_opacity_cells,
-                    allow_transparency,
-                    fonts,
-                );
-                self.last_converted_rows += 1;
-                self.last_converted_cells += usize::from(columns);
-                prev_surface.rows[usize::from(y)] = row;
-                prev_links[usize::from(y)] = links;
-            }
-            prev_surface.origin = origin;
-            prev_surface.clip = clip;
-            prev_surface.opacity = opacity;
-            prev_surface.backdrop = backdrop;
-            prev_surface.backdrop_text = backdrop_text;
-            prev_surface.corner_radius = corner_radius;
-            prev_surface.shadow = shadow;
-            prev_surface.shadow_clip = shadow_clip;
-            prev_surface.chrome_box = chrome_box;
-            // Kept unless the frame says they changed.
-            prev_surface.damage = if dirty_rows.is_empty() {
-                RenderDamage::None
-            } else {
-                RenderDamage::Rows(dirty_rows)
-            };
-            return (prev_surface, prev_links);
-        }
+        let count = usize::from(height);
+        let mut converter = RowConverter {
+            palette: &self.palette,
+            frame_bg,
+            background_alpha,
+            background_opacity_cells: self.background_opacity_cells,
+            allow_transparency,
+            fonts,
+            run: ShapeRun::default(),
+            placed: Vec::new(),
+            strikethrough: Vec::new(),
+        };
 
-        let mut rows = Vec::with_capacity(usize::from(height));
-        let mut links = Vec::with_capacity(usize::from(height));
-        for y in 0..height {
-            let (row, row_links) = convert_row(
-                host.cells.row(y),
-                &self.palette,
-                frame_bg,
-                background_alpha,
-                self.background_opacity_cells,
-                allow_transparency,
-                fonts,
-            );
+        // A full repaint changes what to read, but the row allocations are
+        // still useful when the geometry is unchanged.
+        let (mut rows, mut links, images, damage) = match previous {
+            Some((surface, links))
+                if surface.columns == columns
+                    && surface.rows.len() == count
+                    && links.len() == count =>
+            {
+                (surface.rows, links, surface.images, host.damage)
+            }
+            _ => (
+                vec![Row::default(); count],
+                vec![Vec::new(); count],
+                Vec::new(),
+                HostDamage::Full,
+            ),
+        };
+        let mut convert = |y: u16| {
+            let index = usize::from(y);
+            converter.convert(host.cells.row(y), &mut rows[index], &mut links[index]);
             self.last_converted_rows += 1;
             self.last_converted_cells += usize::from(columns);
-            rows.push(row);
-            links.push(row_links);
-        }
+        };
+        let damage = match damage {
+            HostDamage::Full => {
+                for y in 0..height {
+                    convert(y);
+                }
+                RenderDamage::Full
+            }
+            HostDamage::Rows(damaged) => {
+                let mut dirty = Vec::with_capacity(damaged.len());
+                for change in damaged {
+                    debug_assert!(
+                        dirty.last().is_none_or(|&prev| change.row > prev),
+                        "Damage::Rows must be strictly ordered top-down without duplicates"
+                    );
+                    if change.row < height && dirty.last().is_none_or(|&prev| change.row > prev) {
+                        convert(change.row);
+                        dirty.push(change.row);
+                    }
+                }
+                if dirty.is_empty() {
+                    RenderDamage::None
+                } else {
+                    RenderDamage::Rows(dirty)
+                }
+            }
+        };
 
         let surface = RenderSurface {
             id,
@@ -469,8 +463,8 @@ impl FrameScene {
             chrome_box,
             columns,
             rows,
-            images: Vec::new(),
-            damage: RenderDamage::Full,
+            images,
+            damage,
         };
         (surface, links)
     }
@@ -487,20 +481,13 @@ impl FrameScene {
         }
         let render_surface = *self.surface_ids.get(&cursor.surface)?;
 
-        let mut col = 0u16;
-        let mut target = None;
-        for cell in host_surface.cells.row(cursor.row) {
-            if !cell.is_continuation() {
-                let width = cell.width().max(1);
-                let end = col.saturating_add(width);
-                if (col..end).contains(&cursor.column) {
-                    target = Some((col..end, cell));
-                    break;
-                }
-            }
-            col = col.saturating_add(1);
+        let mut col = cursor.column;
+        let mut cell = host_surface.cells.cell(col, cursor.row)?;
+        while cell.is_continuation() {
+            col = col.checked_sub(1)?;
+            cell = host_surface.cells.cell(col, cursor.row)?;
         }
-        let (columns, cell) = target?;
+        let columns = col..col.saturating_add(cell.width().max(1));
         let colors = self.palette.cell_ref(cell, frame_bg);
         let [r, g, b, _] = colors.fg;
         let shape = match cursor.shape {
@@ -747,91 +734,108 @@ fn pixel_rect(rect: HostPixelRect) -> PixelRect {
     }
 }
 
-fn convert_row(
-    cells: CellRow<'_>,
-    palette: &Palette,
+/// Shape input borrows the frame. Reuse the scratch vectors across its rows.
+struct RowConverter<'a, 'frame> {
+    palette: &'a Palette,
     frame_bg: [u8; 3],
     background_alpha: u8,
     background_opacity_cells: bool,
     allow_transparency: bool,
-    fonts: &mut Fonts,
-) -> (Row, Vec<HyperlinkRun>) {
-    let mut row = Row::default();
-    let mut hyperlinks = Vec::new();
-    let mut run = ShapeRun::default();
-    let mut placed = Vec::new();
-    let mut strikethrough = Vec::new();
+    fonts: &'a mut Fonts,
+    run: ShapeRun<'frame>,
+    placed: Vec<tui_lipan_desktop_text::PlacedGlyph>,
+    strikethrough: Vec<Decoration>,
+}
 
-    let mut column = 0u16;
-    for cell in cells {
-        let current_col = column;
-        column = column.saturating_add(1);
-        if cell.is_continuation() {
-            continue;
-        }
-        if allow_transparency && cell.is_transparent() {
-            run.flush(fonts, &mut placed, &mut row);
-            run.style = None;
-            continue;
-        }
-        let width_u16 = cell.width().max(1);
-        let width = u8::try_from(width_u16).unwrap_or(u8::MAX);
-        let columns = current_col..current_col.saturating_add(width_u16);
-        let mods = cell.modifiers();
-        let colors = palette.cell_ref(cell, frame_bg);
-        let bg = if background_alpha < u8::MAX
-            && !mods.reverse
-            && (background_opacity_cells || colors.bg[..3] == frame_bg)
-        {
-            let [r, g, b, _] = colors.bg;
-            Rgba(with_alpha([r, g, b], background_alpha))
-        } else {
-            Rgba(colors.bg)
-        };
-
-        add_background(&mut row, columns.clone(), bg);
-        if let Some(link) = cell.hyperlink() {
-            add_hyperlink(&mut hyperlinks, columns.clone(), link);
-        }
-
-        if mods.hidden {
-            run.flush(fonts, &mut placed, &mut row);
-            run.style = None;
-            continue;
-        }
-
-        let style = face_style(mods);
-        let fg = Rgba(colors.fg);
-        if let Some(underline) = mods.underline {
-            add_decoration(
-                &mut row.decorations,
-                columns.clone(),
-                underline_kind(underline),
-                Rgba(colors.underline),
+impl<'frame> RowConverter<'_, 'frame> {
+    fn convert(
+        &mut self,
+        cells: CellRow<'frame>,
+        row: &mut Row,
+        hyperlinks: &mut Vec<HyperlinkRun>,
+    ) {
+        row.backgrounds.clear();
+        row.glyphs.clear();
+        row.decorations.clear();
+        hyperlinks.clear();
+        let run = &mut self.run;
+        run.style = None;
+        let mut column = 0u16;
+        for cell in cells {
+            let current_col = column;
+            column = column.saturating_add(1);
+            if cell.is_continuation() {
+                continue;
+            }
+            if self.allow_transparency && cell.is_transparent() {
+                run.flush(self.fonts, &mut self.placed, row);
+                run.style = None;
+                continue;
+            }
+            let width_u16 = cell.width().max(1);
+            let width = u8::try_from(width_u16).unwrap_or(u8::MAX);
+            let columns = current_col..current_col.saturating_add(width_u16);
+            let mods = cell.modifiers();
+            let colors = self.palette.resolve_cell(
+                cell.fg(),
+                cell.bg(),
+                cell.underline_color(),
+                mods,
+                self.frame_bg,
             );
+            let bg = if self.background_alpha < u8::MAX
+                && !mods.reverse
+                && (self.background_opacity_cells || colors.bg[..3] == self.frame_bg)
+            {
+                let [r, g, b, _] = colors.bg;
+                Rgba(with_alpha([r, g, b], self.background_alpha))
+            } else {
+                Rgba(colors.bg)
+            };
+
+            add_background(row, columns.clone(), bg);
+            if let Some(link) = cell.hyperlink() {
+                add_hyperlink(hyperlinks, columns.clone(), link);
+            }
+
+            if mods.hidden {
+                run.flush(self.fonts, &mut self.placed, row);
+                run.style = None;
+                continue;
+            }
+
+            let style = face_style(mods);
+            let fg = Rgba(colors.fg);
+            if let Some(underline) = mods.underline {
+                add_decoration(
+                    &mut row.decorations,
+                    columns.clone(),
+                    underline_kind(underline),
+                    Rgba(colors.underline),
+                );
+            }
+            if mods.strikethrough {
+                add_decoration(
+                    &mut self.strikethrough,
+                    columns,
+                    DecorationKind::Strikethrough,
+                    fg,
+                );
+            }
+            if run.style != Some((style, fg)) {
+                run.flush(self.fonts, &mut self.placed, row);
+                run.style = Some((style, fg));
+            }
+            run.cells.push(ShapeCell {
+                column: current_col,
+                width,
+                grapheme: cell.symbol(),
+                style,
+            });
         }
-        if mods.strikethrough {
-            add_decoration(
-                &mut strikethrough,
-                columns,
-                DecorationKind::Strikethrough,
-                fg,
-            );
-        }
-        if run.style != Some((style, fg)) {
-            run.flush(fonts, &mut placed, &mut row);
-            run.style = Some((style, fg));
-        }
-        run.cells.push(ShapeCell {
-            column: current_col,
-            width,
-            grapheme: cell.symbol(),
-            style,
-        });
+        run.flush(self.fonts, &mut self.placed, row);
+        row.decorations.append(&mut self.strikethrough);
     }
-    run.flush(fonts, &mut placed, &mut row);
-    row.decorations.extend(strikethrough);
-    (row, hyperlinks)
 }
 
 const fn face_style(mods: CellModifiers) -> FaceStyle {
