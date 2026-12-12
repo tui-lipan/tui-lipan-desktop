@@ -1,19 +1,19 @@
 //! Wayland drag and drop: `wl_data_device` on winit's connection, through a queue of our own.
 //!
 //! Winit 0.30 binds no data device on Wayland, so this one is the client's only one and the
-//! compositor sends it every drag that crosses our surfaces. Winit reads the socket; this queue
-//! is drained after each loop iteration.
+//! compositor sends it every drag that crosses our surfaces. A reader shares the socket
+//! with winit and wakes the loop to drain our queue.
 
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 
 use tui_lipan::dnd::{DndError, DropOperation, DropOperations, ErrorCode};
 use tui_lipan::host::HostWindowId;
@@ -307,7 +307,7 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let _ = rustix::io::write(&*self.stop, &1_u64.to_ne_bytes());
+        let _ = rustix::io::retry_on_intr(|| rustix::io::write(&*self.stop, &1_u64.to_ne_bytes()));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -316,48 +316,28 @@ impl Drop for Reader {
 
 /// Read the socket until `stop` is signalled or the connection breaks.
 fn read(connection: &Connection, waker: &Waker, stop: &OwnedFd) {
-    // Bounded, so that a reader waiting on us is never held for long.
-    const HOLD: Timespec = Timespec {
-        tv_sec: 0,
-        tv_nsec: 100_000_000,
-    };
-    const BACKOFF: Timespec = Timespec {
-        tv_sec: 0,
-        tv_nsec: 2_000_000,
-    };
-    // Whether `stop` was signalled while waiting up to `timeout` for `fd`, and whether `fd` is
-    // readable.
-    let wait = |fd: Option<BorrowedFd<'_>>, timeout: &Timespec| {
-        let mut fds = vec![PollFd::new(stop, PollFlags::IN)];
-        if let Some(fd) = &fd {
-            fds.push(PollFd::new(fd, PollFlags::IN));
-        }
-        if poll(&mut fds, Some(timeout)).is_err() {
-            return (false, false);
-        }
-        let stopped = !fds[0].revents().is_empty();
-        let ready = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
-        (stopped, ready)
-    };
     loop {
+        // Prepare before waiting. Otherwise winit could read a drag event
+        // into our queue just before we go to sleep on the empty socket.
         let Some(guard) = connection.prepare_read() else {
-            // Events already wait in our queue: hand them to the loop.
             if connection.backend().dispatch_inner_queue().is_err() {
                 return;
             }
             let _ = waker.wake();
-            if wait(None, &BACKOFF).0 {
-                return;
-            }
             continue;
         };
-        let (stopped, ready) = wait(Some(guard.connection_fd()), &HOLD);
-        if stopped {
-            // Dropping the guard cancels the read.
-            return;
-        }
-        if !ready {
-            continue;
+        // All prepared readers must read or cancel before libwayland drains
+        // the socket. The stop fd cancels our guard even on an idle display.
+        let socket = guard.connection_fd();
+        let mut fds = [
+            PollFd::new(stop, PollFlags::IN),
+            PollFd::new(&socket, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return,
+            Ok(_) if !fds[0].revents().is_empty() => return,
+            Ok(_) => {}
         }
         match guard.read() {
             Ok(0) => {}

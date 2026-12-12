@@ -1659,7 +1659,7 @@ def render_report(
             "",
             "Workload: `gate_b_bench --mode idle`, settled 2.5 s before sampling. Wakeups sum voluntary + nonvoluntary context switches across all threads in the entire process tree.",
             "",
-            "| Target | Idle commits (spread) | Wakeups / 30s (spread) | CPU time / 30s (spread) | CPU % (spread) |",
+            f"| Target | Idle commits (spread) | Wakeups / {args.idle_seconds:g}s (spread) | CPU time / {args.idle_seconds:g}s (spread) | CPU % (spread) |",
             "| --- | --- | --- | --- | --- |",
         ])
         for label, key in (("Desktop", "desktop"), ("Ghostty + app", "ghostty")):

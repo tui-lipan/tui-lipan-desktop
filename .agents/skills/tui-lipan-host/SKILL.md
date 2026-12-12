@@ -70,6 +70,14 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
 - On macOS, `DesktopOptions::with_open_documents` receives local paths from the window
   crate's AppKit adapter after the initial mount. Keep the winit application delegate in place.
 
+## Checking idle work
+
+Use `scripts/gate-b --metrics idle --runs 1 --idle-seconds 5` for a short isolated check.
+If commits stay at zero but switches increase, compare the context switch counters in
+`/proc/<pid>/task/<tid>/status` for the benchmark process. The Wayland drag reader in
+`crates/window/src/dnd/wayland.rs` waits on the display and a shutdown eventfd.
+Keep it asleep between events.
+
 ## TestBackend as a temporary host
 
 Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`, `send_paste`,
