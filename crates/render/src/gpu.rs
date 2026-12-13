@@ -674,7 +674,7 @@ impl Gpu {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_glyph_budget(&mut self, budget: Budget) {
         self.glyphs = Glyphs::new(&self.device, budget);
         self.bind();
