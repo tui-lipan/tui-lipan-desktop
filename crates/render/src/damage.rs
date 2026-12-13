@@ -81,8 +81,8 @@ pub(crate) struct ShownSurface {
     /// pure `origin`/`clip`/`opacity`/`backdrop` changes translate in O(rows) without re-measuring
     /// every glyph.
     local_rows: Vec<Area>,
-    /// Cached [`layout::covers_glyphs`] per row, updated only when that row's cells change.
-    covers_glyphs: Vec<bool>,
+    /// Cached [`layout::covers_glyphs`] per row, computed only for rows above another surface.
+    covers_glyphs: Vec<Option<bool>>,
     images: Vec<ShownImage>,
     /// Window-clipped drop-shadow bounds drawn behind this surface (empty when unshadowed).
     shadow_area: Area,
@@ -97,28 +97,26 @@ struct ShownImage {
 }
 
 impl ShownImage {
-    fn all(surface: &Surface, bounds: Area, revisions: &HashMap<ImageId, u64>) -> Vec<ShownImage> {
-        let origin = layout::origin(surface);
-        (surface.images.iter())
-            .map(|placement| {
-                let dest = layout::shifted(placement.dest, origin);
-                let areas = (placement.visible.iter())
-                    .map(|visible| layout::shifted(*visible, origin).intersect(dest))
-                    .map(|area| area.intersect(bounds))
-                    .filter(|area| !area.is_empty())
-                    .collect();
-                ShownImage {
-                    placement: placement.clone(),
-                    revision: revisions.get(&placement.image).copied(),
-                    areas,
-                }
+    fn new(
+        placement: &ImagePlacement,
+        revision: Option<u64>,
+        origin: PixelOffset,
+        bounds: Area,
+    ) -> Self {
+        let dest = layout::shifted(placement.dest, origin);
+        let areas = (placement.visible.iter())
+            .map(|visible| {
+                layout::shifted(*visible, origin)
+                    .intersect(dest)
+                    .intersect(bounds)
             })
-            .collect()
-    }
-
-    /// Whether it is drawn as `other` is.
-    fn same(&self, other: &Self) -> bool {
-        self.placement == other.placement && self.revision == other.revision
+            .filter(|area| !area.is_empty())
+            .collect();
+        Self {
+            placement: placement.clone(),
+            revision,
+            areas,
+        }
     }
 }
 
@@ -201,22 +199,35 @@ impl Tracker {
             .map(|image| (image.id, image.revision))
             .collect();
         let mut region = Region::default();
-        let mut surfaces = Vec::with_capacity(scene.surfaces.len());
-        for surface in &scene.surfaces {
-            let old = old_surfaces
+        let seen = Seen {
+            window,
+            metrics: &scene.metrics,
+            revisions: &revisions,
+        };
+        let mut surfaces = if old_surfaces.len() == scene.surfaces.len()
+            && old_surfaces
                 .iter()
-                .position(|old| old.id == surface.id)
-                .map(|index| old_surfaces.swap_remove(index));
-            let seen = Seen {
-                window,
-                metrics: &scene.metrics,
-                revisions: &revisions,
-            };
-            surfaces.push(seen.surface(&mut region, surface, old, extent));
-        }
-        for area in old_surfaces.into_iter().flat_map(ShownSurface::areas) {
-            region.add(area);
-        }
+                .zip(&scene.surfaces)
+                .all(|(old, surface)| old.id == surface.id && old.geometry == Geometry::of(surface))
+        {
+            for (old, surface) in old_surfaces.iter_mut().zip(&scene.surfaces) {
+                seen.update_same_geometry(&mut region, surface, old, extent);
+            }
+            old_surfaces
+        } else {
+            let mut surfaces = Vec::with_capacity(scene.surfaces.len());
+            for surface in &scene.surfaces {
+                let old = old_surfaces
+                    .iter()
+                    .position(|old| old.id == surface.id)
+                    .map(|index| old_surfaces.swap_remove(index));
+                surfaces.push(seen.surface(&mut region, surface, old, extent));
+            }
+            for area in old_surfaces.into_iter().flat_map(ShownSurface::areas) {
+                region.add(area);
+            }
+            surfaces
+        };
 
         let cursor = scene.cursor.clone().and_then(|cursor| {
             let surface = scene.surfaces.iter().find(|s| s.id == cursor.surface)?;
@@ -239,7 +250,7 @@ impl Tracker {
             region = Region::default();
             region.add(window);
         } else {
-            add_text_over_changes(&mut region, scene, &surfaces);
+            add_text_over_changes(&mut region, scene, &mut surfaces);
         }
         self.shown = Some(Shown {
             size: scene.size,
@@ -254,11 +265,20 @@ impl Tracker {
 
 /// Text on a cell without an opaque background is blended for whatever background is below (see
 /// [`crate::blend`]), so it changes with it, including the ink outside the changed cells.
-fn add_text_over_changes(region: &mut Region, scene: &Scene, surfaces: &[ShownSurface]) {
+fn add_text_over_changes(region: &mut Region, scene: &Scene, surfaces: &mut [ShownSurface]) {
+    if region.is_empty() {
+        return;
+    }
     let mut affected = Vec::new();
     for (surface, shown) in scene.surfaces.iter().zip(surfaces).skip(1) {
-        for (index, (&ink, &covered)) in shown.rows.iter().zip(&shown.covers_glyphs).enumerate() {
-            if covered {
+        for (index, ((&ink, covered), row)) in shown
+            .rows
+            .iter()
+            .zip(&mut shown.covers_glyphs)
+            .zip(&surface.rows)
+            .enumerate()
+        {
+            if *covered.get_or_insert_with(|| layout::covers_glyphs(row)) {
                 continue;
             }
             let cells = layout::cells(surface, index, &(0..surface.columns), &scene.metrics);
@@ -290,22 +310,24 @@ impl Seen<'_> {
     ) -> ShownSurface {
         let geometry = Geometry::of(surface);
         let bounds = self.window.intersect(geometry.clip);
-        let images = ShownImage::all(surface, bounds, self.revisions);
+        let old = match old {
+            Some(mut old) if old.geometry == geometry => {
+                self.update_same_geometry(region, surface, &mut old, extent);
+                return old;
+            }
+            old => old,
+        };
+        let images: Vec<_> = surface
+            .images
+            .iter()
+            .map(|p| ShownImage::new(p, self.revision(p), geometry.origin, bounds))
+            .collect();
         let shadow_area = layout::shadow(surface, self.metrics, self.window)
             .map_or(Area::default(), |shadow| shadow.area);
         let mut measure_local =
             |index: usize, row: &Row| layout::row_area_local(index, row, self.metrics, extent);
         let clip_local = |local: Area| local.translate(geometry.origin).intersect(bounds);
         let (rows, local_rows, covers_glyphs) = match old {
-            Some(old) if old.geometry == geometry => self.update_same_geometry(
-                region,
-                surface,
-                old,
-                &images,
-                geometry.origin,
-                bounds,
-                extent,
-            ),
             Some(old)
                 if old.geometry.columns == geometry.columns
                     && old.geometry.rows == geometry.rows
@@ -322,7 +344,7 @@ impl Seen<'_> {
                             surface.rows.get(index),
                         ) {
                             *local = measure_local(index, row);
-                            *covered = layout::covers_glyphs(row);
+                            *covered = None;
                         }
                     }
                 }
@@ -342,12 +364,11 @@ impl Seen<'_> {
             old => {
                 let mut local_rows = Vec::with_capacity(surface.rows.len());
                 let mut rows = Vec::with_capacity(surface.rows.len());
-                let mut covers_glyphs = Vec::with_capacity(surface.rows.len());
+                let covers_glyphs = vec![None; surface.rows.len()];
                 for (index, row) in surface.rows.iter().enumerate() {
                     let local = measure_local(index, row);
                     rows.push(clip_local(local));
                     local_rows.push(local);
-                    covers_glyphs.push(layout::covers_glyphs(row));
                 }
                 let gone = old.into_iter().flat_map(ShownSurface::areas);
                 let shown = images.iter().flat_map(|image| image.areas.iter().copied());
@@ -369,23 +390,74 @@ impl Seen<'_> {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal damage-update helper")]
+    fn revision(&self, placement: &ImagePlacement) -> Option<u64> {
+        self.revisions.get(&placement.image).copied()
+    }
+
+    /// Placements blend in order, and the same placement may be drawn more than once.
+    /// Keep the common prefix and suffix so insertions do not redraw a stationary stack.
+    fn update_images(
+        &self,
+        region: &mut Region,
+        old: &mut Vec<ShownImage>,
+        new: &[ImagePlacement],
+        origin: PixelOffset,
+        bounds: Area,
+    ) {
+        let mut damage = |image: &ShownImage| {
+            for &area in &image.areas {
+                region.add(area);
+            }
+        };
+        if old.len() == new.len() {
+            for (shown, p) in old.iter_mut().zip(new) {
+                let revision = self.revision(p);
+                if shown.placement != *p || shown.revision != revision {
+                    damage(shown);
+                    *shown = ShownImage::new(p, revision, origin, bounds);
+                    damage(shown);
+                }
+            }
+            return;
+        }
+        let same = |(shown, p): &(&ShownImage, &ImagePlacement)| {
+            shown.placement == **p && shown.revision == self.revision(p)
+        };
+        let start = old.iter().zip(new).take_while(same).count();
+        let kept = old[start..]
+            .iter()
+            .rev()
+            .zip(new[start..].iter().rev())
+            .take_while(same)
+            .count();
+        let end = old.len() - kept;
+        for image in &old[start..end] {
+            damage(image);
+        }
+        let changed = new[start..new.len() - kept].iter().map(|p| {
+            let image = ShownImage::new(p, self.revision(p), origin, bounds);
+            damage(&image);
+            image
+        });
+        old.splice(start..end, changed);
+    }
+
     fn update_same_geometry(
         &self,
         region: &mut Region,
         surface: &Surface,
-        old: ShownSurface,
-        images: &[ShownImage],
-        origin: PixelOffset,
-        bounds: Area,
+        old: &mut ShownSurface,
         extent: &mut dyn FnMut(&Glyph) -> Option<Extent>,
-    ) -> (Vec<Area>, Vec<Area>, Vec<bool>) {
-        for area in changed(&old.images, images).chain(changed(images, &old.images)) {
-            region.add(area);
-        }
-        let mut rows = old.rows;
-        let mut local_rows = old.local_rows;
-        let mut covers_glyphs = old.covers_glyphs;
+    ) {
+        let origin = old.geometry.origin;
+        let bounds = self.window.intersect(old.geometry.clip);
+        self.update_images(region, &mut old.images, &surface.images, origin, bounds);
+        let ShownSurface {
+            rows,
+            local_rows,
+            covers_glyphs,
+            ..
+        } = old;
         let mut redraw = |index: usize| {
             if let (Some(area), Some(local), Some(covered), Some(row)) = (
                 rows.get_mut(index),
@@ -395,7 +467,7 @@ impl Seen<'_> {
             ) {
                 region.add(*area);
                 *local = layout::row_area_local(index, row, self.metrics, extent);
-                *covered = layout::covers_glyphs(row);
+                *covered = None;
                 *area = local.translate(origin).intersect(bounds);
                 region.add(*area);
             }
@@ -413,15 +485,7 @@ impl Seen<'_> {
                 }
             }
         }
-        (rows, local_rows, covers_glyphs)
     }
-}
-
-/// Where the images of `from` that `to` does not draw alike show.
-fn changed<'a>(from: &'a [ShownImage], to: &'a [ShownImage]) -> impl Iterator<Item = Area> + 'a {
-    (from.iter())
-        .filter(|image| !to.iter().any(|kept| kept.same(image)))
-        .flat_map(|image| image.areas.iter().copied())
 }
 
 impl ShownSurface {
@@ -436,6 +500,9 @@ impl ShownSurface {
 }
 
 fn same_stacking(old: &[ShownSurface], new: &[Surface]) -> bool {
+    if old.iter().map(|s| s.id).eq(new.iter().map(|s| s.id)) {
+        return true;
+    }
     let kept = |id: &SurfaceId| new.iter().any(|surface| surface.id == *id);
     let known = |id: &SurfaceId| old.iter().any(|surface| surface.id == *id);
     old.iter()

@@ -72,7 +72,6 @@ impl Pinned {
 
 pub(crate) struct Glyphs {
     batch: u64,
-    metrics: Option<CellMetrics>,
     page: u32,
     budget: Budget,
     max_page: u32,
@@ -92,7 +91,6 @@ impl Glyphs {
         let max_page = device.limits().max_texture_dimension_2d;
         let page = budget.min_page.min(max_page);
         Self {
-            metrics: None,
             page,
             budget,
             max_page,
@@ -119,11 +117,10 @@ impl Glyphs {
             .checked_next_power_of_two()
             .unwrap_or(u32::MAX)
             .clamp(self.budget.min_page.min(self.max_page), self.max_page);
-        if self.metrics.is_some() && needed <= self.page {
+        if needed <= self.page {
             return false;
         }
         let budget = self.budget;
-        self.metrics = Some(*metrics);
         self.page = needed;
         self.masks = Pages::new(device, GlyphFormat::Mask, needed, budget.mask_pages);
         self.colors = Pages::new(device, GlyphFormat::Color, needed, budget.color_pages);
@@ -139,10 +136,15 @@ impl Glyphs {
     }
 
     /// Which atlas holds a glyph and where its ink is relative to its cell. `None` for no ink.
+    #[inline]
     pub(crate) fn measure(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Measurement> {
         if let Some(known) = self.measured.get(&key) {
             return *known;
         }
+        self.measure_uncached(fonts, key)
+    }
+
+    fn measure_uncached(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Measurement> {
         if self.measured.len() >= MAX_MEASURED {
             self.measured.clear();
         }
@@ -168,33 +170,21 @@ impl Glyphs {
     }
 
     /// Place a measured glyph at `at`. Its format survives atlas eviction, but its slot may move.
+    #[inline]
     pub(crate) fn sprite(
         &mut self,
         fonts: &mut Fonts,
         key: GlyphKey,
-        mut measured: Measurement,
+        measured: Measurement,
         at: PixelOffset,
     ) -> Result<Option<Sprite>, Full> {
         let format = measured.format;
         let location = if let Some(pinned) = measured.pinned.filter(|p| p.batch == self.batch) {
             pinned
         } else {
-            let atlas = &mut self.pages(format).atlas;
-            let slot = if let Some(slot) = atlas.get(key) {
-                slot
-            } else {
-                let Some(image) = fonts.rasterize(key) else {
-                    return Ok(None);
-                };
-                match atlas.insert(key, &image) {
-                    Ok(slot) => slot,
-                    Err(AtlasError::Full) => return Err(Full),
-                    Err(AtlasError::TooLarge | AtlasError::WrongFormat) => return Ok(None),
-                }
+            let Some(pinned) = self.pin(fonts, key, measured)? else {
+                return Ok(None);
             };
-            let pinned = Pinned::new(self.batch, slot);
-            measured.pinned = Some(pinned);
-            self.measured.insert(key, Some(measured));
             pinned
         };
         Ok(Some(Sprite {
@@ -205,6 +195,33 @@ impl Glyphs {
                 y: location.origin.y.saturating_sub(at.y),
             },
         }))
+    }
+
+    /// Look up the slot only on the first use of a glyph in this batch.
+    fn pin(
+        &mut self,
+        fonts: &mut Fonts,
+        key: GlyphKey,
+        mut measured: Measurement,
+    ) -> Result<Option<Pinned>, Full> {
+        let format = measured.format;
+        let atlas = &mut self.pages(format).atlas;
+        let slot = if let Some(slot) = atlas.get(key) {
+            slot
+        } else {
+            let Some(image) = fonts.rasterize(key) else {
+                return Ok(None);
+            };
+            match atlas.insert(key, &image) {
+                Ok(slot) => slot,
+                Err(AtlasError::Full) => return Err(Full),
+                Err(AtlasError::TooLarge | AtlasError::WrongFormat) => return Ok(None),
+            }
+        };
+        let pinned = Pinned::new(self.batch, slot);
+        measured.pinned = Some(pinned);
+        self.measured.insert(key, Some(measured));
+        Ok(Some(pinned))
     }
 
     /// Brings the textures up to date. Returns whether one was replaced.

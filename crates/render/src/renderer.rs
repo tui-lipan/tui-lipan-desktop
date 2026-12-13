@@ -482,7 +482,7 @@ mod tests {
     use super::support::{Line, add, add_image, draw, fonts, picture, rect, renderer, rgb, scene};
     use crate::{
         AdapterChoice, GpuContext, Outcome,
-        glyphs::{Budget, Glyphs},
+        glyphs::Budget,
         scene::{Damage, ImageId, ImagePlacement, ImagePlane},
         textures::{self, Textures},
     };
@@ -538,7 +538,7 @@ mod tests {
             mask_pages: 1,
             color_pages: 1,
         };
-        gpu.glyphs = Glyphs::new(&gpu.device, budget);
+        gpu.set_glyph_budget(budget);
         assert!(draw(&mut tight, &mut fonts, &scene) == expected);
     }
 

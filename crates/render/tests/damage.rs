@@ -130,6 +130,19 @@ const STEPS: &[Step] = &[
     ("an image goes", |scene, _| {
         scene.surfaces[0].images.clear();
     }),
+    ("overlapping images on the same plane", |scene, _| {
+        let images = &mut scene.surfaces[0].images;
+        for id in [1, 2] {
+            images.push(placement(id, rect(10, 5, 30, 50), ImagePlane::AboveText));
+        }
+    }),
+    ("overlapping images swap", |scene, _| {
+        scene.surfaces[0].images.swap(0, 1);
+    }),
+    ("a translucent image repeats", |scene, _| {
+        let images = &mut scene.surfaces[0].images;
+        images.push(images[1].clone());
+    }),
     ("a surface moves by a fraction", |scene, _| {
         scene.surfaces[1].origin.x += 7.7;
         scene.surfaces[1].origin.y += 3.2;

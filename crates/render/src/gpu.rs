@@ -674,6 +674,12 @@ impl Gpu {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_glyph_budget(&mut self, budget: Budget) {
+        self.glyphs = Glyphs::new(&self.device, budget);
+        self.bind();
+    }
+
     fn bind(&mut self) {
         self.frame_bindings = (self.pipelines).bind_frame(&self.device, &self.frame, &self.glyphs);
     }

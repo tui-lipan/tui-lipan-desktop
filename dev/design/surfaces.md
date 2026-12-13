@@ -225,7 +225,7 @@ overlays) while motion is in flight:
 
 - **Skip cell repaint on pure motion frames (`tui-lipan`)**: `DirtyLevel::SurfaceMotionOnly` and
   `Screen::draw_surface_motion` update existing split surfaces' `origin`, `clip`, `opacity`, and
-  `backdrop` directly on `Presentation` without repainting ratatui cell buffers or diffing cells.
+  `backdrop` directly on `Presentation` without repainting cell buffers or diffing cells.
   It runs only on `HostScreen` (`max_surfaces > 1`) when every animating/scrolling node is already
   backed by an active split surface, no live terminal or text output changed, scroll overscan
   directions are unchanged, and no surface cursor crosses its clip boundary; any other condition
