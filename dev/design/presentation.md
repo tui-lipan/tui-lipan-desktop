@@ -1,7 +1,7 @@
 # Presentation contract
 
-How tui-lipan hands a frame to a host. The types belong to tui-lipan and are its own; ratatui stays
-private. This is a design: names may change when it lands, the rules should not.
+tui-lipan owns the logical frame. The desktop host reads it through the
+[host API](https://docs.tui-lipan.dev/hosting.html) and decides how to present it in pixels.
 
 ## Decisions
 
@@ -50,11 +50,8 @@ pub struct ImagePlacement {
 `CellGrid` reads grapheme, width, foreground, background, underline color, style and transparency
 (`is_transparent`), without allocating per cell. Transparency is separate from `Color::Reset`: on
 surfaces above surface `0`, unpainted cells are transparent and skipped by the host, whereas
-painted `Color::Reset` cells resolve to the opaque frame background on any surface. ratatui's cell
-has one underline flag, so double, curly, dotted and dashed underlines are carried in a sparse side
-table, as is anything else it cannot hold (hyperlink identity). The side table follows every
-operation that moves or overwrites cells: scrolling, partial repaint, overlays and effects. A stale
-entry is a bug of the same severity as a wrong cell.
+painted `Color::Reset` cells resolve to the opaque frame background on any surface. Underline shape,
+underline color and hyperlinks travel with the cells. A metadata-only edit can damage a row.
 
 Colors stay symbolic (`Reset`, ANSI, indexed, RGB). The host resolves them against the palette it
 reported, so a palette change repaints without a layout.
@@ -79,15 +76,8 @@ until the motion ends.
   and presentation tokens stay pending, as with the terminal host.
 - Ids are never reused within a host lifetime.
 
-## Reuse
+## Image damage
 
-`DesiredScene` already separates wanted placements from committed host state, which is the right
-seam. Two things tie it to Kitty: it is staged in thread-locals, and its eligibility rules and region
-limit exist for the protocol. The scene moves into the frame; those rules move to the terminal
-presenter.
-
-## Open
-
-- Whether `CellGrid` borrows ratatui's buffer behind accessors or is a crate-owned buffer ratatui
-  renders into. Decide by measuring conversion on a full 400x120 repaint.
-- Which effects become compositable properties.
+Compare placements in draw order, including repeated placements and source revisions. A swap
+can change the overlap even when both rectangles and all image bytes are unchanged. Redraw
+both old and new visible areas when a placement changes.

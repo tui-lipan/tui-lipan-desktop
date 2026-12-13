@@ -334,9 +334,11 @@ impl WindowTarget {
         gpu.begin_frame(scene.size, &scene.metrics);
         gpu.prepare_images(self.id, scene);
         let glyphs = &mut gpu.glyphs;
-        let region = self
-            .tracker
-            .advance(scene, &mut |glyph| glyphs.extent(fonts, glyph.placed.key));
+        let region = self.tracker.advance(scene, &mut |glyph| {
+            glyphs
+                .measure(fonts, glyph.placed.key)
+                .map(|measured| measured.extent)
+        });
         if !region.is_empty() {
             paint::paint(
                 gpu,
@@ -480,7 +482,7 @@ mod tests {
     use super::support::{Line, add, add_image, draw, fonts, picture, rect, renderer, rgb, scene};
     use crate::{
         AdapterChoice, GpuContext, Outcome,
-        glyphs::{Budget, Glyphs},
+        glyphs::Budget,
         scene::{Damage, ImageId, ImagePlacement, ImagePlane},
         textures::{self, Textures},
     };
@@ -536,7 +538,7 @@ mod tests {
             mask_pages: 1,
             color_pages: 1,
         };
-        gpu.glyphs = Glyphs::new(&gpu.device, budget);
+        gpu.set_glyph_budget(budget);
         assert!(draw(&mut tight, &mut fonts, &scene) == expected);
     }
 

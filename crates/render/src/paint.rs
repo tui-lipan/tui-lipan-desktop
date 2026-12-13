@@ -33,13 +33,14 @@ pub(crate) fn paint(
     let covers: Vec<Area> = (scene.surfaces.iter())
         .map(|surface| opaque_cover(surface, &scene.metrics, scene.background))
         .collect();
+    let batch = std::mem::take(&mut gpu.batch);
     let mut painter = Painter {
         gpu,
         buffers,
         target_id,
         fonts,
         scene,
-        batch: Batch::default(),
+        batch,
         pass: new_pass(Into::Target, false),
     };
     let translucent = scene.background.0[3] < u8::MAX;
@@ -70,6 +71,8 @@ pub(crate) fn paint(
         }
     }
     painter.flush();
+    // flush cleared the batch, leaving its allocations for the next paint.
+    painter.gpu.batch = painter.batch;
     if scene.surfaces.iter().all(|s| !needs_layer(s)) {
         buffers.drop_layer();
     }
@@ -416,8 +419,17 @@ impl<'a> Painter<'a> {
                     }
                 }
                 Part::Glyphs => {
+                    // An opaque background run has the same result under every
+                    // glyph in its range, including any backdrop transforms.
+                    let uniform = match row.backgrounds.as_slice() {
+                        [run] if run.color.0[3] == u8::MAX && !row.glyphs.is_empty() => Some((
+                            &run.columns,
+                            ink.under(self.scene, index, run.columns.start),
+                        )),
+                        _ => None,
+                    };
                     for glyph in &row.glyphs {
-                        self.glyph(ink, index, glyph);
+                        self.glyph(ink, index, glyph, uniform);
                     }
                 }
                 Part::Backgrounds | Part::Images(_) => {}
@@ -472,12 +484,24 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn glyph(&mut self, ink: &Ink<'_>, row: usize, glyph: &Glyph) {
+    fn glyph(
+        &mut self,
+        ink: &Ink<'_>,
+        row: usize,
+        glyph: &Glyph,
+        uniform: Option<(&Range<u16>, Rgba)>,
+    ) {
         let key = glyph.placed.key;
-        let Some(extent) = self.gpu.glyphs.extent(self.fonts, key) else {
+        let Some(measured) = self.gpu.glyphs.measure(self.fonts, key) else {
             return;
         };
-        let area = layout::glyph(ink.surface, row, glyph, extent, &self.scene.metrics);
+        let area = layout::glyph(
+            ink.surface,
+            row,
+            glyph,
+            measured.extent,
+            &self.scene.metrics,
+        );
         if !area.intersects(ink.clip) {
             return;
         }
@@ -485,12 +509,12 @@ impl<'a> Painter<'a> {
             x: area.left,
             y: area.top,
         };
-        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, at);
+        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
         if sprite.is_err() {
             // What is batched uses every stored glyph. Draw it, so they may be evicted.
             self.flush();
             self.gpu.glyphs.begin();
-            sprite = self.gpu.glyphs.sprite(self.fonts, key, at);
+            sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
         }
         if let Ok(Some(sprite)) = sprite {
             let quad = Quad {
@@ -498,7 +522,12 @@ impl<'a> Painter<'a> {
                 color: ink.color(self.scene, glyph.color),
                 paint: Paint::Glyph {
                     sprite,
-                    under: ink.under(self.scene, row, glyph.placed.column),
+                    under: uniform
+                        .filter(|(range, _)| range.contains(&glyph.placed.column))
+                        .map_or_else(
+                            || ink.under(self.scene, row, glyph.placed.column),
+                            |(_, color)| color,
+                        ),
                 },
             };
             self.push(Draw::Cells, &quad);

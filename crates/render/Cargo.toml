@@ -15,6 +15,7 @@ readme = "README.md"
 tui-lipan-desktop-text.workspace = true
 png.workspace = true
 pollster.workspace = true
+foldhash.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true
 

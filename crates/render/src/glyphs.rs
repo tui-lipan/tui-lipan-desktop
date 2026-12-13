@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use tui_lipan_desktop_text::{
-    Atlas, AtlasError, AtlasLimits, CellMetrics, Fonts, GlyphFormat, GlyphKey, PixelOffset,
-    PixelRect, PixelSize,
+    Atlas, AtlasError, AtlasLimits, AtlasSlot, CellMetrics, Fonts, GlyphFormat, GlyphKey,
+    PixelOffset, PixelRect, PixelSize,
 };
 
 use crate::layout::Extent;
@@ -44,14 +44,40 @@ pub(crate) struct Sprite {
 #[derive(Debug)]
 pub(crate) struct Full;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Measurement {
+    pub(crate) extent: Extent,
+    format: GlyphFormat,
+    pinned: Option<Pinned>,
+}
+
+/// Atlas entries touched since `begin()` stay pinned until the next batch.
+/// Keep only the page and origin needed to draw each glyph.
+#[derive(Clone, Copy)]
+struct Pinned {
+    batch: u64,
+    page: u16,
+    origin: PixelOffset,
+}
+
+impl Pinned {
+    fn new(batch: u64, slot: AtlasSlot) -> Self {
+        Self {
+            batch,
+            page: slot.page,
+            origin: slot.rect.origin,
+        }
+    }
+}
+
 pub(crate) struct Glyphs {
-    metrics: Option<CellMetrics>,
+    batch: u64,
     page: u32,
     budget: Budget,
     max_page: u32,
     masks: Pages,
     colors: Pages,
-    measured: HashMap<GlyphKey, Option<(GlyphFormat, Extent)>>,
+    measured: HashMap<GlyphKey, Option<Measurement>, foldhash::fast::RandomState>,
 }
 
 struct Pages {
@@ -65,13 +91,13 @@ impl Glyphs {
         let max_page = device.limits().max_texture_dimension_2d;
         let page = budget.min_page.min(max_page);
         Self {
-            metrics: None,
             page,
             budget,
             max_page,
             masks: Pages::new(device, GlyphFormat::Mask, page, budget.mask_pages),
             colors: Pages::new(device, GlyphFormat::Color, page, budget.color_pages),
-            measured: HashMap::new(),
+            measured: HashMap::default(),
+            batch: 0,
         }
     }
 
@@ -91,11 +117,10 @@ impl Glyphs {
             .checked_next_power_of_two()
             .unwrap_or(u32::MAX)
             .clamp(self.budget.min_page.min(self.max_page), self.max_page);
-        if self.metrics.is_some() && needed <= self.page {
+        if needed <= self.page {
             return false;
         }
         let budget = self.budget;
-        self.metrics = Some(*metrics);
         self.page = needed;
         self.masks = Pages::new(device, GlyphFormat::Mask, needed, budget.mask_pages);
         self.colors = Pages::new(device, GlyphFormat::Color, needed, budget.color_pages);
@@ -105,15 +130,21 @@ impl Glyphs {
 
     /// Starts a batch: glyphs of earlier ones may be evicted.
     pub(crate) fn begin(&mut self) {
+        self.batch += 1;
         self.masks.atlas.begin_frame();
         self.colors.atlas.begin_frame();
     }
 
-    /// Where a glyph's ink is, relative to its cell. `None` when it has none.
-    pub(crate) fn extent(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Extent> {
+    /// Which atlas holds a glyph and where its ink is relative to its cell. `None` for no ink.
+    #[inline]
+    pub(crate) fn measure(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Measurement> {
         if let Some(known) = self.measured.get(&key) {
-            return known.map(|(_, extent)| extent);
+            return *known;
         }
+        self.measure_uncached(fonts, key)
+    }
+
+    fn measure_uncached(&mut self, fonts: &mut Fonts, key: GlyphKey) -> Option<Measurement> {
         if self.measured.len() >= MAX_MEASURED {
             self.measured.clear();
         }
@@ -127,27 +158,53 @@ impl Glyphs {
             };
             // Stored now so that drawing does not rasterize it again. When there is no room,
             // drawing makes some.
-            let _ = self.pages(image.format).atlas.insert(key, &image);
-            (image.format, extent)
+            let slot = self.pages(image.format).atlas.insert(key, &image).ok();
+            Measurement {
+                extent,
+                format: image.format,
+                pinned: slot.map(|slot| Pinned::new(self.batch, slot)),
+            }
         });
         self.measured.insert(key, measured);
-        measured.map(|(_, extent)| extent)
+        measured
     }
 
-    /// The stored image of a glyph whose image's top-left pixel goes to `at`. `None` when there is
-    /// nothing to draw.
+    /// Place a measured glyph at `at`. Its format survives atlas eviction, but its slot may move.
+    #[inline]
     pub(crate) fn sprite(
         &mut self,
         fonts: &mut Fonts,
         key: GlyphKey,
+        measured: Measurement,
         at: PixelOffset,
     ) -> Result<Option<Sprite>, Full> {
-        if self.extent(fonts, key).is_none() {
-            return Ok(None);
-        }
-        let Some((format, _)) = self.measured.get(&key).copied().flatten() else {
-            return Ok(None);
+        let format = measured.format;
+        let location = if let Some(pinned) = measured.pinned.filter(|p| p.batch == self.batch) {
+            pinned
+        } else {
+            let Some(pinned) = self.pin(fonts, key, measured)? else {
+                return Ok(None);
+            };
+            pinned
         };
+        Ok(Some(Sprite {
+            format,
+            page: location.page,
+            texel: PixelOffset {
+                x: location.origin.x.saturating_sub(at.x),
+                y: location.origin.y.saturating_sub(at.y),
+            },
+        }))
+    }
+
+    /// Look up the slot only on the first use of a glyph in this batch.
+    fn pin(
+        &mut self,
+        fonts: &mut Fonts,
+        key: GlyphKey,
+        mut measured: Measurement,
+    ) -> Result<Option<Pinned>, Full> {
+        let format = measured.format;
         let atlas = &mut self.pages(format).atlas;
         let slot = if let Some(slot) = atlas.get(key) {
             slot
@@ -161,14 +218,10 @@ impl Glyphs {
                 Err(AtlasError::TooLarge | AtlasError::WrongFormat) => return Ok(None),
             }
         };
-        Ok(Some(Sprite {
-            format,
-            page: slot.page,
-            texel: PixelOffset {
-                x: slot.rect.origin.x.saturating_sub(at.x),
-                y: slot.rect.origin.y.saturating_sub(at.y),
-            },
-        }))
+        let pinned = Pinned::new(self.batch, slot);
+        measured.pinned = Some(pinned);
+        self.measured.insert(key, Some(measured));
+        Ok(Some(pinned))
     }
 
     /// Brings the textures up to date. Returns whether one was replaced.

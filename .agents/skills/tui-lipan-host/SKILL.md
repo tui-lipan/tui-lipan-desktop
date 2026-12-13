@@ -9,8 +9,8 @@ description: >-
 
 # Hosting tui-lipan
 
-Facts were checked in tui-lipan 0.51.0 and rozi 0.2.1 sources. Verify the anchors first; if one
-fails, re-read that area and correct this skill:
+This map follows the native renderer in the sibling checkout. Verify the anchors first.
+If one fails, re-read that area and correct this skill.
 
 ```bash
 .agents/skills/tui-lipan-host/scripts/check-anchors   # TUI_LIPAN_DIR and ROZI_DIR override ../
@@ -27,12 +27,12 @@ fails, re-read that area and correct this skill:
 | Reading host input | `PlatformInputCoordinator` in `runner/terminal_loop.rs`: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
 | crossterm to tui-lipan events | `src/app/input/convert.rs`; types in `src/core/event.rs` |
 | Pane key encoder (Kitty, modifyOtherKeys, legacy) | `src/widgets/terminal/keys.rs`; Ghostty comparison in `keys/ghostty_tests.rs` |
-| Preedit drawing | `src/backend/ratatui_backend/render/preedit.rs`; state on the runner (`set_preedit`) |
+| Preedit drawing | `src/render/tree/preedit.rs`; state on the runner (`set_preedit`) |
 | Wake hook | `CommandWake::set_hook` in `src/callback.rs`; `CommandWakeHook` in `runner/terminal_loop.rs` |
-| Terminal type and frame transaction | `HostBackend`, `HostFrame` in `src/backend/ratatui_backend/native_terminal.rs` |
-| Painting the tree | `render` and `render_regions` in `src/backend/ratatui_backend/render/mod.rs`; widgets in `renderers/` |
+| Terminal type and frame transaction | `HostBackend`, `HostFrame` in `src/backend/native_terminal.rs` |
+| Painting the tree | `render` and `render_regions` in `src/render/tree/mod.rs`; widgets in `renderers/` |
 | Row damage, partial repaint | `src/app/runner/render_service/` |
-| Headless painting | `src/backend/ratatui_backend/capture_render.rs` |
+| Headless painting | `src/render/capture_render.rs` |
 | Wanted image scene | `DesiredScene` in `renderers/image/native_scene.rs` |
 | Committed host scene | `HostGraphicsScene` in the same file |
 | Presentation reports | `src/widgets/terminal/presentation.rs` |
@@ -55,20 +55,28 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
   `is_dispatched()` keys; releases, lone modifiers and lock keys go only to a focused `Terminal`
   (`KeyHandler::every_key_event`), which forwards them per its program's Kitty flags and only for
   presses it got. `HostEvent::Preedit` is drawn at the focused caret and moves the caret area.
-- `render` paints into one `ratatui::Frame` in painter's order, overlays last. Nothing keeps the cells
-  an overlay covers.
-- A ratatui cell has one underline flag; the other four styles and underline colors ride in the
-  `CellExtras` side table (`cell_extras.rs`), which `CellGrid` reads for a host.
+- `src/render/tree` paints into a native `Frame` per surface. The cells in
+  `src/render/buffer.rs` own glyph occupancy, underline shape and color, coverage and links.
+  Use `CellGrid` and `CellRef` in the host. For cursor damage and full or partial paints,
+  check `src/app/presentation.rs` and `src/app/runner/render_service/host_screen.rs`.
 - `DesiredScene` is staged in thread-locals, and more than 512 regions switches Kitty rendering to
   composition. A scene is committed only after a successful flush.
 - Image occlusions, backdrops and several style scopes are thread-local guards around `render`.
-- The web backend is `TestBackend` to ANSI to xterm.js. It is not a native renderer.
+- The web backend presents `TestBackend` captures to xterm.js as ANSI differences.
 - `CommandWake` already runs a hook from whichever thread notifies. It is crate-private.
   `HostedApp` sets `wake_on_dispatch` outside `advance()` (suppressed inside `advance()`) so
   cross-window `Link::send` wakes an idle sibling window without spurious self-wakes.
 
 - On macOS, `DesktopOptions::with_open_documents` receives local paths from the window
   crate's AppKit adapter after the initial mount. Keep the winit application delegate in place.
+
+## Checking idle work
+
+Use `scripts/gate-b --metrics idle --runs 1 --idle-seconds 5` for a short isolated check.
+If commits stay at zero but switches increase, compare the context switch counters in
+`/proc/<pid>/task/<tid>/status` for the benchmark process. The Wayland drag reader in
+`crates/window/src/dnd/wayland.rs` waits on the display and a shutdown eventfd.
+Keep it asleep between events.
 
 ## TestBackend as a temporary host
 
@@ -78,7 +86,7 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - The public constructors use a controlled clock: call `advance` with real elapsed time.
 - No public waker for background commands. The renderer demo only pumps on host events and its
   animation deadline. A general app with background commands would need to poll `pump`.
-- `capture_frame` repaints everything and allocates a `String` per cell.
+- `capture_frame` repaints everything and allocates a `String` per cell. Use `capture_frame_into` to reuse strings.
 - Blink, spinner and image cycles of the live runner do not run, and framework side effects such as
   clipboard writes are not all applied.
 - The cells under a visible `CapturedImage` hold half blocks; use its `underlying_cells`.
@@ -104,9 +112,9 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
   `DirtyLevel::ImageFramesOnly` (any other change in the frame makes it `PaintOnly`), and
   `refresh_host_image_frames` swaps the frame into the recorded image when it is the same source
   at the same size. Terminals still mark a paint.
-- Host image tests need tui-lipan's `image` feature, which pulls `ratatui-image` and so `ratatui`.
-  `deny.toml` lets `ratatui-image` (tui-lipan's own backend) wrap `ratatui`; nothing here may name
-  `ratatui` itself.
+- Use tui-lipan's `image` feature for host image tests. The desktop lockfile tracks
+  the published framework. Use the [local override](../../instructions/framework.md#iterating-on-unreleased-framework-work)
+  for measurements against an unreleased renderer and keep the registry lockfile for CI.
 
 ## Dependency facts
 
