@@ -9,6 +9,7 @@ mod input;
 mod palette;
 mod scene;
 mod services;
+mod translucency;
 
 pub use app::{
     CAPTURE_DELAY_ENV, CAPTURE_ENV, CAPTURE_EXIT_ENV, CaptureOptions, DesktopError, DesktopOptions,
@@ -17,6 +18,7 @@ pub use app::{
 };
 pub use palette::Palette;
 pub use scene::{FrameScene, HyperlinkRun};
+pub use translucency::TranslucentCells;
 pub use tui_lipan_desktop_render::RenderError;
 pub use tui_lipan_desktop_text::{
     FontConfig, FontError, Fonts, LogicalPx, PixelSize, ScaleFactor, SystemFontSnapshot,

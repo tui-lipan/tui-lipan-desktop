@@ -197,6 +197,11 @@ pub struct BackgroundRun {
 }
 
 /// A placed glyph. The color tints masks; color glyphs ignore it.
+///
+/// On a translucent window, a mask glyph whose color has the window background's alpha is
+/// painted background, like a [`BackgroundRun`] in that alpha: it is drawn with the backgrounds
+/// and replaces what is under it by coverage, so its color keeps that alpha instead of adding to
+/// the alpha below. Hosts use it for fill glyphs (blocks, powerline shapes) in a background color.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Glyph {
     pub placed: PlacedGlyph,

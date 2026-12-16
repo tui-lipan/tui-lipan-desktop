@@ -36,6 +36,7 @@ use crate::scene::FrameScene;
 use crate::services::{
     AppearanceRequest, FontRequest, ServiceBridge, WindowOp, to_host_color_scheme,
 };
+use crate::translucency::TranslucentCells;
 
 /// Environment variable read by [`CaptureOptions::from_env`] for the output PNG path.
 pub const CAPTURE_ENV: &str = "TUI_LIPAN_DESKTOP_CAPTURE";
@@ -210,8 +211,9 @@ pub struct DesktopOptions {
     pub strict_fonts: bool,
     /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
     pub background_opacity: f32,
-    /// Also apply [`Self::background_opacity`] to cells with explicit non-default backgrounds (`false` by default).
-    pub background_opacity_cells: bool,
+    /// Which cell backgrounds [`Self::background_opacity`] reaches (only the window background's
+    /// color by default).
+    pub translucent_cells: TranslucentCells,
     /// Which macOS Option keys act as Alt shortcuts.
     pub macos_option_as_alt: MacosOptionAsAlt,
     /// Style of the native macOS title bar.
@@ -238,7 +240,7 @@ impl Default for DesktopOptions {
             metrics: None,
             strict_fonts: false,
             background_opacity: 1.0,
-            background_opacity_cells: false,
+            translucent_cells: TranslucentCells::WindowBackground,
             macos_option_as_alt: MacosOptionAsAlt::default(),
             macos_titlebar: MacosTitlebar::default(),
             icon: None,
@@ -378,10 +380,10 @@ impl DesktopOptions {
         self
     }
 
-    /// Also apply [`Self::background_opacity`] to cells with explicit non-default backgrounds.
+    /// Sets which cell backgrounds [`Self::background_opacity`] reaches.
     #[must_use]
-    pub fn with_background_opacity_cells(mut self, apply: bool) -> Self {
-        self.background_opacity_cells = apply;
+    pub fn with_translucent_cells(mut self, cells: TranslucentCells) -> Self {
+        self.translucent_cells = cells;
         self
     }
 }
@@ -398,6 +400,8 @@ pub struct OffscreenOptions {
     pub strict_fonts: bool,
     /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
     pub background_opacity: f32,
+    /// Which cell backgrounds [`Self::background_opacity`] reaches.
+    pub translucent_cells: TranslucentCells,
 }
 
 impl Default for OffscreenOptions {
@@ -411,6 +415,7 @@ impl Default for OffscreenOptions {
             color_scheme: Some(ColorScheme::Dark),
             strict_fonts: false,
             background_opacity: 1.0,
+            translucent_cells: TranslucentCells::WindowBackground,
         }
     }
 }
@@ -552,6 +557,7 @@ where
     };
     let mut frame_scene = FrameScene::new(options.palette);
     frame_scene.set_background_opacity(options.background_opacity);
+    frame_scene.set_translucent_cells(options.translucent_cells);
 
     for _ in 0..8 {
         match hosted.advance()? {
@@ -1723,7 +1729,7 @@ impl WindowApp for DesktopApp {
         let observed_palette = self.options.palette.resolve(effective_scheme);
         let mut scene = FrameScene::new(observed_palette.clone());
         scene.set_background_opacity(self.background_opacity);
-        scene.set_background_opacity_cells(self.options.background_opacity_cells);
+        scene.set_translucent_cells(self.options.translucent_cells);
         scene.set_content_origin(viewport.content_origin());
         window.set_chrome_background(scene.palette().background);
 
@@ -2272,7 +2278,7 @@ mod tests {
         assert!(opts.capture.is_none());
         assert!(opts.metrics.is_none());
         assert_eq!(opts.window_padding, [0, 0]);
-        assert!(!opts.background_opacity_cells);
+        assert_eq!(opts.translucent_cells, TranslucentCells::WindowBackground);
     }
 
     #[test]

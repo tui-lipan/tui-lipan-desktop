@@ -198,6 +198,21 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     return vec4(in.color.rgb * alpha, alpha);
 }
 
+// A fill glyph that is painted background on a translucent window. Its coverage is not corrected:
+// it interpolates between two backgrounds, and REPLACE_GLYPH_BLEND in gpu.rs adds the alpha.
+@fragment
+fn replace_glyph(in: Fragment) -> @location(0) vec4<f32> {
+    let pixel = vec2<i32>(floor(in.position.xy));
+    let coverage = textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+    return vec4(in.color.rgb * in.color.a * coverage, coverage);
+}
+
+@fragment
+fn mark_glyph_coverage(in: Fragment) -> @location(0) f32 {
+    let pixel = vec2<i32>(floor(in.position.xy));
+    return textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+}
+
 // A finished surface, drawn with its opacity and optional rounded-rectangle clip.
 @group(1) @binding(0) var layer: texture_2d<f32>;
 @group(2) @binding(0) var layer_coverage: texture_2d<f32>;

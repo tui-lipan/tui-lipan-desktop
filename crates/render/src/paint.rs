@@ -6,12 +6,13 @@
 
 use std::ops::Range;
 
-use tui_lipan_desktop_text::{CellMetrics, Fonts, PixelOffset};
+use tui_lipan_desktop_text::{CellMetrics, Fonts, GlyphFormat, PixelOffset};
 
 use crate::{
     area::Area,
     blend,
     damage::{Region, ShownSurface},
+    glyphs::Sprite,
     gpu::{Batch, Draw, Gpu, Into, Pass, SurfaceBuffers},
     layout,
     quads::{IMAGE_STRIDE, ImageQuad, Paint, Quad, STRIDE},
@@ -225,6 +226,12 @@ impl<'a> Ink<'a> {
     }
 }
 
+/// Whether `glyph` is painted background on a translucent window: its color carries the window
+/// background's alpha, as a background run that replaces what is below does.
+fn replaces(window_bg: Rgba, glyph: &Glyph) -> bool {
+    window_bg.0[3] < u8::MAX && glyph.color.0[3] == window_bg.0[3]
+}
+
 fn needs_layer(surface: &Surface) -> bool {
     let opacity = layout::opacity(surface);
     opacity > 0.0 && (opacity < 1.0 || layout::corner_radius(surface) > 0.0)
@@ -319,8 +326,13 @@ impl<'a> Painter<'a> {
                         .pass
                         .draws
                         .iter()
-                        .filter(|(draw, _)| *draw == Draw::LayerBackground)
-                        .map(|(_, range)| (Draw::Cells, range.clone()))
+                        .filter_map(|(draw, range)| match draw {
+                            Draw::LayerBackground => Some((Draw::Cells, range.clone())),
+                            Draw::ReplaceGlyphLayer(_) => {
+                                Some((Draw::GlyphCoverage, range.clone()))
+                            }
+                            _ => None,
+                        })
                         .collect(),
                 });
             }
@@ -397,6 +409,30 @@ impl<'a> Painter<'a> {
                 }
             }
         }
+        if ink.recolor.is_some() || window_bg.0[3] == u8::MAX {
+            return;
+        }
+        // Fill glyphs in the window background's alpha are background too: they replace what is
+        // under them by coverage instead of blending over it.
+        let draw = if ink.layered {
+            Draw::ReplaceGlyphLayer(window_bg.0[3])
+        } else {
+            Draw::ReplaceGlyph(window_bg.0[3])
+        };
+        for (index, row) in ink.rows() {
+            for glyph in row.glyphs.iter().filter(|glyph| replaces(window_bg, glyph)) {
+                let Some((area, sprite)) = self.sprite(ink, index, glyph) else {
+                    continue;
+                };
+                if sprite.format != GlyphFormat::Mask {
+                    continue;
+                }
+                let color = blend::apply_backdrops(self.scene, Some(ink.index), glyph.color);
+                let under = Rgba([0, 0, 0, u8::MAX]);
+                let paint = Paint::Glyph { sprite, under };
+                self.push(draw, &Quad { area, color, paint });
+            }
+        }
     }
 
     fn part(&mut self, ink: &Ink<'a>, part: Part) {
@@ -428,7 +464,12 @@ impl<'a> Painter<'a> {
                         )),
                         _ => None,
                     };
+                    let window_bg = self.scene.background;
                     for glyph in &row.glyphs {
+                        // Drawn with the backgrounds, unless a block cursor recolors it.
+                        if ink.recolor.is_none() && replaces(window_bg, glyph) {
+                            continue;
+                        }
                         self.glyph(ink, index, glyph, uniform);
                     }
                 }
@@ -491,34 +532,9 @@ impl<'a> Painter<'a> {
         glyph: &Glyph,
         uniform: Option<(&Range<u16>, Rgba)>,
     ) {
-        let key = glyph.placed.key;
-        let Some(measured) = self.gpu.glyphs.measure(self.fonts, key) else {
-            return;
-        };
-        let area = layout::glyph(
-            ink.surface,
-            row,
-            glyph,
-            measured.extent,
-            &self.scene.metrics,
-        );
-        if !area.intersects(ink.clip) {
-            return;
-        }
-        let at = PixelOffset {
-            x: area.left,
-            y: area.top,
-        };
-        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
-        if sprite.is_err() {
-            // What is batched uses every stored glyph. Draw it, so they may be evicted.
-            self.flush();
-            self.gpu.glyphs.begin();
-            sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
-        }
-        if let Ok(Some(sprite)) = sprite {
+        if let Some((area, sprite)) = self.sprite(ink, row, glyph) {
             let quad = Quad {
-                area: area.intersect(ink.clip),
+                area,
                 color: ink.color(self.scene, glyph.color),
                 paint: Paint::Glyph {
                     sprite,
@@ -532,6 +548,35 @@ impl<'a> Painter<'a> {
             };
             self.push(Draw::Cells, &quad);
         }
+    }
+
+    /// Where `glyph` lands inside the ink's clip, and its image in the atlas.
+    fn sprite(&mut self, ink: &Ink<'_>, row: usize, glyph: &Glyph) -> Option<(Area, Sprite)> {
+        let key = glyph.placed.key;
+        let measured = self.gpu.glyphs.measure(self.fonts, key)?;
+        let area = layout::glyph(
+            ink.surface,
+            row,
+            glyph,
+            measured.extent,
+            &self.scene.metrics,
+        );
+        if !area.intersects(ink.clip) {
+            return None;
+        }
+        let at = PixelOffset {
+            x: area.left,
+            y: area.top,
+        };
+        let mut sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
+        if sprite.is_err() {
+            // What is batched uses every stored glyph. Draw it, so they may be evicted.
+            self.flush();
+            self.gpu.glyphs.begin();
+            sprite = self.gpu.glyphs.sprite(self.fonts, key, measured, at);
+        }
+        let sprite = sprite.ok().flatten()?;
+        Some((area.intersect(ink.clip), sprite))
     }
 
     fn decoration(&mut self, ink: &Ink<'_>, row: usize, decoration: &Decoration) {
