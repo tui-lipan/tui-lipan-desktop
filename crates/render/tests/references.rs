@@ -1161,3 +1161,41 @@ fn zero_alpha_layer_replaces_painted_cells_and_keeps_holes() {
     assert_eq!(hole, ink.0);
     assert_eq!(corner, ink.0);
 }
+
+/// On a translucent window, a fill glyph in the window background's alpha replaces the cell under
+/// it by coverage, in a plain surface and in a layered one alike: over a translucent cell it keeps
+/// that alpha instead of adding to it, and over an opaque cell it cuts a translucent hole.
+#[test]
+fn translucent_fill_glyph_replaces_the_background_under_it() {
+    let mut fonts = fonts(1.0);
+    let window = Rgba([16, 24, 32, 77]);
+    let panel = Rgba([28, 36, 46, 77]);
+    let accent = rgb(0x0014_8c82);
+    let mut scene = scene(&fonts, 4, 2, window);
+    let rows = vec![
+        Line::default()
+            .background(0..4, panel)
+            .regular(&mut fonts, 1, "\u{2588}", panel),
+        Line::default()
+            .background(0..4, accent)
+            .regular(&mut fonts, 1, "\u{2588}", window),
+    ];
+    add(&mut scene, 1, (0.0, 0.0), 4, rows);
+    let (cw, ch) = (scene.metrics.cell.width, scene.metrics.cell.height);
+    let centre = |row: u32| (cw + cw / 2, row * ch + ch / 2);
+
+    let plain = draw(&mut renderer(), &mut fonts, &scene);
+    scene.surfaces[0].corner_radius = 2.0;
+    let layered = draw(&mut renderer(), &mut fonts, &scene);
+    for (label, pixels) in [("plain", &plain), ("layered", &layered)] {
+        for (row, expected) in [(0, panel), (1, window)] {
+            let (x, y) = centre(row);
+            let got = pixel_at(pixels, x, y);
+            assert_eq!(got[3], expected.0[3], "{label} row {row}: {got:?}");
+            assert!(
+                (0..3).all(|c| got[c].abs_diff(expected.0[c]) <= TOLERANCE),
+                "{label} row {row}: got {got:?}, expected {expected:?}"
+            );
+        }
+    }
+}

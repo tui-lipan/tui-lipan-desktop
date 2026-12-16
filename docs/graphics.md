@@ -29,9 +29,18 @@ draw identically to a single-surface frame.
 `DesktopOptions::background_opacity` (`1.0` by default; `DesktopOptions::with_background_opacity`)
 makes the window's default background translucent for the compositor while keeping text strokes
 opaque and linear-corrected, and keeping distinct cell backgrounds, cards, modals, and selections
-opaque. Set `DesktopOptions::background_opacity_cells` (`false` by default;
-`DesktopOptions::with_background_opacity_cells`) to apply `background_opacity` to explicit
-non-default cell backgrounds as well while keeping foreground text and reversed cells opaque.
+opaque. `DesktopOptions::translucent_cells` (`DesktopOptions::with_translucent_cells`) chooses
+which cell backgrounds it reaches:
+
+| `TranslucentCells` | Translucent cell backgrounds |
+| --- | --- |
+| `WindowBackground` (default) | Only the window background's color. |
+| `Surfaces` | Also colors close to it: panels, selections, diff tints. Accents stay opaque, so the text on highlights, pills and title bars stays readable. |
+| `All` | Every cell background except reversed cells. |
+
+Text and reversed cells stay opaque. Fill glyphs (blocks, solid powerline shapes) follow their
+color as a background would, and replace the cell under them, so caps and half blocks match the
+surfaces they extend.
 Painted overlay backgrounds still cover the application's lower layers at zero background opacity.
 An overlay fade gradually reveals the lower layers.
 Translucency requires a compositing display server (Wayland, or X11 with a running

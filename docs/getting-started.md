@@ -23,9 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Use `DesktopOptions::with_window_padding(horizontal, vertical)` (or `window_padding`) to add
 logical-pixel padding around the cell grid, filled with the frame background; initial cell-sized
 windows (`with_cells`) expand to include the padding. Use `with_background_opacity` to make the
-default window background translucent, and `with_background_opacity_cells(true)` (or
-`background_opacity_cells`) to apply that opacity to explicit non-default cell backgrounds as well
-while keeping foreground text and reversed cells opaque. Apps can also update background opacity,
+default window background translucent, and `with_translucent_cells` (or `translucent_cells`) to
+choose which other cell backgrounds it reaches (see [graphics](graphics.md#window-translucency)). Apps can also update background opacity,
 window padding, and fullscreen state at runtime through `tui_lipan::host::HostHandle`
 (`set_background_opacity`, `set_window_padding`, `set_fullscreen`).
 

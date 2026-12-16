@@ -255,15 +255,19 @@ window background composited by the window manager:
   translucent pixels in linear light so offscreen PNGs carry standard straight sRGB RGBA.
 - **Opaque, linear-correct text and partial redraws**: `FrameScene` sets `scene.background`'s alpha
   byte to `round(background_opacity * 255)` and applies that alpha to non-reversed cells whose
-  resolved background matches `frame_bg` (or to all non-reversed cells when
-  `DesktopOptions::background_opacity_cells` is `true`, leaving reversed cells and foreground text
-  opaque). In `paint`, damaged regions first clear/fill `scene.background` with
+  resolved background matches `frame_bg`, or that `DesktopOptions::translucent_cells` also makes
+  translucent (`translucency.rs`: Oklab distance from `frame_bg` for `Surfaces`). Fill glyphs
+  (`translucency::is_fill`) take the alpha their color would get as a background; text and
+  reversed cells stay opaque. In `paint`, damaged regions first clear/fill `scene.background` with
   `BlendState::REPLACE` (preventing alpha accumulation across partial redraws), surface `0` skips
   redundant `scene.background` fills, and non-layered translucent cell runs matching
   `scene.background`'s alpha use `BlendState::REPLACE` so translucent cells and pixel-scrolling
   panes overwrite without double-blending. Glyphs still draw at full alpha `1.0` with coverage
   linear-corrected against the cell's RGB (`cells.wgsl::corrected`), keeping strokes opaque and free
-  of dark fringes.
+  of dark fringes. A mask glyph in `scene.background`'s alpha is background instead: `paint` draws
+  it after the background runs with `Draw::ReplaceGlyph` (`REPLACE_GLYPH_BLEND`: `src + dst * (1 -
+  coverage)`, the alpha from the blend constant), so it replaces the cell by coverage, and inside
+  a layer it also marks the replacement mask.
 - **Documented limits**: Translucency requires a compositing display server (any Wayland compositor;
   X11 requires a running compositor such as picom/KWin/Mutter — uncomposited X11 renders opaque).
   Compositor background blur is compositor-owned (e.g. Hyprland/KWin rules) rather than driven by

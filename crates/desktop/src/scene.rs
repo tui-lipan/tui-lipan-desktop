@@ -20,6 +20,7 @@ use tui_lipan_desktop_render::{
 use tui_lipan_desktop_text::{FaceStyle, Fonts, PixelOffset, PixelRect, PixelSize, ShapeCell};
 
 use crate::palette::{Palette, with_alpha};
+use crate::translucency::{self, Translucency, TranslucentCells};
 
 /// A contiguous range of cells in one row that share an OSC 8 hyperlink.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +49,7 @@ pub struct FrameScene {
     retained: Option<RetainedFrame>,
     focused: bool,
     background_opacity: f32,
-    background_opacity_cells: bool,
+    translucent_cells: TranslucentCells,
     content_origin: PixelOffset,
     last_converted_rows: usize,
     last_converted_cells: usize,
@@ -64,7 +65,7 @@ impl FrameScene {
             retained: None,
             focused: true,
             background_opacity: 1.0,
-            background_opacity_cells: false,
+            translucent_cells: TranslucentCells::default(),
             content_origin: PixelOffset { x: 0, y: 0 },
             last_converted_rows: 0,
             last_converted_cells: 0,
@@ -110,13 +111,12 @@ impl FrameScene {
         true
     }
 
-    /// Controls whether [`Self::set_background_opacity`] also applies to cells with explicit
-    /// non-default backgrounds.
-    pub fn set_background_opacity_cells(&mut self, apply: bool) -> bool {
-        if self.background_opacity_cells == apply {
+    /// Sets which cell backgrounds [`Self::set_background_opacity`] makes translucent.
+    pub fn set_translucent_cells(&mut self, cells: TranslucentCells) -> bool {
+        if self.translucent_cells == cells {
             return false;
         }
-        self.background_opacity_cells = apply;
+        self.translucent_cells = cells;
         self.invalidate();
         true
     }
@@ -391,8 +391,7 @@ impl FrameScene {
         let mut converter = RowConverter {
             palette: &self.palette,
             frame_bg,
-            background_alpha,
-            background_opacity_cells: self.background_opacity_cells,
+            translucency: Translucency::new(self.translucent_cells, frame_bg, background_alpha),
             allow_transparency,
             fonts,
             run: ShapeRun::default(),
@@ -738,8 +737,7 @@ fn pixel_rect(rect: HostPixelRect) -> PixelRect {
 struct RowConverter<'a, 'frame> {
     palette: &'a Palette,
     frame_bg: [u8; 3],
-    background_alpha: u8,
-    background_opacity_cells: bool,
+    translucency: Translucency,
     allow_transparency: bool,
     fonts: &'a mut Fonts,
     run: ShapeRun<'frame>,
@@ -783,14 +781,11 @@ impl<'frame> RowConverter<'_, 'frame> {
                 mods,
                 self.frame_bg,
             );
-            let bg = if self.background_alpha < u8::MAX
-                && !mods.reverse
-                && (self.background_opacity_cells || colors.bg[..3] == self.frame_bg)
-            {
-                let [r, g, b, _] = colors.bg;
-                Rgba(with_alpha([r, g, b], self.background_alpha))
-            } else {
+            let [r, g, b, _] = colors.bg;
+            let bg = if mods.reverse {
                 Rgba(colors.bg)
+            } else {
+                Rgba(with_alpha([r, g, b], self.translucency.alpha([r, g, b])))
             };
 
             add_background(row, columns.clone(), bg);
@@ -805,7 +800,12 @@ impl<'frame> RowConverter<'_, 'frame> {
             }
 
             let style = face_style(mods);
-            let fg = Rgba(colors.fg);
+            let fg = if translucency::is_fill(cell.symbol()) {
+                let [r, g, b, _] = colors.fg;
+                Rgba(with_alpha([r, g, b], self.translucency.alpha([r, g, b])))
+            } else {
+                Rgba(colors.fg)
+            };
             if let Some(underline) = mods.underline {
                 add_decoration(
                     &mut row.decorations,
@@ -1411,6 +1411,9 @@ mod tests {
 
     struct OpacityCellsApp;
 
+    const ACCENT: Color = Color::Rgb(20, 140, 130);
+    const PANEL: Color = Color::Rgb(28, 36, 46);
+
     impl Component for OpacityCellsApp {
         type Message = ();
         type Properties = ();
@@ -1423,29 +1426,39 @@ mod tests {
         }
 
         fn view(&self, _ctx: &Context<Self>) -> Element {
+            let span = |text: &str, style: Style| Text::new(text).style(style);
             VStack::new()
                 .child(Text::new("default"))
+                .child(span(
+                    "button",
+                    Style::new().fg(Color::Rgb(240, 244, 248)).bg(ACCENT),
+                ))
+                .child(span("panel", Style::new().bg(PANEL)))
+                .child(span(
+                    "reverse",
+                    Style::new()
+                        .fg(Color::Rgb(220, 220, 220))
+                        .bg(ACCENT)
+                        .reverse(),
+                ))
                 .child(
-                    Text::new("button").style(
-                        Style::new()
-                            .fg(Color::Rgb(240, 244, 248))
-                            .bg(Color::Rgb(20, 140, 130)),
-                    ),
-                )
-                .child(
-                    Text::new("reverse").style(
-                        Style::new()
-                            .fg(Color::Rgb(220, 220, 220))
-                            .bg(Color::Rgb(20, 140, 130))
-                            .reverse(),
-                    ),
+                    HStack::new()
+                        // A cap in the accent, a half block in the panel color and one in the
+                        // window background over the accent, then text in the panel color.
+                        .child(span("\u{e0b6}", Style::new().fg(ACCENT)))
+                        .child(span("\u{2580}", Style::new().fg(PANEL).bg(ACCENT)))
+                        .child(span(
+                            "\u{2584}",
+                            Style::new().fg(Color::Rgb(16, 24, 32)).bg(ACCENT),
+                        ))
+                        .child(span("p", Style::new().fg(PANEL))),
                 )
                 .into()
         }
     }
 
     #[test]
-    fn background_opacity_cells_controls_explicit_cell_alpha_and_invalidates_retained_rows() {
+    fn translucent_cells_choose_background_and_fill_glyph_alpha() {
         let mut fonts = test_fonts();
         let metrics = fonts.metrics();
         let host_cell = HostPixelSize {
@@ -1457,70 +1470,57 @@ mod tests {
             App::new().background(Color::Rgb(frame_bg[0], frame_bg[1], frame_bg[2])),
             OpacityCellsApp,
             (),
-            controlled_profile(16, 3, host_cell),
+            controlled_profile(16, 5, host_cell),
             (),
         )
         .expect("hosted app");
         let size = PixelSize {
             width: 16 * metrics.cell.width,
-            height: 3 * metrics.cell.height,
+            height: 5 * metrics.cell.height,
         };
         let mut scene = FrameScene::new(Palette::default());
         assert!(scene.set_background_opacity(0.6));
-        assert!(!scene.set_background_opacity_cells(false));
-
         assert_eq!(hosted.advance().expect("advance"), Wait::Now);
         let frame = hosted.frame().expect("frame").expect("frame");
-        scene.update(&mut fonts, &frame, size);
-        assert_eq!(scene.last_converted_rows(), 3);
 
-        // background_opacity_cells = false: only frame_bg gets alpha 153.
-        let rows = &scene.scene().expect("scene").surfaces[0].rows;
-        assert_eq!(rows[0].backgrounds[0].color, Rgba([16, 24, 32, 153]));
-        assert_eq!(rows[1].backgrounds[0].color, Rgba([20, 140, 130, 255]));
-        assert_eq!(rows[2].backgrounds[0].color, Rgba([220, 220, 220, 255]));
-        assert!(rows[1].glyphs.iter().all(|g| g.color.0[3] == 255));
-        assert!(rows[2].glyphs.iter().all(|g| g.color.0[3] == 255));
-
-        scene.submitted();
-
-        // Toggling background_opacity_cells invalidates retained rows so all rows repaint.
-        assert!(scene.set_background_opacity_cells(true));
-        assert!(scene.scene().is_none());
-        assert!(!scene.set_background_opacity_cells(true));
-
-        scene.update(&mut fonts, &frame, size);
-        assert_eq!(scene.last_converted_rows(), 3);
-        let surface = &scene.scene().expect("scene").surfaces[0];
-        assert_eq!(surface.damage, RenderDamage::Full);
-        assert_eq!(
-            surface.rows[0].backgrounds[0].color,
-            Rgba([16, 24, 32, 153])
-        );
-        assert_eq!(
-            surface.rows[1].backgrounds[0].color,
-            Rgba([20, 140, 130, 153])
-        );
-        assert_eq!(
-            surface.rows[2].backgrounds[0].color,
-            Rgba([220, 220, 220, 255])
-        );
-        assert!(
-            surface.rows[1]
-                .glyphs
+        // Alphas of: the default, button, panel and reverse rows' first background, then each
+        // glyph of the last row, in column order.
+        for (cells, backgrounds, glyphs) in [
+            (
+                TranslucentCells::WindowBackground,
+                [153, 255, 255, 255],
+                [255, 255, 153, 255],
+            ),
+            (
+                TranslucentCells::Surfaces,
+                [153, 255, 153, 255],
+                [255, 153, 153, 255],
+            ),
+            (
+                TranslucentCells::All,
+                [153, 153, 153, 255],
+                [153, 153, 153, 255],
+            ),
+        ] {
+            scene.set_translucent_cells(cells);
+            // A changed mode drops the retained scene, so every row converts again.
+            assert!(scene.scene().is_none());
+            scene.update(&mut fonts, &frame, size);
+            assert_eq!(scene.last_converted_rows(), 5);
+            let rows = &scene.scene().expect("scene").surfaces[0].rows;
+            let got: Vec<u8> = rows[..4]
                 .iter()
-                .all(|g| g.color == Rgba([240, 244, 248, 255]))
-        );
-        assert!(surface.rows[2].glyphs.iter().all(|g| g.color.0[3] == 255));
-
-        // Toggling back to false invalidates again and restores opaque explicit cell backgrounds.
-        assert!(scene.set_background_opacity_cells(false));
-        assert!(scene.scene().is_none());
-        scene.update(&mut fonts, &frame, size);
-        assert_eq!(scene.last_converted_rows(), 3);
-        assert_eq!(
-            scene.scene().expect("scene").surfaces[0].rows[1].backgrounds[0].color,
-            Rgba([20, 140, 130, 255])
-        );
+                .map(|row| row.backgrounds[0].color.0[3])
+                .collect();
+            assert_eq!(got, backgrounds, "{cells:?} backgrounds");
+            let mut last: Vec<_> = (rows[4].glyphs.iter())
+                .map(|glyph| (glyph.placed.column, glyph.color.0[3]))
+                .collect();
+            last.sort_unstable();
+            let got: Vec<u8> = last.into_iter().map(|(_, alpha)| alpha).collect();
+            assert_eq!(got, glyphs, "{cells:?} glyphs");
+            assert!(rows[1].glyphs.iter().all(|glyph| glyph.color.0[3] == 255));
+            scene.submitted();
+        }
     }
 }
