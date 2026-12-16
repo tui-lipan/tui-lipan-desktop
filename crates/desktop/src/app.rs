@@ -400,6 +400,8 @@ pub struct OffscreenOptions {
     pub strict_fonts: bool,
     /// Opacity (`0.0..=1.0`) of the default window background (`1.0` = opaque).
     pub background_opacity: f32,
+    /// Which cell backgrounds [`Self::background_opacity`] reaches.
+    pub translucent_cells: TranslucentCells,
 }
 
 impl Default for OffscreenOptions {
@@ -413,6 +415,7 @@ impl Default for OffscreenOptions {
             color_scheme: Some(ColorScheme::Dark),
             strict_fonts: false,
             background_opacity: 1.0,
+            translucent_cells: TranslucentCells::WindowBackground,
         }
     }
 }
@@ -554,6 +557,7 @@ where
     };
     let mut frame_scene = FrameScene::new(options.palette);
     frame_scene.set_background_opacity(options.background_opacity);
+    frame_scene.set_translucent_cells(options.translucent_cells);
 
     for _ in 0..8 {
         match hosted.advance()? {

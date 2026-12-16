@@ -29,7 +29,8 @@ window padding, and fullscreen state at runtime through `tui_lipan::host::HostHa
 (`set_background_opacity`, `set_window_padding`, `set_fullscreen`).
 
 Use `render_offscreen` / `render_offscreen_with_props` to render a component's first frame to PNG
-bytes without opening a window.
+bytes without opening a window. `OffscreenOptions` takes the same `background_opacity` and
+`translucent_cells` as a window, and the PNG keeps the alpha.
 
 ## Run any tui-lipan example (gallery)
 
