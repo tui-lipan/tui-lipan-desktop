@@ -33,6 +33,22 @@ Every commit carries a DCO `Signed-off-by`. Enable the hooks once per clone with
 `git config core.hooksPath .githooks`: they add the sign-off and refuse a lockfile rewritten by a
 local tui-lipan patch. Never use `--no-verify` to get past them.
 
+## Releases
+
+No workflow publishes this repo; a maintainer releases by hand when asked.
+
+1. Open a `build!: prepare vX.Y.Z` PR. Bump the four workspace crates and their workspace
+   dependencies in `Cargo.toml`, the `tui-lipan` requirement, and both install lines in `README.md`.
+   Regenerate `Cargo.lock` from the registry with no local override, then run `scripts/check`.
+   The Summary lists what shipped since the last tag and the Breaking changes apps must follow.
+2. After the squash merge, tag the merge commit `vX.Y.Z` on `main` and push the tag.
+3. Publish in dependency order, each after the previous one is on crates.io:
+   `tui-lipan-desktop-text`, `tui-lipan-desktop-render`, `tui-lipan-desktop-window`, then
+   `tui-lipan-desktop` (`cargo publish -p <crate>`).
+4. `gh release create vX.Y.Z --title "tui-lipan-desktop X.Y.Z"` with the install snippet, one
+   bullet per change linking its PR, and the Breaking changes, as earlier releases do.
+5. Unblock the dependents: rozi's draft PRs waiting on this release.
+
 ## Safety
 
 - Never force-push, rewrite pushed history, or run destructive commands without explicit approval.
