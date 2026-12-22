@@ -4,8 +4,6 @@
 //! compositor sends it every drag that crosses our surfaces. A reader shares the socket
 //! with winit and wakes the loop to drain our queue.
 
-#![allow(unsafe_code)]
-
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -17,7 +15,7 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 
 use tui_lipan::dnd::{DndError, DropOperation, DropOperations, ErrorCode};
 use tui_lipan::host::HostWindowId;
-use wayland_client::backend::{Backend as WaylandBackend, ObjectId};
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -34,14 +32,12 @@ use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use winit::event_loop::OwnedDisplayHandle;
-use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
 use winit::window::Window;
 
 use super::core::{Backend, Chunk, OfferId};
 use super::drag::{Image, Source, SourceReport};
 use crate::host::Waker;
+use crate::wayland::{SharedConnection, surface_id};
 
 /// The most a single drop read keeps, as the protocol's floor for data sent ahead.
 const MAX_READ: usize = 64 * 1024 * 1024;
@@ -102,7 +98,6 @@ struct Drag {
 }
 
 pub(super) struct Wayland {
-    connection: Connection,
     queue: EventQueue<Queue>,
     state: Queue,
     manager: WlDataDeviceManager,
@@ -112,25 +107,18 @@ pub(super) struct Wayland {
     /// Each window's surface, on this connection, and the window for its scale.
     origins: HashMap<HostWindowId, (WlSurface, Arc<Window>)>,
     drag: Option<Drag>,
-    /// Reads the socket while winit sleeps. Declared before `_display`, so it is stopped and
+    /// Reads the socket while winit sleeps. Declared before `shared`, so it is stopped and
     /// joined before the display can go.
     _reader: Reader,
     /// Our display connection must outlive every proxy above.
-    _display: OwnedDisplayHandle,
+    shared: SharedConnection,
 }
 
 impl Wayland {
     /// Bind a data device on winit's connection, or `None` off Wayland or without one.
     pub(super) fn new(display: &OwnedDisplayHandle, waker: &Waker) -> Option<Self> {
-        let RawDisplayHandle::Wayland(handle) = display.display_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // SAFETY: `_display` keeps winit's display alive for as long as this connection, which
-        // borrows it and never disconnects it.
-        let backend =
-            unsafe { WaylandBackend::from_foreign_display(handle.display.as_ptr().cast()) };
-        let connection = Connection::from_backend(backend);
-        let (globals, mut queue) = registry_queue_init::<Queue>(&connection).ok()?;
+        let shared = SharedConnection::new(display)?;
+        let (globals, mut queue) = registry_queue_init::<Queue>(shared.get()).ok()?;
         // Hyprland leaves keys to the focused window during a drag. Mutter and KWin take Esc and
         // cancel the drag, which a drop on nothing also does.
         let escape_reaches_app = globals.contents().with_list(|list| {
@@ -148,9 +136,8 @@ impl Wayland {
             ..Queue::default()
         };
         queue.roundtrip(&mut state).ok()?;
-        let reader = Reader::spawn(connection.clone(), waker.clone())?;
+        let reader = Reader::spawn(shared.get().clone(), waker.clone())?;
         Some(Self {
-            connection,
             queue,
             state,
             manager,
@@ -160,18 +147,15 @@ impl Wayland {
             origins: HashMap::new(),
             drag: None,
             _reader: reader,
-            _display: display.clone(),
+            shared,
         })
     }
 
     /// Let drags start from `window`'s surface.
     pub(super) fn open(&mut self, id: HostWindowId, window: &Arc<Window>) {
-        let Some(surface) = surface_object(window)
-            .and_then(|object| WlSurface::from_id(&self.connection, object).ok())
-        else {
-            return;
-        };
-        self.origins.insert(id, (surface, Arc::clone(window)));
+        if let Some(surface) = self.shared.surface(window) {
+            self.origins.insert(id, (surface, Arc::clone(window)));
+        }
     }
 
     /// Forget a closed window's surface.
@@ -181,7 +165,7 @@ impl Wayland {
 
     /// The protocol id of `window`'s surface, which drag events name.
     pub(super) fn surface_id(window: &Window) -> Option<u32> {
-        surface_object(window).map(|id| id.protocol_id())
+        surface_id(window).map(|id| id.protocol_id())
     }
 
     /// Handle what arrived since the last call.
@@ -272,7 +256,7 @@ impl Wayland {
             if let Some(buffer) = drag.buffer {
                 buffer.destroy();
             }
-            let _ = self.connection.flush();
+            let _ = self.shared.get().flush();
         }
     }
 }
@@ -351,15 +335,6 @@ fn read(connection: &Connection, waker: &Waker, stop: &OwnedFd) {
     }
 }
 
-/// `window`'s surface, as an object of winit's connection.
-fn surface_object(window: &Window) -> Option<ObjectId> {
-    let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
-        return None;
-    };
-    // SAFETY: the window owns this wl_surface while it is borrowed here.
-    unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()
-}
-
 /// One straight-alpha RGBA pixel as Wayland's premultiplied little-endian ARGB.
 fn premultiplied_bgra(rgba: &[u8]) -> [u8; 4] {
     let alpha = u16::from(rgba[3]);
@@ -390,7 +365,7 @@ impl Backend for NativeDrop<'_> {
         }
         let action = action(operation);
         found.proxy.set_actions(action, action);
-        let _ = self.wayland.connection.flush();
+        let _ = self.wayland.shared.get().flush();
     }
 
     fn read(&mut self, offer: OfferId, index: u32, mime: &str) -> Result<(), DndError> {
@@ -403,7 +378,7 @@ impl Backend for NativeDrop<'_> {
         found
             .proxy
             .receive(mime.to_owned(), std::os::fd::AsFd::as_fd(&writer));
-        let _ = self.wayland.connection.flush();
+        let _ = self.wayland.shared.get().flush();
         // The source writes into its own copy of the pipe; ours must close for reads to end.
         drop(writer);
         let (data, waker) = (self.data.clone(), self.waker.clone());
@@ -461,7 +436,7 @@ impl Backend for NativeDrop<'_> {
             found.proxy.finish();
         }
         found.proxy.destroy();
-        let _ = self.wayland.connection.flush();
+        let _ = self.wayland.shared.get().flush();
     }
 
     fn start_drag(&mut self, source: &Source) -> Result<(), DndError> {
@@ -506,7 +481,7 @@ impl Backend for NativeDrop<'_> {
         wayland
             .device
             .start_drag(Some(&source), origin, icon.as_ref(), serial);
-        let _ = wayland.connection.flush();
+        let _ = wayland.shared.get().flush();
         wayland.drag = Some(Drag {
             source,
             icon: icon.map(|icon| (icon, scale)),
@@ -526,7 +501,7 @@ impl Backend for NativeDrop<'_> {
         {
             old.destroy();
         }
-        let _ = wayland.connection.flush();
+        let _ = wayland.shared.get().flush();
     }
 
     fn cancel_drag(&mut self) {

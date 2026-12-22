@@ -16,6 +16,8 @@ mod open_documents;
 mod placement;
 mod services;
 mod url;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod wayland;
 
 pub use accessibility::AccessibilityTree;
 pub use chrome::MacosTitlebar;

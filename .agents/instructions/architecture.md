@@ -54,6 +54,6 @@ Applications depend on `tui-lipan-desktop` only.
 
 
 Unsafe code is denied throughout the workspace. The check script permits exceptions only in the
-Wayland activation adapter and the macOS and Windows chrome adapters. Each adapter borrows the
-live native handle from winit and keeps platform calls behind safe functions. Remove an exception
-when winit supplies the required API.
+platform adapters it lists. Each adapter borrows the live native handle from winit and keeps
+platform calls behind safe functions; on Wayland that is `crates/window/src/wayland.rs`, for every
+queue of our own. Remove an exception when winit supplies the required API.
