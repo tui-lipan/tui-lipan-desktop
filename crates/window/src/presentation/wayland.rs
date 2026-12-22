@@ -36,6 +36,15 @@ pub(super) struct Feedback {
     _shared: SharedConnection,
 }
 
+impl Drop for Feedback {
+    fn drop(&mut self) {
+        // Release the global even if some feedback has yet to arrive. The guest
+        // backend retires its remaining proxies before destroying its private
+        // queue. The display stays alive through SharedConnection.
+        self.presentation.destroy();
+    }
+}
+
 impl Feedback {
     /// `None` off Wayland, or when the compositor reports nothing we can place on our clock.
     pub(super) fn new(display: &OwnedDisplayHandle, window: &Window) -> Option<Self> {
