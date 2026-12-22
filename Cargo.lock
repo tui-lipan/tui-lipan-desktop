@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "png",
  "serde_json",
@@ -3227,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop-render"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "foldhash 0.2.0",
  "png",
@@ -3239,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop-text"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "cosmic-text",
  "etagere",
@@ -3254,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-desktop-window"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
