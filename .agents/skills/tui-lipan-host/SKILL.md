@@ -3,7 +3,7 @@ name: tui-lipan-host
 description: >-
   Source map and verified facts for hosting tui-lipan outside a terminal: the run loop, host input
   events, the cell renderer, damage, retained image scenes, cursor, wakeups, TestBackend, the semantic
-  tree and terminal engines. Use before designing or changing anything in ../tui-lipan for this
+  tree and terminal emulation. Use before designing or changing anything in ../tui-lipan for this
   project, when consuming its frames or events here, or when mounting rozi natively.
 ---
 
@@ -24,9 +24,9 @@ If one fails, re-read that area and correct this skill.
 | Multi-window requests | `HostServices::{supports_windows, open_window, focus_window, close_window}` and `WindowRequest` in `src/host/services.rs`; pane-gated in `src/host/gate.rs` |
 | Window fonts | `HostServices::{supports_window_font, set_window_font, zoom_window}` in `src/host/services.rs`, settings in `src/host/font.rs`. Send `HostEvent::Resize` only when cell or grid dimensions change. Use `HostedApp::request_redraw()` to resend a full frame after a font change. |
 | Loop events | `RunnerEvent` in `runner/mod.rs`; input arrives as `Host(HostEvent)` from every reader |
-| Reading host input | `PlatformInputCoordinator` in `runner/terminal_loop.rs`: Termina on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
+| Reading host input | `PlatformInputCoordinator` in `runner/terminal_loop.rs`: `UnixInputCoordinator` on Unix (`input_coordinator.rs`), crossterm on Windows, a separate inline reader |
 | crossterm to tui-lipan events | `src/app/input/convert.rs`; types in `src/core/event.rs` |
-| Pane key encoder (Kitty, modifyOtherKeys, legacy) | `src/widgets/terminal/keys.rs`; Ghostty comparison in `keys/ghostty_tests.rs` |
+| Pane key encoder (Kitty, modifyOtherKeys, legacy) | `src/widgets/terminal/keys.rs` |
 | Preedit drawing | `src/render/tree/preedit.rs`; state on the runner (`set_preedit`) |
 | Wake hook | `CommandWake::set_hook` in `src/callback.rs`; `CommandWakeHook` in `runner/terminal_loop.rs` |
 | Terminal type and frame transaction | `HostBackend`, `HostFrame` in `src/backend/native_terminal.rs` |
@@ -39,7 +39,7 @@ If one fails, re-read that area and correct this skill.
 | Built-in box drawing and font raster | `src/capture/png/boxdraw.rs`, `font.rs` |
 | Semantic tree | `src/automation/semantic.rs` (`SemanticTree`, `SemanticNodeId`, `SemanticText`, `SemanticRange`, `SemanticLive`) |
 | Semantic actions & host hook | `HostedApp::semantics()` in `src/app/runner/hosted.rs`; `HostEvent::SemanticAction` routed in `src/app/runner/semantic_actions.rs` |
-| Terminal engines | `src/widgets/terminal/screen/engine/mod.rs` |
+| Terminal emulation | `src/widgets/terminal/screen.rs` uses `NativeEngine` from lipan-vt |
 | Terminal-only transitions | `terminal_transition.rs`, `terminal_handoff.rs`, `src/app/job_control.rs` |
 
 rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoot::new(..))`).
@@ -48,15 +48,14 @@ rozi mounts its UI once, in `src/app/entry.rs` (`App::new()` then `.mount(AppRoo
 
 - `Rect` is `i16`/`u16` cells, and `MouseEvent` is a cell. Sub-cell pointer positions exist only as a
   separate value next to the event.
-- Terminal readers (Termina on Unix, crossterm on Windows) convert to `HostEvent` in
-  `src/app/input/convert.rs`, so terminals and hosts meet at `RunnerEvent::Host`.
+- Terminal readers on Unix and Windows deliver `HostEvent` through `RunnerEvent::Host`.
 - `KeyEvent` carries kind, physical key (W3C), unshifted char, typed text (`KeyText`, 15 bytes,
   longer goes as `HostEvent::Text`), modifier sides and lock states. Focus and shortcuts see only
   `is_dispatched()` keys; releases, lone modifiers and lock keys go only to a focused `Terminal`
   (`KeyHandler::every_key_event`), which forwards them per its program's Kitty flags and only for
   presses it got. `HostEvent::Preedit` is drawn at the focused caret and moves the caret area.
 - `src/render/tree` paints into a native `Frame` per surface. The cells in
-  `src/render/buffer.rs` own glyph occupancy, underline shape and color, coverage and links.
+  `lipan_render::buffer` own glyph occupancy, underline shape and color, coverage and links.
   Use `CellGrid` and `CellRef` in the host. For cursor damage and full or partial paints,
   check `src/app/presentation.rs` and `src/app/runner/render_service/host_screen.rs`.
 - `DesiredScene` is staged in thread-locals, and more than 512 regions switches Kitty rendering to
