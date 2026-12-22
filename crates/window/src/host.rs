@@ -238,6 +238,9 @@ pub trait WindowApp {
     /// Called when a window has been closed and its native surface is gone.
     fn window_closed(&mut self, id: HostWindowId);
 
+    /// Called before the loop sleeps, also when no window has anything to update.
+    fn before_wait(&mut self) {}
+
     /// Release all surfaces tied to open windows when the platform suspends the app.
     fn suspend(&mut self);
 
@@ -1164,6 +1167,7 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
             return;
         }
         self.drain_shared_async_updates();
+        self.app.before_wait();
 
         // Loop once more if a command opened a new window so it gets its initial prepare & redraw
         // right away in this pass.

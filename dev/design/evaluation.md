@@ -54,7 +54,12 @@ cannot, and have people who use rozi confirm they would switch for them. Without
   - **Input to queue-present**: `>= 500` keys via one persistent `wtype` stream. Measured for both
     desktop and Ghostty from `WAYLAND_DEBUG=1` timestamps (`wl_keyboard.key(..., 1)` to next
     non-empty main-surface `wl_surface.commit()`), and cross-checked on desktop via
-    `DesktopOptions::with_metrics` (`key_to_present_us`).
+    `DesktopOptions::with_metrics` (`queued_us`).
+  - **Input to visible**: `scripts/gate-b --metrics trace --runs 3 --keys 200`, desktop only. Follows
+    each key from injection through every step of `with_metrics` to the compositor's
+    `wp_presentation` feedback, and lists what stays unmeasured. Headless sway has no scanout: its
+    feedback carries no hardware evidence, and `visible` there is only the hand-off to a virtual
+    output. For a scanout time, run an app with `gallery -- --metrics <path>` on a real output.
   - **Frame pacing**: inter-commit intervals on the main `wl_surface` under 60 Hz animation and
     during output flood; report the full distribution (`min`, `p10`/`p50`/`p90`/`p95`/`p99`, `max`).
   - **Idle**: 30 s settled window after 2.5 s settle; count main-surface commits, all-thread
@@ -77,5 +82,5 @@ cannot, and have people who use rozi confirm they would switch for them. Without
 
 ## Open
 
-- How to measure input to visible light. Candidates: compositor presentation feedback, or a camera.
-  Until one is chosen, report input to queue-present and call it that.
+- Input to light. Presentation feedback ends at scanout at best; the panel's response and the time
+  before the compositor gets the key need a camera or a light sensor. Name the boundary a number ends at.

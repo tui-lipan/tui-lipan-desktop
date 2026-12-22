@@ -12,6 +12,9 @@ Measures all seven Gate B items from dev/design/evaluation.md:
   5. resize - Rapid resize storm: final size accuracy and pixel-exact check vs. fresh window
   6. memory - Process-tree PSS (1 and 16 panes) from /proc/<pid>/smaps_rollup
   7. cold   - Cold start from spawn to first non-empty wl_surface.commit (same method for both)
+
+`--metrics trace` runs on its own, desktop only: every step of a key press from injection to the
+compositor's presentation feedback, and what no step covers.
 """
 
 from __future__ import annotations
@@ -59,7 +62,7 @@ GET_XDG_RE = re.compile(
     r"xdg_wm_base#\d+\.get_xdg_surface\(new id xdg_surface#(\d+),\s*wl_surface#(\d+)\)"
 )
 KEY_PRESS_RE = re.compile(r"wl_keyboard#\d+\.key\(\d+,\s*\d+,\s*(\d+),\s*1\)")
-KEY_METRICS_RE = re.compile(r"key_to_present_us=(\d+)")
+KEY_METRICS_RE = re.compile(r"^key .* queued_us=(\d+)")
 COLD_METRICS_RE = re.compile(r"first_frame\s+cold_start_us=(\d+)")
 
 
@@ -69,7 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--metrics",
         default="all",
-        help="comma-separated subset of: input,pacing,idle,flood,flood_echo,resize,memory,cold (default: all)",
+        help="comma-separated subset of: input,pacing,idle,flood,flood_echo,resize,memory,cold, or trace (default: all but trace)",
     )
     parser.add_argument("--scale", type=float, default=DEFAULT_SCALE, help="headless sway scale (default: 1.25)")
     parser.add_argument("--keys", type=int, default=520, help="keystrokes per input run (default: 520)")
@@ -160,6 +163,8 @@ def run_cmd_out(cmd: list[str], cwd: Path | None = None) -> str:
 
 def collect_metadata(repo_root: Path, scale: float, sway_env: dict[str, str]) -> dict[str, str]:
     tui_dir = resolve_tui_lipan_dir(repo_root)
+    lock = (repo_root / "Cargo.lock").read_text()
+    released = re.search(r'name = "tui-lipan"\nversion = "([^"]+)"\nsource = "registry', lock)
     rev = run_cmd_out(["git", "rev-parse", "--short", "HEAD"], cwd=repo_root)
     dirty = "dirty" if run_cmd_out(["git", "status", "--porcelain"], cwd=repo_root) else "clean"
     tui_rev = run_cmd_out(["git", "rev-parse", "--short", "HEAD"], cwd=tui_dir) if tui_dir.is_dir() else "unknown"
@@ -209,7 +214,7 @@ def collect_metadata(repo_root: Path, scale: float, sway_env: dict[str, str]) ->
     return {
         "date_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "desktop_rev": f"{rev} ({dirty})",
-        "tui_lipan_rev": f"{tui_rev} ({tui_dirty})",
+        "tui_lipan_rev": f"{released.group(1)} (crates.io)" if released else f"{tui_rev} ({tui_dirty})",
         "kernel": run_cmd_out(["uname", "-srm"]),
         "cpu": cpu_model,
         "gpu": gpu_info,
@@ -583,7 +588,7 @@ def parse_metrics_log(metrics_path: Path) -> dict[str, Any]:
                 cold_ms = int(m.group(1)) / 1000.0
         elif ln.startswith("frame "):
             frames += 1
-        elif ln.startswith("key_to_present_us="):
+        elif ln.startswith("key "):
             m = KEY_METRICS_RE.search(ln)
             if m:
                 key_ms.append(int(m.group(1)) / 1000.0)
@@ -800,6 +805,193 @@ def measure_input(sway: HeadlessSway, bench_bin: Path, runs: int, key_count: int
             "pooled_metrics_log": dist_dict(pooled_metrics) if frontend == "desktop" else None,
         }
     return out
+
+
+# ─── Key trace: injection to presentation feedback ───────────────────────────
+
+# Each boundary in order, and what the time since the one before it was spent on.
+TRACE_STEPS = [
+    ("event", "compositor routing, socket, native event delivery"),
+    ("update", "batching with other events"),
+    ("handled", "input translation, app update"),
+    ("draw", "waiting for the redraw event"),
+    ("painted", "layout and cell paint in tui-lipan"),
+    ("scene", "cells to scene"),
+    ("drawn", "glyphs, encoding, scene submit"),
+    ("acquired", "waiting for a window texture"),
+    ("submitted", "copy submit"),
+    ("queued", "queue present (`wl_surface.commit`)"),
+    ("visible", "GPU execution, compositor latch and composition"),
+]
+
+
+def parse_fields(line: str) -> dict[str, str]:
+    return dict(word.split("=", 1) for word in line.split()[1:])
+
+
+def read_key_trace(metrics_path: Path, presses_us: list[int]) -> list[dict[str, Any]]:
+    """One entry per `key` line: microseconds from injection to each step, and what is missing."""
+    lines = metrics_path.read_text().splitlines()
+    visible = {
+        (f["window"], f["frame"]): (f, ln)
+        for ln in lines
+        if ln.startswith("visible ")
+        for f in [parse_fields(ln)]
+    }
+    keys = []
+    for ln in lines:
+        if not ln.startswith("key "):
+            continue
+        fields = parse_fields(ln)
+        at = int(fields["at_unix_us"])
+        # The press this event delivers is the last one sent before it.
+        sent = presses_us[bisect.bisect_right(presses_us, at) - 1] if presses_us and presses_us[0] <= at else None
+        entry: dict[str, Any] = {"lines": [ln], "updates": int(fields["updates"]), "sent_us": sent, "steps": {}}
+        if sent is not None:
+            base = at - sent
+            entry["steps"] = {"event": base}
+            for name, _ in TRACE_STEPS[1:-1]:
+                entry["steps"][name] = base + int(fields[f"{name}_us"])
+            shown = visible.get((fields["window"], fields["frame"]))
+            if shown:
+                entry["steps"]["visible"] = base + int(shown[0]["visible_us"])
+                entry["evidence"] = shown[0]["evidence"]
+                entry["replaced"] = shown[0]["shown_in"] != fields["frame"]
+                entry["refresh_us"] = int(shown[0]["refresh_us"])
+                entry["lines"].append(shown[1])
+        keys.append(entry)
+    return keys
+
+
+def check_feedback_commits(log_path: Path) -> tuple[int, int]:
+    """(feedback requests, those directly followed by the commit of a new buffer on that surface)."""
+    asked = matched = 0
+    waiting: str | None = None
+    attached = False
+    for ln in log_path.read_text(errors="replace").splitlines():
+        if m := re.search(r"wp_presentation#\d+\.feedback\((wl_surface#\d+)", ln):
+            asked += 1
+            waiting, attached = m.group(1), False
+        elif waiting and f"{waiting}.attach(wl_buffer" in ln:
+            attached = True
+        elif waiting and f"{waiting}.commit()" in ln:
+            matched += attached
+            waiting = None
+    return asked, matched
+
+
+def measure_trace(sway: HeadlessSway, bench_bin: Path, inject_bin: Path, runs: int, key_count: int) -> dict[str, Any]:
+    keymap = sway.tmp / "keymap"
+    keymap.write_bytes(subprocess.run(["xkbcli", "compile-keymap", "--layout", "us"], check=True, capture_output=True).stdout)
+
+    def run(name: str, count: int, wayland_debug: bool) -> tuple[list[dict[str, Any]], int, Path]:
+        # Waits of 0 to 16 ms spread the presses over the refresh interval.
+        script = sway.tmp / f"{name}.keys"
+        # The first wait lets the window bind the new keyboard, which a headless seat lacks until now.
+        script.write_text("wait 250\n" + "".join(f"press {30 + i % 9}\nrelease {30 + i % 9}\nwait {i * 7 % 17}\n" for i in range(count)))
+        err_path, metrics_path = sway.tmp / f"{name}.log", sway.tmp / f"{name}.metrics"
+        cmd = build_command("desktop", bench_bin, "input", metrics_path=metrics_path)
+        # Ghostty's environment is the isolated one: private XDG directories and no session bus.
+        env = sway.client_env("ghostty", wayland_debug=wayland_debug)
+        proc, err_fp, _ = spawn_app(cmd, env, err_path)
+        try:
+            sway.wait_for_window(proc.pid)
+            time.sleep(0.6)
+            sent = subprocess.run(
+                [str(inject_bin), str(keymap), str(script)],
+                env=sway.client_env("desktop"), check=True, capture_output=True, text=True, timeout=count * 0.1 + 20,
+            ).stdout
+            time.sleep(0.3)
+        finally:
+            terminate_tree(proc)
+            err_fp.close()
+        presses = [int(ln.split()[2]) for ln in sent.splitlines() if ln.startswith("press ")]
+        return read_key_trace(metrics_path, presses), len(presses), err_path
+
+    out: dict[str, Any] = {"runs": [], "keys": []}
+    for idx in range(runs):
+        keys, sent, _ = run(f"trace_{idx}", key_count, False)
+        shown = [k for k in keys if "visible" in k["steps"]]
+        queued = dist_dict([k["steps"]["queued"] / 1000.0 for k in keys if k["steps"]])
+        visible = dist_dict([k["steps"]["visible"] / 1000.0 for k in shown])
+        out["runs"].append({"run": idx + 1, "sent": sent, "traced": len(keys), "shown": len(shown), "queued": queued, "visible": visible})
+        out["keys"].extend(keys)
+        print(
+            f"  [trace run {idx+1}/{runs}] sent={sent} traced={len(keys)} shown={len(shown)} "
+            f"queued_p50={queued.get('p50', math.nan):.2f}ms visible_p50={visible.get('p50', math.nan):.2f}ms",
+            file=sys.stderr,
+            flush=True,
+        )
+    # Apart from the timed runs, because logging the protocol slows them.
+    _, _, log = run("trace_order", 10, True)
+    out["feedback_requests"], out["feedback_before_commit"] = check_feedback_commits(log)
+    return out
+
+
+def render_trace(r: dict[str, Any], keys_per_run: int) -> list[str]:
+    keys = [k for k in r["keys"] if k["steps"]]
+    lines = [
+        "## Key trace",
+        "",
+        f"Workload: `gate_b_bench --mode input`, {keys_per_run} separate key presses per run from `inject-keys`, "
+        "spread over the refresh interval. No protocol logging. Times are from the injector's send.",
+        "",
+        "| Boundary | Time since the one before it goes to | Step p50 / p95 / p99 / max | Since injection p50 / p99 |",
+        "| --- | --- | ---: | ---: |",
+    ]
+    before = None
+    for name, spent in TRACE_STEPS:
+        have = [k["steps"] for k in keys if name in k["steps"]]
+        step = [(s[name] - (s[before] if before else 0)) / 1000.0 for s in have]
+        total = [s[name] / 1000.0 for s in have]
+        before = name
+        if not have:
+            lines.append(f"| `{name}` | {spent} | unmeasured | unmeasured |")
+            continue
+        lines.append(
+            f"| `{name}` | {spent} | "
+            + " / ".join(f"{percentile(step, p):.3f}" for p in (50, 95, 99, 100))
+            + f" ms | {percentile(total, 50):.3f} / {percentile(total, 99):.3f} ms |"
+        )
+    lines.extend(["", "| Run | Sent | Traced | Reported shown | `queued` p50 / p99 | `visible` p50 / p99 |", "| ---: | ---: | ---: | ---: | ---: | ---: |"])
+    for x in r["runs"]:
+        lines.append(
+            f"| {x['run']} | {x['sent']} | {x['traced']} | {x['shown']} | "
+            + " | ".join(f"{x[k].get('p50', math.nan):.2f} / {x[k].get('p99', math.nan):.2f} ms" for k in ("queued", "visible"))
+            + " |"
+        )
+    shown = [k for k in keys if "visible" in k["steps"]]
+    evidence = sorted({k["evidence"] for k in shown})
+    refresh = sorted({k["refresh_us"] for k in shown})
+    lines.extend([
+        "",
+        f"- Shown by a later frame that replaced the key's own: {sum(k['replaced'] for k in shown)}. "
+        f"Drawn after more than one update: {sum(k['updates'] > 1 for k in keys)}.",
+        f"- Feedback evidence: {', '.join(f'`{e}`' for e in evidence) or 'no feedback'}; refresh: {', '.join(map(str, refresh)) or 'unknown'} µs.",
+        f"- In a separate run with protocol logging, {r['feedback_before_commit']} of {r['feedback_requests']} "
+        "feedback requests were directly followed by the commit of a new buffer on the window's surface.",
+        "",
+        "Unmeasured:",
+        "",
+        "- Before injection: the key switch, USB polling, the kernel and libinput. A virtual keyboard skips them.",
+        "- Between `queued` and `visible`: how GPU execution, the compositor's latch and its composition share that time.",
+    ])
+    if not any("hw-completion" in e or "vsync" in e for e in evidence):
+        lines.append(
+            "- Scanout: no feedback came from display hardware. `visible` is when the compositor handed the frame to a "
+            "virtual output, waiting for neither a vertical blank nor proof that the GPU was done. A real output adds "
+            "up to a refresh interval, and its scanout, after `queued`."
+        )
+    lines.append("- After `visible`: the panel's own processing and pixel response, which only a light sensor or camera sees.")
+    if lost := sum(x["sent"] - x["traced"] for x in r["runs"]):
+        lines.append(f"- {lost} keys have no `key` line of their own: they shared a frame with an earlier key, or changed nothing.")
+    if len(shown) < len(keys):
+        lines.append(f"- {len(keys) - len(shown)} keys have no feedback, so their time after `queued` is unknown.")
+    if shown:
+        middle = sorted(shown, key=lambda k: k["steps"]["visible"])[len(shown) // 2]
+        lines.extend(["", f"The key with the median `visible`, sent at Unix time {middle['sent_us']} µs:", "", "```text", *middle["lines"], "```"])
+    lines.append("")
+    return lines
 
 
 # ─── Metric 2: Frame pacing (animation) ──────────────────────────────────────
@@ -1553,7 +1745,7 @@ def render_report(
     results: dict[str, Any],
 ) -> str:
     lines: list[str] = [
-        f"# Gate B Measurement Run ({meta['date_utc'][:10]})",
+        f"# {'Key trace' if set(results) == {'load_log', 'trace'} else 'Gate B Measurement Run'} ({meta['date_utc'][:10]})",
         "",
         "## Environment",
         "",
@@ -1576,7 +1768,7 @@ def render_report(
         f"| Runs per metric | {args.runs} |",
         f"| Machine quietness | {args.quiet_note} |",
         "",
-        "> **Scope note**: Input and frame-pacing timestamps measure client-side input receipt to",
+        "> **Scope note**: Except in the key trace, input and frame-pacing timestamps measure client-side input receipt to",
         "> queue-present / `wl_surface.commit()` (not compositor scanout / visible light). All runs",
         "> execute the exact same `tui-lipan` application (`gate_b_bench`) in the user's default",
         "> environment with no `VK_DRIVER_FILES` override.",
@@ -1597,6 +1789,9 @@ def render_report(
                 f"{row['load1']:.2f} / {row['load5']:.2f} / {row['load15']:.2f} | {procs} |"
             )
         lines.append("")
+
+    if "trace" in results:
+        lines.extend(render_trace(results["trace"], args.keys))
 
     if "input" in results:
         r = results["input"]
@@ -1817,7 +2012,11 @@ def render_report(
         "## Raw per-run summary (JSON)",
         "",
         "```json",
-        json.dumps(results, indent=2, default=str),
+        json.dumps(
+            {k: {**v, "keys": len(v["keys"])} if k == "trace" else v for k, v in results.items()},
+            indent=2,
+            default=str,
+        ),
         "```",
         "",
     ])
@@ -1828,6 +2027,7 @@ def main() -> int:
     args = parse_args()
     repo_root = Path(__file__).resolve().parent.parent
 
+    trace = "trace" in args.metrics.split(",")
     if not args.skip_build:
         build_env = dict(os.environ)
         build_env.setdefault("CARGO_BUILD_JOBS", "4")
@@ -1837,6 +2037,12 @@ def main() -> int:
             cwd=str(repo_root),
             env=build_env,
         )
+        if res.returncode == 0 and trace:
+            res = subprocess.run(
+                ["cargo", "build", "--release", "-p", "tui-lipan-desktop-window", "--example", "inject-keys"],
+                cwd=str(repo_root),
+                env=build_env,
+            )
         if res.returncode != 0:
             return res.returncode
 
@@ -1847,7 +2053,7 @@ def main() -> int:
 
     all_metrics = ["input", "pacing", "idle", "flood", "flood_echo", "resize", "memory", "cold"]
     selected = all_metrics if args.metrics == "all" else [m.strip() for m in args.metrics.split(",") if m.strip()]
-    unknown = [m for m in selected if m not in all_metrics]
+    unknown = [m for m in selected if m not in [*all_metrics, "trace"]]
     if unknown:
         print(f"unknown metrics: {', '.join(unknown)}", file=sys.stderr)
         return 2
@@ -1885,6 +2091,11 @@ def main() -> int:
         meta = collect_metadata(repo_root, args.scale, sway.sway_env)
         print(f"Headless sway ready ({meta['display']}); running {selected} x {args.runs} runs...", file=sys.stderr, flush=True)
 
+        if trace:
+            inject_bin = bench_bin.with_name("inject-keys")
+            results["trace"] = run_set(
+                "trace", "Key trace", lambda: measure_trace(sway, bench_bin, inject_bin, args.runs, args.keys)
+            )
         if "cold" in selected:
             results["cold"] = run_set(
                 "cold", "7. Cold start", lambda: measure_cold(sway, bench_bin, args.runs, keep_display=args.keep_display)

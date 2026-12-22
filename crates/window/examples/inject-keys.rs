@@ -6,6 +6,8 @@
 //! inject-keys KEYMAP_FILE SCRIPT_FILE
 //! ```
 //!
+//! Prints `press CODE UNIX_US` for each press, with the time just before it was sent.
+//!
 //! A script has one step per line: `tap CODE`, `press CODE`, `release CODE` (evdev key codes) or
 //! `wait MS`. `#` starts a comment. Shift (42, 54), Control (29, 97), Alt (56), `AltGr` (100 with a
 //! level-three layout), Super (125), Caps Lock (58) and Num Lock (69) set the modifier masks of a
@@ -28,7 +30,7 @@ fn main() -> std::io::Result<()> {
 mod wayland {
     use std::io::{Seek, Write};
     use std::os::fd::AsFd;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use wayland_client::protocol::{wl_registry, wl_seat};
     use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
@@ -131,7 +133,12 @@ mod wayland {
                 continue;
             };
             let value: u32 = value.parse()?;
+            let mut presses = Vec::new();
             let mut send = |code: u32, pressed: bool| {
+                if pressed {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    presses.push((code, now.unwrap_or_default().as_micros()));
+                }
                 keyboard.key(time(), code, u32::from(pressed));
                 if pressed {
                     depressed |= mask(code);
@@ -160,6 +167,9 @@ mod wayland {
                 other => return Err(format!("unknown step {other}").into()),
             }
             connection.flush()?;
+            for (code, at) in presses {
+                writeln!(std::io::stdout().lock(), "press {code} {at}")?;
+            }
             // Give the window each key on its own, as a person types.
             std::thread::sleep(Duration::from_millis(30));
         }

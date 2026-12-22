@@ -31,7 +31,7 @@ no token or the compositor does not focus the window.
 
 | Page | Covers |
 | --- | --- |
-| [Getting started](docs/getting-started.md) | Running an app natively, windows |
+| [Getting started](docs/getting-started.md) | Running an app natively, windows, captures, key traces |
 | [Fonts](docs/fonts.md) | Fonts, cell size, glyphs, scale |
 | [Input](docs/input.md) | Keyboard, mouse, IME, clipboard, drag and drop |
 | [Graphics](docs/graphics.md) | Images and pixel effects |

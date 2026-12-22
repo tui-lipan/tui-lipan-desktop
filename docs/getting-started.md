@@ -70,3 +70,28 @@ To smoke-test every runnable `tui-lipan` example in an isolated headless `sway` 
 ```sh
 scripts/test-gallery
 ```
+
+## Tracing a key press to the display
+
+`DesktopOptions::with_metrics(path)` (`--metrics <path>` in `gallery`) appends one line per presented
+frame, and follows key presses to the display. A `key` line belongs to the first new frame after the
+press; its times are microseconds since the press reached the window:
+
+| Field | The time when |
+| --- | --- |
+| `update_us`, `handled_us` | the app's update began, and ended |
+| `draw_us` | the window was told to redraw |
+| `painted_us`, `scene_us` | the cells were painted, and ready for the GPU |
+| `drawn_us` | the frame's GPU commands were submitted |
+| `acquired_us`, `submitted_us` | a window texture was available, and the copy into it submitted |
+| `queued_us` | the frame was queued for display |
+
+`queued_us` is input to submit, not to visible. Once the compositor has shown the frame, a `visible`
+line with the same `window` and `frame` adds `visible_us`. Its `evidence` says what that time rests on:
+`vsync`, `hw-clock` and `hw-completion` come from the display hardware, and `none` is the
+compositor's own estimate. `shown_in` is a later frame if that one replaced the key's.
+
+- Only Wayland compositors with `wp_presentation` report visible frames. Elsewhere the `key` line
+  ends in `visible=unmeasured`.
+- With `updates` above 1, the frame may show something other than the key, such as a pane's output.
+- The time before the window gets the key, and the panel's own response, are never included.

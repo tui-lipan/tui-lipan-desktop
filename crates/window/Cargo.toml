@@ -44,7 +44,7 @@ required-features = ["key-fixtures"]
 arboard = { workspace = true, features = ["wayland-data-control"] }
 zbus.workspace = true
 futures-core = { version = "0.3.31", default-features = false }
-rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["event", "fs", "std", "time"] }
 wayland-client = { version = "0.31.11", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 x11rb = "0.13.2"

@@ -31,7 +31,7 @@ options:
   --capture <path.png>       save a presented frame to a PNG file
   --capture-delay <ms>       settle delay in ms before saving --capture (default: 0)
   --capture-exit             exit cleanly after writing --capture
-  --metrics <path>           append startup and key-to-present timing to a file
+  --metrics <path>           append startup, frame and key timings to a file
   --release                  build and run the example in release mode
   -- <args...>               extra arguments passed to the example
   -h, --help                 show this help";

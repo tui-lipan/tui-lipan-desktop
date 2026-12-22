@@ -11,7 +11,7 @@ use crate::{
     paint,
     pixels::{self, Pixels},
     scene::Scene,
-    window::{Handle, WindowSurface},
+    window::{Handle, PresentTiming, WindowSurface},
 };
 
 /// What became of a scene.
@@ -287,6 +287,11 @@ impl WindowTarget {
             gpu.discard();
         }
         result
+    }
+
+    /// When the last frame shown in a window passed each step. `None` before one was.
+    pub fn present_timing(&self) -> Option<PresentTiming> {
+        self.window.as_ref().and_then(WindowSurface::timing)
     }
 
     /// The scene last drawn into this target. Forces nothing to be drawn.

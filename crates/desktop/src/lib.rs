@@ -6,6 +6,7 @@ mod app;
 mod drag_label;
 mod font;
 mod input;
+mod metrics;
 mod palette;
 mod scene;
 mod services;

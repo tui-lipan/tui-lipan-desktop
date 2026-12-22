@@ -14,6 +14,7 @@ mod notification;
 #[cfg(target_os = "macos")]
 mod open_documents;
 mod placement;
+mod presentation;
 mod services;
 mod url;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -43,6 +44,7 @@ pub use notification::{
     NotificationService, NotificationTimeout, NotificationUrgency, escape_markup,
     sanitize_plain_body, sanitize_plain_text,
 };
+pub use presentation::{PresentationFeedback, ShownEvidence, ShownFrame};
 pub use services::{
     Attention, ColorScheme, PhysicalRect, PointerCursor, ServiceError, WindowServices,
 };

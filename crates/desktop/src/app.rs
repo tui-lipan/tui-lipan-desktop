@@ -1,7 +1,7 @@
 use std::cell::{RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,6 +31,7 @@ use tui_lipan_desktop_window::{MacosOptionAsAlt, MacosTitlebar, WindowIcon};
 
 use crate::font::{WindowFonts, font_config};
 use crate::input::{InputAdapter, grid_for_pixels, host_resize};
+use crate::metrics::{DisplayTrace, FrameSteps, MetricsLog, Painted, PendingKey};
 use crate::palette::Palette;
 use crate::scene::FrameScene;
 use crate::services::{
@@ -205,7 +206,8 @@ pub struct DesktopOptions {
     pub theme: Option<ColorScheme>,
     /// Optional live-window PNG capture (`None` by default).
     pub capture: Option<CaptureOptions>,
-    /// Optional file path for appending frame and key-to-present timing metrics (`None` by default).
+    /// Optional file path for appending frame timings and a trace of each key press from its event
+    /// to the display (`None` by default).
     pub metrics: Option<PathBuf>,
     /// Reject missing explicitly-configured font families instead of falling back.
     pub strict_fonts: bool,
@@ -721,6 +723,8 @@ struct PresentationDriver {
     last_handed_gen: Option<u64>,
     /// Consecutive transient loss recovery attempts.
     loss_recoveries: u8,
+    /// When the last `draw` got new cells. `None` if it repainted the retained scene or drew nothing.
+    painted: Option<Painted>,
 }
 
 impl PresentationDriver {
@@ -752,13 +756,19 @@ impl PresentationDriver {
         let should_pull = self.frame_ready || self.unpresented;
         let force_repaint = exposed || self.retained_repaint_pending;
         self.frame_ready = false;
+        self.painted = None;
 
         if should_pull {
             let frame_opt = hosted.frame()?;
             let generation = if let Some(frame) = frame_opt {
+                let cells_at = Instant::now();
                 let gen_id = frame.generation;
                 self.last_handed_gen = Some(gen_id);
                 scene.update(fonts, &frame, size);
+                self.painted = Some(Painted {
+                    cells_at,
+                    scene_at: Instant::now(),
+                });
                 Some(gen_id)
             } else {
                 None
@@ -1099,7 +1109,9 @@ struct WindowEntry {
     surface: WindowSurfaceState,
     presentation: PresentationDriver,
     input: InputAdapter,
-    pending_key_at: Option<Instant>,
+    pending_key: Option<PendingKey>,
+    /// Only while the app logs metrics.
+    trace: Option<DisplayTrace>,
     is_primary: bool,
 }
 
@@ -1152,6 +1164,40 @@ impl WindowEntry {
         if viewport.physical_size != desired && self.last_requested_size != Some(desired) {
             self.last_requested_size = Some(desired);
             window.request_physical_size(desired);
+        }
+    }
+
+    /// Log the pending key if the frame just drawn shows it, and forget it once a frame would.
+    fn trace_key(
+        &mut self,
+        id: HostWindowId,
+        metrics: &MetricsLog,
+        step: PresentationStep,
+        draw_at: Instant,
+        pulled_frame: bool,
+    ) {
+        match step {
+            PresentationStep::Presented { .. } => {
+                if let Some(painted) = self.presentation.painted
+                    && let WindowSurfaceState::Configured { target, .. } = &self.surface
+                    && let Some(present) = target.present_timing()
+                    && let Some(trace) = &mut self.trace
+                    && let Some(key) = self.pending_key
+                {
+                    let steps = FrameSteps {
+                        draw_at,
+                        painted,
+                        present,
+                    };
+                    metrics.record_key(id, trace, key, &steps);
+                }
+                // A repaint of the retained scene says nothing about the key.
+                if pulled_frame {
+                    self.pending_key = None;
+                }
+            }
+            PresentationStep::NoPresent(DrawStatus::Continue) => self.pending_key = None,
+            PresentationStep::NoPresent(_) => {}
         }
     }
 
@@ -1628,7 +1674,7 @@ impl DesktopApp {
             }
             Wait::Idle => {
                 entry.presentation.set_frame_ready(false);
-                entry.pending_key_at = None;
+                entry.pending_key = None;
                 capture_deadline.map_or(Schedule::Wait, Schedule::UpdateAt)
             }
         })
@@ -1798,7 +1844,9 @@ impl WindowApp for DesktopApp {
             surface: WindowSurfaceState::Unconfigured(target),
             presentation: PresentationDriver::default(),
             input,
-            pending_key_at: None,
+            pending_key: None,
+            trace: (self.metrics.is_enabled())
+                .then(|| DisplayTrace::new(window.presentation_feedback())),
             is_primary: mounted.is_primary,
         };
         entry.maybe_request_initial_cell_size(
@@ -1837,6 +1885,14 @@ impl WindowApp for DesktopApp {
         }
     }
 
+    fn before_wait(&mut self) {
+        for (id, entry) in &mut self.windows {
+            if let Some(trace) = &mut entry.trace {
+                self.metrics.record_visible(*id, trace);
+            }
+        }
+    }
+
     fn suspend(&mut self) {
         for entry in self.windows.values_mut() {
             let surface = std::mem::replace(&mut entry.surface, WindowSurfaceState::Suspended);
@@ -1866,9 +1922,9 @@ impl WindowApp for DesktopApp {
                 return Ok(Schedule::Wait);
             };
             if let Some(key_at) = update.first_key_at
-                && entry.pending_key_at.is_none()
+                && entry.pending_key.is_none()
             {
-                entry.pending_key_at = Some(key_at);
+                entry.pending_key = Some(PendingKey::new(key_at, update.now));
             }
             for event in update.input {
                 match event {
@@ -1907,6 +1963,9 @@ impl WindowApp for DesktopApp {
                 entry.hosted.dispatch(event);
             }
             let wait = entry.hosted.advance()?;
+            if let Some(key) = &mut entry.pending_key {
+                key.updated();
+            }
             let ops = entry.bridge.flush(&mut update.window, entry.cell_pixels);
             WindowEntry::sync_accessibility(
                 &mut entry.hosted,
@@ -1956,6 +2015,7 @@ impl WindowApp for DesktopApp {
         window: &mut WindowServices<'_>,
         before_present: impl FnOnce(),
     ) -> Result<DrawStatus, DesktopError> {
+        let draw_at = Instant::now();
         match self.gpu_warmup.status() {
             WarmupStatus::Ready => {}
             WarmupStatus::Pending => return Ok(DrawStatus::Complete),
@@ -1974,7 +2034,7 @@ impl WindowApp for DesktopApp {
         };
 
         let mut flushed_ops = Vec::new();
-        let (step, grid, key_at) = {
+        let (step, grid, pulled_frame) = {
             let Some(entry) = self.windows.get_mut(&id) else {
                 return Ok(DrawStatus::Complete);
             };
@@ -1992,6 +2052,7 @@ impl WindowApp for DesktopApp {
                 shared: &mut self.shared_gpu,
                 surface: &mut entry.surface,
             };
+            let trace = &mut entry.trace;
             let step = entry.presentation.draw(
                 &mut entry.hosted,
                 &mut entry.scene,
@@ -1999,7 +2060,12 @@ impl WindowApp for DesktopApp {
                 &mut render_target,
                 size,
                 exposed,
-                before_present,
+                || {
+                    if let Some(trace) = trace {
+                        trace.before_present();
+                    }
+                    before_present();
+                },
                 || {
                     pulled_frame = true;
                     flushed_ops.extend(bridge.flush(window, cell_pixels));
@@ -2010,16 +2076,11 @@ impl WindowApp for DesktopApp {
                 window.set_chrome_background([r, g, b]);
             }
             WindowEntry::sync_accessibility(&mut entry.hosted, window, cell_pixels, pulled_frame);
-            let key_at = match step {
-                PresentationStep::Presented { .. } => entry.pending_key_at.take(),
-                PresentationStep::NoPresent(DrawStatus::Continue) => {
-                    entry.pending_key_at = None;
-                    None
-                }
-                PresentationStep::NoPresent(_) => None,
-            };
-            (step, entry.grid, key_at)
+            (step, entry.grid, pulled_frame)
         };
+        if let Some(entry) = self.windows.get_mut(&id) {
+            entry.trace_key(id, &self.metrics, step, draw_at, pulled_frame);
+        }
 
         if !flushed_ops.is_empty() {
             self.execute_window_ops(flushed_ops, window)?;
@@ -2027,7 +2088,7 @@ impl WindowApp for DesktopApp {
 
         match step {
             PresentationStep::Presented { continue_update } => {
-                self.metrics.record_present(id, viewport, grid, key_at);
+                self.metrics.record_present(id, viewport, grid);
                 self.capture_if_armed(id)?;
                 Ok(if continue_update || self.capture_exit_pending {
                     DrawStatus::Continue
@@ -2051,67 +2112,6 @@ fn round_positive(value: f64) -> u32 {
 
 fn within_rounding(actual: [u32; 2], expected: [u32; 2]) -> bool {
     actual[0].abs_diff(expected[0]) <= 2 && actual[1].abs_diff(expected[1]) <= 2
-}
-
-struct MetricsLog {
-    path: Option<PathBuf>,
-    started_at: Instant,
-    first_frame_logged: bool,
-}
-
-impl MetricsLog {
-    fn new(path: Option<PathBuf>, started_at: Instant) -> Self {
-        Self {
-            path,
-            started_at,
-            first_frame_logged: false,
-        }
-    }
-
-    fn record_present(
-        &mut self,
-        id: HostWindowId,
-        viewport: Viewport,
-        grid: [u16; 2],
-        key_at: Option<Instant>,
-    ) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        let now = Instant::now();
-        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
-            return;
-        };
-        if self.first_frame_logged {
-            let _ = writeln!(
-                file,
-                "frame window={} scale={} width={} height={} cols={} rows={}",
-                id.0,
-                viewport.scale,
-                viewport.physical_size[0],
-                viewport.physical_size[1],
-                grid[0],
-                grid[1]
-            );
-        } else {
-            self.first_frame_logged = true;
-            let cold_us = now.saturating_duration_since(self.started_at).as_micros();
-            let _ = writeln!(
-                file,
-                "first_frame cold_start_us={cold_us} window={} scale={} width={} height={} cols={} rows={}",
-                id.0,
-                viewport.scale,
-                viewport.physical_size[0],
-                viewport.physical_size[1],
-                grid[0],
-                grid[1]
-            );
-        }
-        if let Some(key_at) = key_at {
-            let latency_us = now.saturating_duration_since(key_at).as_micros();
-            let _ = writeln!(file, "key_to_present_us={latency_us}");
-        }
-    }
 }
 
 /// A hosted app's wake callback that wakes its window.

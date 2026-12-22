@@ -1,6 +1,6 @@
 //! A window's surface, and getting the finished target onto it.
 
-use std::fmt;
+use std::{fmt, time::Instant};
 
 use tui_lipan_desktop_text::PixelSize;
 
@@ -38,6 +38,20 @@ where
     }
 }
 
+/// When a frame passed each step on its way out. Submitting commands does not wait for the GPU to
+/// run them, so none of these says when the frame was finished or visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentTiming {
+    /// The scene's commands were submitted.
+    pub drawn: Instant,
+    /// The display system handed over a texture.
+    pub acquired: Instant,
+    /// The copy into that texture was submitted.
+    pub submitted: Instant,
+    /// The texture was queued for display.
+    pub queued: Instant,
+}
+
 /// Whether the window's textures match what the display system wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fit {
@@ -52,6 +66,7 @@ pub(crate) struct WindowSurface {
     presenter: Option<Presenter>,
     configured: Option<(PixelSize, bool)>,
     fit: Fit,
+    timing: Option<PresentTiming>,
 }
 
 impl WindowSurface {
@@ -64,11 +79,16 @@ impl WindowSurface {
             presenter: None,
             configured: None,
             fit: Fit::Unknown,
+            timing: None,
         })
     }
 
     pub(crate) fn surface(&self) -> &wgpu::Surface<'static> {
         &self.surface
+    }
+
+    pub(crate) fn timing(&self) -> Option<PresentTiming> {
+        self.timing
     }
 
     fn configure(
@@ -146,6 +166,7 @@ impl WindowSurface {
         transparent: bool,
         before_present: impl FnOnce(),
     ) -> Result<Outcome, RenderError> {
+        let drawn = Instant::now();
         for _ in 0..ATTEMPTS {
             if self.configured != Some((target.size, transparent)) {
                 self.configure(gpu, target.size, transparent)?;
@@ -172,12 +193,20 @@ impl WindowSurface {
                     continue;
                 }
             };
+            let acquired = Instant::now();
             if let Some(presenter) = &self.presenter {
                 presenter.copy(gpu, target, &texture.texture);
             }
             gpu.check()?;
+            let submitted = Instant::now();
             before_present();
             gpu.queue.present(texture);
+            self.timing = Some(PresentTiming {
+                drawn,
+                acquired,
+                submitted,
+                queued: Instant::now(),
+            });
             match (suboptimal, self.fit) {
                 (false, _) => self.fit = Fit::Good,
                 (true, Fit::Good) => {

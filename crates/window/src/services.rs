@@ -17,6 +17,7 @@ use crate::chrome::{self, MacosTitlebar};
 use crate::clipboard::ClipboardService;
 use crate::host::{Viewport, WindowOptions, combine_insets};
 use crate::notification::NotificationService;
+use crate::presentation::PresentationFeedback;
 use crate::url::UrlOpener;
 
 /// Errors reported by native host services.
@@ -438,6 +439,11 @@ impl<'a> WindowServices<'a> {
     /// Non-blocking desktop notification service.
     pub fn notifications(&self) -> &NotificationService {
         self.notifications
+    }
+
+    /// Reports when this window's frames were shown. `None` where the platform cannot tell.
+    pub fn presentation_feedback(&self) -> Option<PresentationFeedback> {
+        PresentationFeedback::new(&self.state.display, self.window)
     }
 
     /// Current window viewport in physical pixels and scale factor.

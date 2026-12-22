@@ -32,3 +32,4 @@ pub use scene::{
     Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface,
     SurfaceId, SurfaceShadow,
 };
+pub use window::PresentTiming;
