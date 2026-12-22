@@ -910,7 +910,9 @@ def measure_trace(sway: HeadlessSway, bench_bin: Path, inject_bin: Path, runs: i
 
     out: dict[str, Any] = {"runs": [], "keys": []}
     for idx in range(runs):
-        keys, sent, _ = run(f"trace_{idx}", key_count, False)
+        keys, sent, log = run(f"trace_{idx}", key_count, False)
+        adapter = re.search(r"tui-lipan-desktop: (.* adapter .*)", log.read_text(errors="replace"))
+        out["adapter"] = adapter.group(1) if adapter else "unknown"
         shown = [k for k in keys if "visible" in k["steps"]]
         queued = dist_dict([k["steps"]["queued"] / 1000.0 for k in keys if k["steps"]])
         visible = dist_dict([k["steps"]["visible"] / 1000.0 for k in shown])
@@ -935,6 +937,8 @@ def render_trace(r: dict[str, Any], keys_per_run: int) -> list[str]:
         "",
         f"Workload: `gate_b_bench --mode input`, {keys_per_run} separate key presses per run from `inject-keys`, "
         "spread over the refresh interval. No protocol logging. Times are from the injector's send.",
+        "",
+        f"Rendered on: {r['adapter']}.",
         "",
         "| Boundary | Time since the one before it goes to | Step p50 / p95 / p99 / max | Since injection p50 / p99 |",
         "| --- | --- | ---: | ---: |",
