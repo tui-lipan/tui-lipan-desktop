@@ -699,6 +699,7 @@ fn map_role(semantic: &SemanticNode, parent_role: Option<SemanticRole>) -> Role 
         SemanticRole::Alert => Role::Alert,
         SemanticRole::ProgressBar => Role::ProgressIndicator,
         SemanticRole::Slider => Role::Slider,
+        SemanticRole::SpinButton => Role::SpinButton,
         SemanticRole::ScrollView => {
             if semantic.text.is_some() {
                 Role::Document
@@ -739,9 +740,15 @@ fn apply_identity_and_states(node: &mut Node, semantic: &SemanticNode, role: Rol
         (None, None) => {}
     }
     if let Some(range) = semantic.range {
-        node.set_numeric_value(range.value);
-        node.set_min_numeric_value(range.min);
-        node.set_max_numeric_value(range.max);
+        if let Some(value) = range.value {
+            node.set_numeric_value(value);
+        }
+        if let Some(min) = range.min {
+            node.set_min_numeric_value(min);
+        }
+        if let Some(max) = range.max {
+            node.set_max_numeric_value(max);
+        }
         if let Some(step) = range.step {
             node.set_numeric_value_step(step);
         }
@@ -815,7 +822,7 @@ fn apply_actions(node: &mut Node, semantic: &SemanticNode) {
                 node.add_action(Action::SetValue);
                 if matches!(
                     semantic.role,
-                    SemanticRole::TextBox | SemanticRole::TextArea
+                    SemanticRole::TextBox | SemanticRole::TextArea | SemanticRole::SpinButton
                 ) {
                     node.add_action(Action::ReplaceSelectedText);
                 }
@@ -1151,7 +1158,7 @@ mod linux_status {
 
 #[cfg(test)]
 mod tests {
-    use accesskit_consumer::{NodeRef, Tree as ConsumerTree, TreeChangeHandler};
+    use accesskit_consumer::{FilterResult, NodeRef, Tree as ConsumerTree, TreeChangeHandler};
     use tui_lipan::Mockup;
     use tui_lipan::host::{HostEvent, HostProfile, HostedApp, PixelSize, PresentOutcome, Wait};
     use tui_lipan::prelude::*;
@@ -1475,6 +1482,36 @@ mod tests {
         assert_eq!(image.label().as_deref(), Some("Chart"));
         let summary = image.description().expect("summary");
         assert!(summary.contains("Load: latest 3"), "{summary}");
+    }
+
+    #[test]
+    fn a_number_input_is_an_editable_spin_button_with_its_limits() {
+        let app = hosted_view(
+            NumberInput::new(7.0)
+                .min(0.0)
+                .step(0.5)
+                .on_change(Callback::new(|_| {})),
+        );
+        let update = view_update(&mut AccessibilityTree::new(), &app);
+        let consumer = ConsumerTree::new(update, true);
+        let number = find_consumer_node(consumer.state().root(), &|n| n.role() == Role::SpinButton)
+            .expect("number input");
+        assert_eq!(number.numeric_value(), Some(7.0));
+        assert_eq!(number.min_numeric_value(), Some(0.0));
+        assert_eq!(number.max_numeric_value(), None);
+        assert_eq!(number.numeric_value_step(), Some(0.5));
+        assert_eq!(number.document_range().text(), "7");
+        for action in [
+            Action::Increment,
+            Action::Decrement,
+            Action::SetValue,
+            Action::ReplaceSelectedText,
+        ] {
+            assert!(
+                number.supports_action(action, &|_| FilterResult::Include),
+                "{action:?}"
+            );
+        }
     }
 
     /// Orca reads every line that overlaps the widget as if it were on screen.

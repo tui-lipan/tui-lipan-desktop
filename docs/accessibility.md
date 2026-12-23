@@ -9,8 +9,8 @@ connects.
 ## What is exposed
 
 - **Controls and structure**: roles, accessible names, descriptions, values, checked/selected/
-  expanded/disabled/read-only/invalid/busy/modal states, numeric ranges (`Slider`, `ProgressBar`),
-  tables with column headers, tab lists, lists, trees, links, and focus.
+  expanded/disabled/read-only/invalid/busy/modal states, numeric ranges (`Slider`, `NumberInput`,
+  `ProgressBar`), tables with column headers, tab lists, lists, trees, links, and focus.
 - **Editable text**: `Input` and `TextArea` expose text runs, caret position, and selection ranges.
   Masked inputs expose their mask character rather than the underlying secret; sensitive inputs
   expose no text.
