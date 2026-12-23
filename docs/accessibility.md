@@ -58,23 +58,24 @@ wakeups or frames.
 
 ## Screen reader results
 
-Checked with Orca 51.2 on Wayland (headless Sway 1.12) and tui-lipan `b2ff3a21`. Orca got its key
-events from a stand-in for the compositor's keyboard monitor, which Sway lacks. VoiceOver, Narrator
-and NVDA are unchecked.
+Checked with Orca 51.2 on Wayland (headless Sway 1.12) and a tui-lipan build with
+[#761](https://github.com/tui-lipan/tui-lipan/issues/761) to
+[#764](https://github.com/tui-lipan/tui-lipan/issues/764) fixed. Orca got its key events from a
+stand-in for the compositor's keyboard monitor, which Sway lacks. VoiceOver, Narrator and NVDA are
+unchecked.
 
 | Task | Orca |
 | --- | --- |
-| Hear each form label once | Yes for `Input`, `Checkbox` and `Slider`. `Select` says its label twice. |
-| Hear an error when it appears | Yes for `Select`. An `Input` error is read only when the field gets the focus. |
+| Hear each form label once | Yes. In a `Radio`, the group's label is repeated with each option. |
+| Hear an error once when it appears | Yes, with the focus in the field or elsewhere |
 | Hear a tooltip on its control | Yes |
 | Hear whether a popover is open | No. Focus moving in and out is read, the state is not. |
-| Hear the active palette result from the query | With the arrow keys. Typing is silent when a new match takes the active row. |
+| Hear the active palette result from the query | Yes, while typing and with the arrow keys |
 | Read a chart summary, silent on updates | Yes, with Orca's object navigation |
-| Tell added from removed diff lines | Yes, with Say All, flat review, or the arrow keys in a `DocumentView` diff |
+| Tell added from removed diff lines | Yes, with the arrow keys, Say All or flat review |
+| Hear the option an arrow key selects in a `Radio` | Yes |
 
 ## Current limits
 
 - Terminal panes expose the visible viewport rather than full scrollback history.
-- The default `DiffView` ignores the arrow and page keys, so flat review reaches only the lines on
-  screen.
-- On Linux, AccessKit does not report expanded or invalid states.
+- On Linux, AccessKit does not report expanded or invalid states, or which options form a group.
