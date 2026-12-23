@@ -14,6 +14,7 @@ connects.
 - **Editable text**: `Input` and `TextArea` expose text runs, caret position, and selection ranges.
   Masked inputs expose their mask character rather than the underlying secret; sensitive inputs
   expose no text.
+- **Diffs**: each `DiffView` line is read after its line number and change sign, such as `12 +`.
 - **Terminal panes**: embedded `Terminal` panes expose their visible viewport rows, soft-wrap
   breaks, cursor position, and active viewport selection as read-only multi-line text.
 - **Live regions**: nodes marked polite or assertive announce text changes to assistive technology.

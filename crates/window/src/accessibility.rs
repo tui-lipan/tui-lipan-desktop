@@ -15,7 +15,7 @@ use tui_lipan::automation::{
     SemanticText, SemanticTextPosition, SemanticTree,
 };
 use tui_lipan::host::{HostSemanticAction, HostSemanticActionKind, SemanticScrollDirection};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
@@ -29,6 +29,8 @@ enum NodeKey {
     WindowRoot,
     Semantic(SemanticNodeId),
     TextRun(SemanticNodeId, usize),
+    /// The gutter text in front of the line's `TextRun`.
+    TextMarker(SemanticNodeId, usize),
 }
 
 /// Pure, headless-testable incremental builder and differ from [`SemanticTree`] to AccessKit
@@ -299,7 +301,7 @@ impl AccessibilityTree {
 
     pub(crate) fn translate_action(&self, request: &ActionRequest) -> Option<HostSemanticAction> {
         let target = match self.id_to_key.get(&request.target_node)? {
-            NodeKey::Semantic(id) | NodeKey::TextRun(id, _) => *id,
+            NodeKey::Semantic(id) | NodeKey::TextRun(id, _) | NodeKey::TextMarker(id, _) => *id,
             NodeKey::WindowRoot => return None,
         };
 
@@ -346,12 +348,15 @@ impl AccessibilityTree {
     }
 
     fn resolve_text_position(&self, pos: TextPosition) -> Option<(SemanticNodeId, usize)> {
-        let NodeKey::TextRun(owner, line_idx) = self.id_to_key.get(&pos.node).copied()? else {
-            return None;
+        let (owner, line_idx, character) = match *self.id_to_key.get(&pos.node)? {
+            NodeKey::TextRun(owner, line_idx) => (owner, line_idx, pos.character_index),
+            // The widget has no positions inside a marker, only the start of its line.
+            NodeKey::TextMarker(owner, line_idx) => (owner, line_idx, 0),
+            NodeKey::WindowRoot | NodeKey::Semantic(_) => return None,
         };
         let starts = self.text_line_starts.get(&owner)?;
         let line_start = *starts.get(line_idx)?;
-        Some((owner, line_start.saturating_add(pos.character_index)))
+        Some((owner, line_start.saturating_add(character)))
     }
 
     fn id_for(&mut self, key: NodeKey) -> NodeId {
@@ -435,6 +440,11 @@ impl AccessibilityTree {
         id
     }
 
+    /// Builds one `TextRun` per line, after a run of its own for the line's marker.
+    ///
+    /// Platform adapters read out only the text of runs and drop every other property a run has, so
+    /// a marker has to be text to be read with its line. Carets and selections name a run and a
+    /// character in it, which a separate marker run leaves alone.
     fn build_text_runs(
         &mut self,
         semantic: &SemanticNode,
@@ -443,12 +453,11 @@ impl AccessibilityTree {
         built: &mut HashMap<NodeId, Node>,
         live_keys: &mut HashSet<NodeKey>,
     ) -> (Vec<NodeId>, Option<TextSelection>, Vec<usize>) {
+        let mut child_ids = Vec::with_capacity(text.lines.len());
         let mut run_ids = Vec::with_capacity(text.lines.len());
         let mut line_starts = Vec::with_capacity(text.lines.len());
         let mut flat_offset = 0usize;
         let line_count = text.lines.len();
-        #[allow(clippy::cast_precision_loss)]
-        let cell_w = cell_pixels[0].max(1) as f32;
 
         for (line_idx, line) in text.lines.iter().enumerate() {
             line_starts.push(flat_offset);
@@ -458,37 +467,29 @@ impl AccessibilityTree {
                 run_value.push('\n');
             }
 
-            let mut char_lengths = Vec::with_capacity(run_value.len());
-            let mut char_positions = Vec::with_capacity(run_value.len());
-            let mut char_widths = Vec::with_capacity(run_value.len());
-            let mut x_px = 0.0_f32;
-            for ch in run_value.chars() {
-                char_lengths.push(u8::try_from(ch.len_utf8()).unwrap_or(1));
-                char_positions.push(x_px);
-                let width_px = if ch == '\n' {
-                    0.0
-                } else {
-                    #[allow(clippy::cast_precision_loss)]
-                    let cols = ch.width().unwrap_or(0) as f32;
-                    cols * cell_w
-                };
-                char_widths.push(width_px);
-                x_px += width_px;
-            }
-
             let run_key = NodeKey::TextRun(semantic.id, line_idx);
             live_keys.insert(run_key);
             let run_id = self.id_for(run_key);
-
-            let mut run_node = Node::new(Role::TextRun);
-            run_node.set_value(run_value);
-            run_node.set_text_direction(TextDirection::LeftToRight);
-            run_node.set_character_lengths(char_lengths);
-            run_node.set_character_positions(char_positions);
-            run_node.set_character_widths(char_widths);
             let run_rect = line.bounds.unwrap_or(semantic.bounds);
-            run_node.set_bounds(cell_rect_to_pixels(run_rect, cell_pixels));
+            let mut run_node = text_run(run_value, run_rect, cell_pixels);
+
+            if let Some(marker) = &line.marker {
+                let marker_key = NodeKey::TextMarker(semantic.id, line_idx);
+                live_keys.insert(marker_key);
+                let marker_id = self.id_for(marker_key);
+                let value = format!("{marker} ");
+                let rect = line.bounds.map_or(semantic.bounds, |bounds| {
+                    gutter_rect(bounds, semantic.bounds, value.width())
+                });
+                let mut marker_node = text_run(value, rect, cell_pixels);
+                marker_node.set_next_on_line(run_id);
+                run_node.set_previous_on_line(marker_id);
+                built.insert(marker_id, marker_node);
+                child_ids.push(marker_id);
+            }
+
             built.insert(run_id, run_node);
+            child_ids.push(run_id);
             run_ids.push(run_id);
 
             let line_chars = line.text.chars().count();
@@ -508,7 +509,45 @@ impl AccessibilityTree {
             })
         });
 
-        (run_ids, selection, line_starts)
+        (child_ids, selection, line_starts)
+    }
+}
+
+/// A run of left-to-right text whose characters fill cells from the left edge of `rect`.
+fn text_run(value: String, rect: tui_lipan::Rect, cell_pixels: [u32; 2]) -> Node {
+    #[allow(clippy::cast_precision_loss)]
+    let cell_w = cell_pixels[0].max(1) as f32;
+    let mut lengths = Vec::with_capacity(value.len());
+    let mut positions = Vec::with_capacity(value.len());
+    let mut widths = Vec::with_capacity(value.len());
+    let mut x_px = 0.0_f32;
+    for ch in value.chars() {
+        lengths.push(u8::try_from(ch.len_utf8()).unwrap_or(1));
+        positions.push(x_px);
+        #[allow(clippy::cast_precision_loss)]
+        let width_px = ch.width().unwrap_or(0) as f32 * cell_w;
+        widths.push(width_px);
+        x_px += width_px;
+    }
+
+    let mut node = Node::new(Role::TextRun);
+    node.set_value(value);
+    node.set_text_direction(TextDirection::LeftToRight);
+    node.set_character_lengths(lengths);
+    node.set_character_positions(positions);
+    node.set_character_widths(widths);
+    node.set_bounds(cell_rect_to_pixels(rect, cell_pixels));
+    node
+}
+
+/// The `width` cells directly left of `line`, as far as `widget` reaches.
+fn gutter_rect(line: tui_lipan::Rect, widget: tui_lipan::Rect, width: usize) -> tui_lipan::Rect {
+    let width = i16::try_from(width).unwrap_or(i16::MAX);
+    let x = line.x.saturating_sub(width).max(widget.x).min(line.x);
+    tui_lipan::Rect {
+        x,
+        w: line.x.abs_diff(x),
+        ..line
     }
 }
 
@@ -1082,6 +1121,7 @@ mod linux_status {
 #[cfg(test)]
 mod tests {
     use accesskit_consumer::{NodeRef, Tree as ConsumerTree, TreeChangeHandler};
+    use tui_lipan::Mockup;
     use tui_lipan::host::{HostEvent, HostProfile, HostedApp, PixelSize, PresentOutcome, Wait};
     use tui_lipan::prelude::*;
 
@@ -1372,6 +1412,105 @@ mod tests {
             assert_eq!(heard.0.last().map(String::as_str), Some(expected));
         }
         assert_eq!(heard.0.len(), 2);
+    }
+
+    /// Hosts a view that never changes on 40×8 cells of 10×20 pixels.
+    fn hosted_view(view: impl Into<Element>) -> HostedApp<impl Component> {
+        let view = view.into();
+        let cell = PixelSize {
+            width: 10,
+            height: 20,
+        };
+        let profile = HostProfile::new(40, 8, cell);
+        let root = Mockup::new(move || view.clone());
+        let mut app = HostedApp::new(App::new(), root, (), profile, ()).expect("hosted app");
+        pump_hosted(&mut app);
+        app
+    }
+
+    fn view_update(builder: &mut AccessibilityTree, app: &HostedApp<impl Component>) -> TreeUpdate {
+        builder
+            .build_update(&app.semantics(), "Demo", [10, 20], [400, 160], [0, 0])
+            .expect("tree update")
+    }
+
+    /// A reader moving by line hears the sign in the gutter, and positions still count the
+    /// characters of the line alone.
+    #[test]
+    fn diff_markers_are_read_with_their_line_and_shift_no_position() {
+        let mut app = hosted_view(
+            DiffView::new()
+                .before("one\ntwo\n")
+                .after("one\nTWO\n")
+                .mode(DiffViewMode::Unified),
+        );
+        let mut builder = AccessibilityTree::new();
+        let mut consumer = ConsumerTree::new(view_update(&mut builder, &app), true);
+        let is_pane = |n: &NodeRef| n.role() == Role::MultilineTextInput;
+
+        let pane = find_consumer_node(consumer.state().root(), &is_pane).expect("diff pane");
+        let mut heard = Vec::new();
+        let mut line = pane.document_range().start();
+        while !line.is_document_end() {
+            let mut range = line.to_degenerate_range();
+            line = line.forward_to_line_end();
+            range.set_end(line);
+            heard.push(range.text());
+            line = line.biased_to_start();
+        }
+        assert_eq!(heard, ["1 one\n", "2 - two\n", "2 + TWO"]);
+
+        // Select from the marker of the removed line to the end of "tw".
+        let pane_id = app
+            .semantics()
+            .nodes()
+            .find(|n| n.role == SemanticRole::TextArea)
+            .expect("diff pane")
+            .id;
+        let id = |key: NodeKey| *builder.key_to_id.get(&key).expect("node");
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: TreeId::ROOT,
+            target_node: id(NodeKey::Semantic(pane_id)),
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: id(NodeKey::TextMarker(pane_id, 1)),
+                    character_index: 1,
+                },
+                focus: TextPosition {
+                    node: id(NodeKey::TextRun(pane_id, 1)),
+                    character_index: 2,
+                },
+            })),
+        };
+        let action = builder.translate_action(&request).expect("translated");
+        // "one\n" is 4 characters.
+        assert_eq!(
+            action.kind,
+            HostSemanticActionKind::SetTextSelection {
+                anchor: 4,
+                focus: 6,
+            }
+        );
+
+        app.dispatch(HostEvent::SemanticAction(action));
+        pump_hosted(&mut app);
+        let diff = view_update(&mut builder, &app);
+        consumer.update_and_process_changes(diff, &mut NoopHandler);
+        let pane = find_consumer_node(consumer.state().root(), &is_pane).expect("diff pane");
+        let selection = pane.text_selection().expect("selection");
+        assert_eq!(selection.text(), "tw");
+        let bounds = app
+            .semantics()
+            .nodes()
+            .find_map(|n| n.text.as_ref()?.lines[1].bounds)
+            .expect("line bounds");
+        let left = f64::from(bounds.x) * 10.0;
+        let top = f64::from(bounds.y) * 20.0;
+        assert_eq!(
+            selection.bounding_boxes(),
+            [accesskit::Rect::new(left, top, left + 20.0, top + 20.0)]
+        );
     }
 
     #[test]
