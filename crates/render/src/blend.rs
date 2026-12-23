@@ -11,7 +11,7 @@
 
 use crate::{
     area::Area,
-    layout,
+    glass, layout,
     scene::{BackdropTransform, Rgba, Scene},
 };
 
@@ -119,11 +119,12 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
         return apply_backdrops(scene, None, scene.background);
     };
     let own = top.rows.get(row).and_then(|row| row.background(column));
-    if let Some(color) = own
-        && (color.0[3] == u8::MAX
-            || (scene.background.0[3] < u8::MAX && color.0[3] == scene.background.0[3]))
+    if let Some(run) = own
+        && run.glass.is_none()
+        && (run.color.0[3] == u8::MAX
+            || (scene.background.0[3] < u8::MAX && run.color.0[3] == scene.background.0[3]))
     {
-        return apply_backdrops(scene, Some(surface), color);
+        return apply_backdrops(scene, Some(surface), run.color);
     }
     let cell = layout::cells(
         top,
@@ -133,6 +134,11 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
     );
     let x = i32::midpoint(cell.left, cell.right);
     let y = i32::midpoint(cell.top, cell.bottom);
+    if let Some(run) = own
+        && let Some(coverage) = run.glass
+    {
+        return glass::at(scene, surface, x, y, run.color, coverage);
+    }
     let mut below = Linear::new(apply_backdrops(scene, None, scene.background));
     for (index, lower) in scene.surfaces.iter().enumerate().take(surface) {
         if !Area::from(lower.clip).contains(x, y) {
@@ -140,16 +146,23 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
         }
         let covering = layout::cell_at(lower, x, y, &scene.metrics)
             .and_then(|(row, column)| lower.rows.get(row)?.background(column));
-        if let Some(color) = covering {
-            let mut color = apply_backdrops(scene, Some(index), color);
+        if let Some(run) = covering {
+            let mut color = match run.glass {
+                Some(coverage) => {
+                    let mut color = glass::at(scene, index, x, y, run.color, coverage);
+                    color.0[3] = u8::MAX;
+                    color
+                }
+                None => apply_backdrops(scene, Some(index), run.color),
+            };
             if scene.background.0[3] < u8::MAX && color.0[3] == scene.background.0[3] {
                 color.0[3] = u8::MAX;
             }
             below = below.under(color, layout::opacity(lower));
         }
     }
-    own.map_or(below, |color| {
-        below.under(apply_backdrops(scene, Some(surface), color), 1.0)
+    own.map_or(below, |run| {
+        below.under(apply_backdrops(scene, Some(surface), run.color), 1.0)
     })
     .encode()
 }

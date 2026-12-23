@@ -182,10 +182,10 @@ pub struct Row {
 
 impl Row {
     /// The background of a cell, when the row paints one.
-    pub(crate) fn background(&self, column: u16) -> Option<Rgba> {
+    pub(crate) fn background(&self, column: u16) -> Option<&BackgroundRun> {
         let after = (self.backgrounds).partition_point(|run| run.columns.start <= column);
         let run = self.backgrounds.get(after.checked_sub(1)?)?;
-        run.columns.contains(&column).then_some(run.color)
+        run.columns.contains(&column).then_some(run)
     }
 }
 
@@ -194,6 +194,10 @@ impl Row {
 pub struct BackgroundRun {
     pub columns: Range<u16>,
     pub color: Rgba,
+    /// For a translucent panel, how much of the backgrounds below [`Self::color`] hides, out of
+    /// 255. Text, images and shadows below never show through. `None` for every other run, which
+    /// covers what is below as its color's alpha says.
+    pub glass: Option<u8>,
 }
 
 /// A placed glyph. The color tints masks; color glyphs ignore it.

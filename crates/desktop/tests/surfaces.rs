@@ -2076,3 +2076,67 @@ fn overlay_chrome_opt_in_rounds_and_shadows_overlays_with_zero_motion_cells() {
         "opt-in rounded clips and shadows must visibly change overlay pixels compared to default"
     );
 }
+
+// --- Translucent toast scenario ---
+
+struct GlassToastScenario;
+
+impl Component for GlassToastScenario {
+    type Message = ();
+    type Properties = ();
+    type State = ();
+
+    fn create_state(&self, (): &()) {}
+
+    fn init(&mut self, ctx: &mut Context<Self>) -> Update {
+        let instant = TransitionConfig {
+            duration: Duration::ZERO,
+            easing: Easing::Linear,
+        };
+        ctx.toast().push(
+            Toast::new("Glass toast")
+                .frame_style(
+                    Style::new()
+                        .fg(Color::Rgb(120, 180, 250))
+                        .bg_alpha(Color::Rgb(30, 40, 60), 0.8),
+                )
+                .message_style(Style::new().fg(Color::Rgb(230, 230, 230)))
+                .duration(30.0)
+                .animation(VisibilityAnimation::new().enter(instant).exit(instant)),
+        );
+        Update::none()
+    }
+
+    fn update(&mut self, (): (), _ctx: &mut Context<Self>) -> Update {
+        Update::none()
+    }
+
+    fn view(&self, _ctx: &Context<Self>) -> Element {
+        let row = |bg| Text::new("M".repeat(40)).style(Style::new().bg(bg).fg(Color::White));
+        VStack::new()
+            .children((0..6).map(|index| {
+                Element::from(row(if index % 2 == 0 {
+                    Color::Rgb(250, 250, 250)
+                } else {
+                    Color::Rgb(160, 30, 30)
+                }))
+            }))
+            .into()
+    }
+}
+
+/// A translucent toast on its own surface comes out as it does flattened into one: tinted by the
+/// row backgrounds behind it, with none of their text showing.
+#[test]
+fn translucent_toast_splits_with_pixel_parity() {
+    let mut single = DrivenHost::new(GlassToastScenario, 40, 6, 1, true);
+    let mut multi = DrivenHost::new(GlassToastScenario, 40, 6, 16, true);
+    single.step_frame().expect("single frame");
+    let (surfaces, _) = multi.step_frame().expect("multi frame");
+    assert_eq!(surfaces, 2, "the toast has a surface of its own");
+    let (single, multi) = (single.pixels(), multi.pixels());
+    let worst = (single.iter().zip(&multi))
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(worst <= Some(1), "channels differ by up to {worst:?}");
+}

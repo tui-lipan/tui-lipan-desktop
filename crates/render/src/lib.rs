@@ -7,6 +7,7 @@ mod area;
 mod blend;
 mod damage;
 mod error;
+mod glass;
 mod glyphs;
 mod gpu;
 mod layout;

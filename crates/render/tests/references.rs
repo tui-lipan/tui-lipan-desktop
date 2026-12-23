@@ -17,9 +17,10 @@ use support::{
     renderer, rgb, scene,
 };
 use tui_lipan_desktop_render::{
-    Cursor, CursorShape, DecorationKind, ImagePlane, Pixels, RecolorArea, RecolorId, Renderer, Rgba,
+    Cursor, CursorShape, Damage, DecorationKind, ImagePlane, Pixels, RecolorArea, RecolorId,
+    Renderer, Rgba,
 };
-use tui_lipan_desktop_text::{FaceStyle, PixelOffset, PixelRect, PixelSize};
+use tui_lipan_desktop_text::{FaceStyle, Fonts, PixelOffset, PixelRect, PixelSize};
 
 /// Largest difference of a channel that still counts as the same color.
 const TOLERANCE: u8 = 2;
@@ -1197,5 +1198,105 @@ fn translucent_fill_glyph_replaces_the_background_under_it() {
                 "{label} row {row}: got {got:?}, expected {expected:?}"
             );
         }
+    }
+}
+
+/// Glass mixes with the backgrounds below, in sRGB, wherever they change, and hides the text there.
+/// Over a translucent window it mixes the alphas too, and a partial redraw does not add to them.
+#[test]
+fn glass_mixes_with_backgrounds_below_and_hides_their_text() {
+    let mut fonts = fonts(1.0);
+    let panel = rgb(0x0014_1e28);
+    for (window, left_mix, right_mix) in [
+        // 0.8 of the panel and 0.2 of what is below.
+        (rgb(0x0000_0000), [66, 24, 32, 255], [16, 74, 82, 255]),
+        // The left half keeps the window's alpha: 0.8 * 255 + 0.2 * 100.
+        (Rgba([250, 0, 0, 100]), [41, 27, 36, 224], [16, 74, 82, 255]),
+    ] {
+        let left = if window.0[3] == 255 {
+            rgb(0x00fa_0000)
+        } else {
+            window
+        };
+        let right = rgb(0x0000_fafa);
+        let mut scene = scene(&fonts, 10, 4, window);
+        let base = |fonts: &mut Fonts, left: Rgba| {
+            (0..4)
+                .map(|_| {
+                    Line::default()
+                        .background(0..5, left)
+                        .background(5..10, right)
+                        .regular(fonts, 0, "MMMMMMMMMM", rgb(0x00ff_ffff))
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = base(&mut fonts, left);
+        add(&mut scene, 1, (0.0, 0.0), 10, rows);
+        let rows = (0..2)
+            .map(|_| Line::default().glass(0..6, panel, 204))
+            .collect();
+        let (cw, ch) = (scene.metrics.cell.width, scene.metrics.cell.height);
+        // Off the cell grid, so the change below falls inside a cell of the glass.
+        let (x, y) = (2 * cw + 3, ch + 5);
+        let as_f32 = |v: u32| f32::from(u16::try_from(v).expect("small test pixel"));
+        add(&mut scene, 2, (as_f32(x), as_f32(y)), 6, rows);
+
+        for radius in [0.0, 4.0] {
+            scene.surfaces[1].corner_radius = radius;
+            let mut partial = renderer();
+            let pixels = draw(&mut partial, &mut fonts, &scene);
+            for py in y + 5..y + 2 * ch - 5 {
+                for px in x..x + 6 * cw {
+                    let expected = if px < 5 * cw { left_mix } else { right_mix };
+                    let got = pixel_at(&pixels, px, py);
+                    assert!(
+                        (0..4).all(|c| got[c].abs_diff(expected[c]) <= 1),
+                        "radius {radius} ({px}, {py}): got {got:?}, expected {expected:?}"
+                    );
+                }
+            }
+
+            let mut changed = scene.clone();
+            changed.surfaces[0].rows[1] = base(&mut fonts, right).swap_remove(0).0;
+            changed.surfaces[0].damage = Damage::Rows(vec![1]);
+            changed.surfaces[1].damage = Damage::None;
+            let redrawn = draw(&mut partial, &mut fonts, &changed);
+            let full = draw(&mut renderer(), &mut fonts, &changed);
+            assert!(redrawn.rgba == full.rgba, "radius {radius}: partial redraw");
+        }
+    }
+}
+
+#[test]
+fn glass_mixes_through_glass_and_fading_surfaces_below() {
+    let mut fonts = fonts(1.0);
+    let mut scene = scene(&fonts, 6, 1, rgb(0x0000_0000));
+    let base = Line::default().background(0..6, rgb(0x00fa_0000));
+    add(&mut scene, 1, (0.0, 0.0), 6, vec![base]);
+    // Half faded over the first two columns: [125, 0, 125].
+    let fading = Line::default().background(0..2, rgb(0x0000_00fa));
+    add(&mut scene, 2, (0.0, 0.0), 2, vec![fading]);
+    scene.surfaces[1].opacity = 0.5;
+    let lower = Line::default().glass(0..4, rgb(0x0014_1e28), 204);
+    add(&mut scene, 3, (0.0, 0.0), 4, vec![lower]);
+    let x = f32::from(u16::try_from(scene.metrics.cell.width * 2).expect("small"));
+    let upper = Line::default().glass(0..4, rgb(0x0000_c800), 51);
+    add(&mut scene, 4, (x, 0.0), 4, vec![upper]);
+
+    let pixels = draw(&mut renderer(), &mut fonts, &scene);
+    for (column, expected) in [
+        // 0.8 of the lower panel over the faded color.
+        (1, [41, 24, 57, 255]),
+        // 0.2 of the upper panel over the lower one's [66, 24, 32].
+        (3, [53, 59, 26, 255]),
+        // The upper panel over the base alone.
+        (5, [200, 40, 0, 255]),
+    ] {
+        let x = column * scene.metrics.cell.width + scene.metrics.cell.width / 2;
+        let got = pixel_at(&pixels, x, scene.metrics.cell.height / 2);
+        assert!(
+            (0..4).all(|c| got[c].abs_diff(expected[c]) <= 1),
+            "column {column}: got {got:?}, expected {expected:?}"
+        );
     }
 }

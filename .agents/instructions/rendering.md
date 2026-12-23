@@ -31,7 +31,10 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 - Transparency is carried by `CellRef::is_transparent()`, separate from `Color::Reset`. On surfaces
   above surface `0`, transparent cells are skipped; painted `Color::Reset` cells resolve to
   `frame_bg` on any surface. Layered surfaces on translucent windows keep a separate mask for
-  backgrounds that replace the destination, including zero-alpha backgrounds. Design:
+  backgrounds that replace the destination, including zero-alpha backgrounds.
+- Glass (`Surface::glass`, `BackgroundRun::glass`) mixes with the backgrounds below in sRGB, never
+  with their text, images or shadows. `glass.rs` works its colors out from the scene, not from drawn
+  pixels, so what is below may be culled. Design:
   [dev/design/surfaces.md](../../dev/design/surfaces.md).
 - Pixel content obeys clips and occlusion from the frame. Nothing drawn in pixels may cover a
   surface above it.
