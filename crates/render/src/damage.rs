@@ -554,6 +554,7 @@ mod tests {
             backgrounds: vec![BackgroundRun {
                 columns,
                 color: COLOR,
+                glass: None,
             }],
             ..Row::default()
         }

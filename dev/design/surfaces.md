@@ -308,6 +308,27 @@ palettes, toasts, and popovers) are strictly opt-in from `tui-lipan` and off by 
     full cell box (so overlays sliding across a viewport edge do not acquire fake corners at the
     window border).
 
+## Glass
+
+An overlay with a translucent background (a toast on `bg_alpha`), or with none, tints what it covers
+in a terminal: each cell mixes with the background below it, and the text below is gone. On its own
+surface it keeps that look:
+
+- **Frame contract**: `tui_lipan::host::Surface::glass` names the cell background that is glass, the
+  panel's color and its alpha. Overlays with a transparent root leave their unpainted cells
+  transparent instead. Both used to merge the overlay, and everything below it, into surface `0`,
+  which took the rounded corners and shadows off all of them.
+- **Scene**: `FrameScene` marks those runs with `BackgroundRun::glass`. The run's color keeps the
+  alpha `translucent_cells` gives it as a panel, apart from how much of what is below it hides.
+- **Rendering (`glass.rs`)**: `resolve` walks the runs of the surfaces below, topmost first, and
+  splits a glass run into solid pieces that do not overlap, so pieces follow surfaces off the cell
+  grid and never add up alpha on a translucent window. It reads the scene rather than the target:
+  the text and shadows below cannot show through, and a rounded surface below counts as square.
+  Colors mix in encoded sRGB, as in a terminal; in linear light a dark panel over a bright pane
+  would come out far lighter than the app chose.
+- **Damage**: a change below a glass cell redraws the glass there with it, and its text, whose
+  coverage correction depends on what is behind.
+
 ## Multiple windows
 
 Implemented under Model 1 (one `HostedApp` per OS window) with host-neutral window requests in

@@ -12,6 +12,7 @@ use crate::{
     area::Area,
     blend,
     damage::{Region, ShownSurface},
+    glass,
     glyphs::Sprite,
     gpu::{Batch, Draw, Gpu, Into, Pass, SurfaceBuffers},
     layout,
@@ -79,8 +80,8 @@ pub(crate) fn paint(
     }
 }
 
-/// Conservative area completely replaced by `surface` (opaque alpha-255 runs, or translucent window
-/// background runs drawn with `Draw::Replace` on non-layered surfaces).
+/// Conservative area completely replaced by `surface` (opaque alpha-255 runs, glass, or translucent
+/// window background runs drawn with `Draw::Replace` on non-layered surfaces).
 fn opaque_cover(surface: &Surface, metrics: &CellMetrics, window_bg: Rgba) -> Area {
     if layout::opacity(surface) < 1.0
         || layout::corner_radius(surface) > 0.0
@@ -140,8 +141,9 @@ fn row_replaces_below(row: &Row, start: u16, end: u16, window_bg: Rgba) -> bool 
     let translucent_window = window_bg.0[3] < u8::MAX;
     let mut covered = start;
     for run in &row.backgrounds {
-        let replaces =
-            run.color.0[3] == u8::MAX || (translucent_window && run.color.0[3] == window_bg.0[3]);
+        let replaces = run.glass.is_some()
+            || run.color.0[3] == u8::MAX
+            || (translucent_window && run.color.0[3] == window_bg.0[3]);
         if !replaces || run.columns.end <= covered {
             continue;
         }
@@ -390,6 +392,10 @@ impl<'a> Painter<'a> {
                 if area.is_empty() {
                     continue;
                 }
+                if let Some(coverage) = run.glass {
+                    self.glass(ink, area, run.color, coverage);
+                    continue;
+                }
                 let color = blend::apply_backdrops(self.scene, Some(ink.index), run.color);
                 if window_bg.0[3] < u8::MAX && run.color.0[3] == window_bg.0[3] {
                     if ink.layered {
@@ -435,6 +441,28 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Draws a glass run in the solid colors it comes to over the backgrounds below.
+    fn glass(&mut self, ink: &Ink<'a>, area: Area, color: Rgba, coverage: u8) {
+        let scene = self.scene;
+        glass::resolve(
+            scene,
+            ink.index,
+            area,
+            color,
+            coverage,
+            &mut |area, color| {
+                if color.0[3] == u8::MAX {
+                    self.fill(area, area, color);
+                } else if ink.layered {
+                    let paint = Paint::Fill;
+                    self.push(Draw::LayerBackground, &Quad { area, color, paint });
+                } else {
+                    self.replace(area, area, color);
+                }
+            },
+        );
+    }
+
     fn part(&mut self, ink: &Ink<'a>, part: Part) {
         if let Part::Images(plane) = part {
             self.images(ink, plane);
@@ -458,10 +486,16 @@ impl<'a> Painter<'a> {
                     // An opaque background run has the same result under every
                     // glyph in its range, including any backdrop transforms.
                     let uniform = match row.backgrounds.as_slice() {
-                        [run] if run.color.0[3] == u8::MAX && !row.glyphs.is_empty() => Some((
-                            &run.columns,
-                            ink.under(self.scene, index, run.columns.start),
-                        )),
+                        [run]
+                            if run.glass.is_none()
+                                && run.color.0[3] == u8::MAX
+                                && !row.glyphs.is_empty() =>
+                        {
+                            Some((
+                                &run.columns,
+                                ink.under(self.scene, index, run.columns.start),
+                            ))
+                        }
                         _ => None,
                     };
                     let window_bg = self.scene.background;

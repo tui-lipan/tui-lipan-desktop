@@ -20,9 +20,11 @@ unless `Shift` is held). Moving or resizing terminal panes wrapped in `Animated`
 panes glide and resize at physical-pixel granularity with zero cell conversions while keeping each
 pane's PTY size fixed until the motion finishes. Overlays that opt in via tui-lipan's
 `OverlayChrome` (per widget or via `Theme::overlay_chrome`) are drawn with analytical rounded-corner
-clips and soft drop shadows; overlays without it stay square and unshadowed. Overlays, panes, and
-scroll views that read cells beneath them or are overlapped by merged layers stay merged so they
-draw identically to a single-surface frame.
+clips and soft drop shadows; overlays without it stay square and unshadowed. An overlay with a
+translucent background, such as a toast on `Style::bg_alpha`, mixes with the backgrounds below it
+and hides their text, as in a terminal. Overlays, panes, and scroll views that otherwise read cells
+beneath them or are overlapped by merged layers stay merged so they draw identically to a
+single-surface frame.
 
 ## Window translucency
 

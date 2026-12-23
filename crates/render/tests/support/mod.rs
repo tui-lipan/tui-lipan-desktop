@@ -62,7 +62,20 @@ pub(crate) struct Line(pub(crate) Row);
 
 impl Line {
     pub(crate) fn background(mut self, columns: Range<u16>, color: Rgba) -> Self {
-        self.0.backgrounds.push(BackgroundRun { columns, color });
+        self.0.backgrounds.push(BackgroundRun {
+            columns,
+            color,
+            glass: None,
+        });
+        self
+    }
+
+    pub(crate) fn glass(mut self, columns: Range<u16>, color: Rgba, coverage: u8) -> Self {
+        self.0.backgrounds.push(BackgroundRun {
+            columns,
+            color,
+            glass: Some(coverage),
+        });
         self
     }
 

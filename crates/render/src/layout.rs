@@ -215,6 +215,16 @@ pub(crate) fn cells(
     cells_at(origin(surface), row, columns, metrics)
 }
 
+/// The rows of a surface that reach into `area`.
+pub(crate) fn rows_within(surface: &Surface, area: Area, metrics: &CellMetrics) -> Range<usize> {
+    let top = i64::from(origin(surface).y);
+    let height = i64::from(metrics.cell.height.max(1));
+    let row = |pixels: i64| usize::try_from(pixels.max(0) / height).unwrap_or(usize::MAX);
+    let start = row(i64::from(area.top) - top);
+    let end = row(i64::from(area.bottom) - top + height - 1).min(surface.rows.len());
+    start.min(end)..end
+}
+
 /// The cell of a surface that covers a window pixel.
 pub(crate) fn cell_at(
     surface: &Surface,
@@ -348,7 +358,7 @@ pub(crate) fn row_area_local(
 pub(crate) fn covers_glyphs(row: &Row) -> bool {
     let covered = |column: u16| {
         row.background(column)
-            .is_some_and(|color| color.0[3] == u8::MAX)
+            .is_some_and(|run| run.glass.is_none() && run.color.0[3] == u8::MAX)
     };
     row.glyphs.iter().all(|glyph| covered(glyph.placed.column))
         && row

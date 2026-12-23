@@ -8,7 +8,7 @@ use tui_lipan::host::{
     Damage as HostDamage, Hyperlink, ImagePlane as HostImagePlane, ImageRecolor, ImageRevision,
     ImageScene, ImageSource as HostImageSource, ImageSourceKey, PixelRect as HostPixelRect,
     PresentationFrame, RecolorKey, RecolorTable as HostRecolorTable, Surface as HostSurface,
-    SurfaceId as HostSurfaceId,
+    SurfaceGlass, SurfaceId as HostSurfaceId,
 };
 use tui_lipan::style::Color;
 use tui_lipan_desktop_render::{
@@ -393,6 +393,7 @@ impl FrameScene {
             frame_bg,
             translucency: Translucency::new(self.translucent_cells, frame_bg, background_alpha),
             allow_transparency,
+            glass: host.glass,
             fonts,
             run: ShapeRun::default(),
             placed: Vec::new(),
@@ -739,6 +740,7 @@ struct RowConverter<'a, 'frame> {
     frame_bg: [u8; 3],
     translucency: Translucency,
     allow_transparency: bool,
+    glass: Option<SurfaceGlass>,
     fonts: &'a mut Fonts,
     run: ShapeRun<'frame>,
     placed: Vec<tui_lipan_desktop_text::PlacedGlyph>,
@@ -782,13 +784,18 @@ impl<'frame> RowConverter<'_, 'frame> {
                 self.frame_bg,
             );
             let [r, g, b, _] = colors.bg;
-            let bg = if mods.reverse {
+            // A reversed cell's background is its text color.
+            let glass = (self.glass).filter(|glass| !mods.reverse && glass.cells == cell.bg());
+            let bg = if let Some(glass) = glass {
+                let color = self.palette.resolve(glass.color, self.frame_bg, false);
+                Rgba(with_alpha(color, self.translucency.alpha(color)))
+            } else if mods.reverse {
                 Rgba(colors.bg)
             } else {
                 Rgba(with_alpha([r, g, b], self.translucency.alpha([r, g, b])))
             };
 
-            add_background(row, columns.clone(), bg);
+            add_background(row, columns.clone(), bg, glass.map(glass_coverage));
             if let Some(link) = cell.hyperlink() {
                 add_hyperlink(hyperlinks, columns.clone(), link);
             }
@@ -869,15 +876,29 @@ impl ShapeRun<'_> {
     }
 }
 
-fn add_background(row: &mut Row, columns: Range<u16>, color: Rgba) {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to a byte"
+)]
+fn glass_coverage(glass: SurfaceGlass) -> u8 {
+    (glass.alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn add_background(row: &mut Row, columns: Range<u16>, color: Rgba, glass: Option<u8>) {
     if let Some(last) = row.backgrounds.last_mut()
         && last.columns.end == columns.start
         && last.color == color
+        && last.glass == glass
     {
         last.columns.end = columns.end;
         return;
     }
-    row.backgrounds.push(BackgroundRun { columns, color });
+    row.backgrounds.push(BackgroundRun {
+        columns,
+        color,
+        glass,
+    });
 }
 
 fn add_hyperlink(runs: &mut Vec<HyperlinkRun>, columns: Range<u16>, link: &Hyperlink) {
