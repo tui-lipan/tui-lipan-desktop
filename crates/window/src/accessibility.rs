@@ -458,6 +458,11 @@ impl AccessibilityTree {
         let mut line_starts = Vec::with_capacity(text.lines.len());
         let mut flat_offset = 0usize;
         let line_count = text.lines.len();
+        let shown = text
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(idx, line)| line.bounds.map(|bounds| (idx, bounds)));
 
         for (line_idx, line) in text.lines.iter().enumerate() {
             line_starts.push(flat_offset);
@@ -470,7 +475,10 @@ impl AccessibilityTree {
             let run_key = NodeKey::TextRun(semantic.id, line_idx);
             live_keys.insert(run_key);
             let run_id = self.id_for(run_key);
-            let run_rect = line.bounds.unwrap_or(semantic.bounds);
+            let bounds = line
+                .bounds
+                .or_else(|| shown.map(|(idx, bounds)| scrolled_line_rect(bounds, idx, line_idx)));
+            let run_rect = bounds.unwrap_or(semantic.bounds);
             let mut run_node = text_run(run_value, run_rect, cell_pixels);
 
             if let Some(marker) = &line.marker {
@@ -478,7 +486,7 @@ impl AccessibilityTree {
                 live_keys.insert(marker_key);
                 let marker_id = self.id_for(marker_key);
                 let value = format!("{marker} ");
-                let rect = line.bounds.map_or(semantic.bounds, |bounds| {
+                let rect = bounds.map_or(semantic.bounds, |bounds| {
                     gutter_rect(bounds, semantic.bounds, value.width())
                 });
                 let mut marker_node = text_run(value, rect, cell_pixels);
@@ -538,6 +546,22 @@ fn text_run(value: String, rect: tui_lipan::Rect, cell_pixels: [u32; 2]) -> Node
     node.set_character_widths(widths);
     node.set_bounds(cell_rect_to_pixels(rect, cell_pixels));
     node
+}
+
+/// Where line `line_idx` is when it is scrolled out of view, one row per line from the shown line
+/// `shown_idx`. Anywhere inside the widget, a reader would take it for a visible line.
+fn scrolled_line_rect(
+    shown: tui_lipan::Rect,
+    shown_idx: usize,
+    line_idx: usize,
+) -> tui_lipan::Rect {
+    let rows = i16::try_from(line_idx.abs_diff(shown_idx)).unwrap_or(i16::MAX);
+    let y = if line_idx < shown_idx {
+        shown.y.saturating_sub(rows)
+    } else {
+        shown.y.saturating_add(rows)
+    };
+    tui_lipan::Rect { y, ..shown }
 }
 
 /// The `width` cells directly left of `line`, as far as `widget` reaches.
@@ -1432,6 +1456,35 @@ mod tests {
         builder
             .build_update(&app.semantics(), "Demo", [10, 20], [400, 160], [0, 0])
             .expect("tree update")
+    }
+
+    /// Orca reads every line that overlaps the widget as if it were on screen.
+    #[test]
+    fn lines_scrolled_out_of_view_lie_outside_the_widget() {
+        let text: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
+        let app = hosted_view(TextArea::new(text.join("\n")));
+        let update = view_update(&mut AccessibilityTree::new(), &app);
+        let consumer = ConsumerTree::new(update, true);
+        let area = find_consumer_node(consumer.state().root(), &|n| {
+            n.role() == Role::MultilineTextInput
+        })
+        .expect("text area");
+        let area_bounds = area.bounding_box().expect("bounds");
+        let mut line = area.document_range().start();
+        let mut visible = Vec::new();
+        while !line.is_document_end() {
+            let mut range = line.to_degenerate_range();
+            line = line.forward_to_line_end();
+            range.set_end(line);
+            let rect = range.bounding_boxes()[0];
+            if !rect.intersect(area_bounds).is_empty() {
+                visible.push(range.text().trim_end().to_owned());
+            }
+            line = line.biased_to_start();
+        }
+        // The view is 8 rows high.
+        assert_eq!(visible.len(), 8);
+        assert_eq!(visible[7], "line 8");
     }
 
     /// A reader moving by line hears the sign in the gutter, and positions still count the
