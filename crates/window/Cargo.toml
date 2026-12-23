@@ -30,6 +30,7 @@ key-fixtures = ["dep:serde", "winit/serde"]
 [dev-dependencies]
 accesskit_consumer.workspace = true
 serde_json.workspace = true
+tui-lipan = { workspace = true, features = ["diff-view"] }
 # The key recorder shows a plain frame, which a Wayland compositor needs to map and focus it.
 softbuffer = { version = "0.4.6", default-features = false, features = ["wayland", "x11"] }
 

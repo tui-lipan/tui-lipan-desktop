@@ -15,7 +15,7 @@ use tui_lipan::automation::{
     SemanticText, SemanticTextPosition, SemanticTree,
 };
 use tui_lipan::host::{HostSemanticAction, HostSemanticActionKind, SemanticScrollDirection};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
@@ -29,7 +29,13 @@ enum NodeKey {
     WindowRoot,
     Semantic(SemanticNodeId),
     TextRun(SemanticNodeId, usize),
+    /// The gutter text in front of the line's `TextRun`.
+    TextMarker(SemanticNodeId, usize),
 }
+
+/// Whether the platform's screen reader itself speaks a description that changes on or around the
+/// focus. Orca does.
+const READER_SPEAKS_DESCRIPTIONS: bool = cfg!(all(unix, not(target_os = "macos")));
 
 /// Pure, headless-testable incremental builder and differ from [`SemanticTree`] to AccessKit
 /// [`TreeUpdate`]s, plus reverse translation of AccessKit [`ActionRequest`]s.
@@ -228,6 +234,10 @@ impl AccessibilityTree {
             root_children.push(child_id);
         }
 
+        if READER_SPEAKS_DESCRIPTIONS {
+            silence_spoken_descriptions(&semantic.root, &mut built);
+        }
+
         let mut window_node = Node::new(Role::Window);
         if !title.is_empty() {
             window_node.set_label(title);
@@ -299,7 +309,7 @@ impl AccessibilityTree {
 
     pub(crate) fn translate_action(&self, request: &ActionRequest) -> Option<HostSemanticAction> {
         let target = match self.id_to_key.get(&request.target_node)? {
-            NodeKey::Semantic(id) | NodeKey::TextRun(id, _) => *id,
+            NodeKey::Semantic(id) | NodeKey::TextRun(id, _) | NodeKey::TextMarker(id, _) => *id,
             NodeKey::WindowRoot => return None,
         };
 
@@ -346,12 +356,15 @@ impl AccessibilityTree {
     }
 
     fn resolve_text_position(&self, pos: TextPosition) -> Option<(SemanticNodeId, usize)> {
-        let NodeKey::TextRun(owner, line_idx) = self.id_to_key.get(&pos.node).copied()? else {
-            return None;
+        let (owner, line_idx, character) = match *self.id_to_key.get(&pos.node)? {
+            NodeKey::TextRun(owner, line_idx) => (owner, line_idx, pos.character_index),
+            // The widget has no positions inside a marker, only the start of its line.
+            NodeKey::TextMarker(owner, line_idx) => (owner, line_idx, 0),
+            NodeKey::WindowRoot | NodeKey::Semantic(_) => return None,
         };
         let starts = self.text_line_starts.get(&owner)?;
         let line_start = *starts.get(line_idx)?;
-        Some((owner, line_start.saturating_add(pos.character_index)))
+        Some((owner, line_start.saturating_add(character)))
     }
 
     fn id_for(&mut self, key: NodeKey) -> NodeId {
@@ -435,6 +448,11 @@ impl AccessibilityTree {
         id
     }
 
+    /// Builds one `TextRun` per line, after a run of its own for the line's marker.
+    ///
+    /// Platform adapters read out only the text of runs and drop every other property a run has, so
+    /// a marker has to be text to be read with its line. Carets and selections name a run and a
+    /// character in it, which a separate marker run leaves alone.
     fn build_text_runs(
         &mut self,
         semantic: &SemanticNode,
@@ -443,12 +461,16 @@ impl AccessibilityTree {
         built: &mut HashMap<NodeId, Node>,
         live_keys: &mut HashSet<NodeKey>,
     ) -> (Vec<NodeId>, Option<TextSelection>, Vec<usize>) {
+        let mut child_ids = Vec::with_capacity(text.lines.len());
         let mut run_ids = Vec::with_capacity(text.lines.len());
         let mut line_starts = Vec::with_capacity(text.lines.len());
         let mut flat_offset = 0usize;
         let line_count = text.lines.len();
-        #[allow(clippy::cast_precision_loss)]
-        let cell_w = cell_pixels[0].max(1) as f32;
+        let shown = text
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(idx, line)| line.bounds.map(|bounds| (idx, bounds)));
 
         for (line_idx, line) in text.lines.iter().enumerate() {
             line_starts.push(flat_offset);
@@ -458,37 +480,32 @@ impl AccessibilityTree {
                 run_value.push('\n');
             }
 
-            let mut char_lengths = Vec::with_capacity(run_value.len());
-            let mut char_positions = Vec::with_capacity(run_value.len());
-            let mut char_widths = Vec::with_capacity(run_value.len());
-            let mut x_px = 0.0_f32;
-            for ch in run_value.chars() {
-                char_lengths.push(u8::try_from(ch.len_utf8()).unwrap_or(1));
-                char_positions.push(x_px);
-                let width_px = if ch == '\n' {
-                    0.0
-                } else {
-                    #[allow(clippy::cast_precision_loss)]
-                    let cols = ch.width().unwrap_or(0) as f32;
-                    cols * cell_w
-                };
-                char_widths.push(width_px);
-                x_px += width_px;
-            }
-
             let run_key = NodeKey::TextRun(semantic.id, line_idx);
             live_keys.insert(run_key);
             let run_id = self.id_for(run_key);
+            let bounds = line
+                .bounds
+                .or_else(|| shown.map(|(idx, bounds)| scrolled_line_rect(bounds, idx, line_idx)));
+            let run_rect = bounds.unwrap_or(semantic.bounds);
+            let mut run_node = text_run(run_value, run_rect, cell_pixels);
 
-            let mut run_node = Node::new(Role::TextRun);
-            run_node.set_value(run_value);
-            run_node.set_text_direction(TextDirection::LeftToRight);
-            run_node.set_character_lengths(char_lengths);
-            run_node.set_character_positions(char_positions);
-            run_node.set_character_widths(char_widths);
-            let run_rect = line.bounds.unwrap_or(semantic.bounds);
-            run_node.set_bounds(cell_rect_to_pixels(run_rect, cell_pixels));
+            if let Some(marker) = &line.marker {
+                let marker_key = NodeKey::TextMarker(semantic.id, line_idx);
+                live_keys.insert(marker_key);
+                let marker_id = self.id_for(marker_key);
+                let value = format!("{marker} ");
+                let rect = bounds.map_or(semantic.bounds, |bounds| {
+                    gutter_rect(bounds, semantic.bounds, value.width())
+                });
+                let mut marker_node = text_run(value, rect, cell_pixels);
+                marker_node.set_next_on_line(run_id);
+                run_node.set_previous_on_line(marker_id);
+                built.insert(marker_id, marker_node);
+                child_ids.push(marker_id);
+            }
+
             built.insert(run_id, run_node);
+            child_ids.push(run_id);
             run_ids.push(run_id);
 
             let line_chars = line.text.chars().count();
@@ -508,7 +525,98 @@ impl AccessibilityTree {
             })
         });
 
-        (run_ids, selection, line_starts)
+        (child_ids, selection, line_starts)
+    }
+}
+
+/// Turns off the live texts that repeat a description on the way to the focus, such as the error of
+/// the focused input. The reader would say them twice.
+fn silence_spoken_descriptions(root: &SemanticNode, built: &mut HashMap<NodeId, Node>) {
+    let mut spoken = Vec::new();
+    if !descriptions_to_focus(root, &mut spoken) || spoken.is_empty() {
+        return;
+    }
+    for node in built.values_mut().filter(|node| node.live().is_some()) {
+        let repeated = node.label().or(node.value()).is_some_and(|text| {
+            // More can follow an error, such as a tooltip.
+            let starts = |spoken: &&str| spoken.strip_prefix(text).is_some_and(is_sentence_end);
+            !text.is_empty() && spoken.iter().any(starts)
+        });
+        if repeated {
+            node.clear_live();
+        }
+    }
+}
+
+fn is_sentence_end(rest: &str) -> bool {
+    !rest.starts_with(char::is_alphanumeric)
+}
+
+/// Collects the descriptions of the focused node and everything around it. Returns whether `node`
+/// has the focus in it.
+fn descriptions_to_focus<'a>(node: &'a SemanticNode, spoken: &mut Vec<&'a str>) -> bool {
+    let found = node.focused
+        || node
+            .children
+            .iter()
+            .any(|child| descriptions_to_focus(child, spoken));
+    if found {
+        spoken.extend(node.description.as_deref());
+    }
+    found
+}
+
+/// A run of left-to-right text whose characters fill cells from the left edge of `rect`.
+fn text_run(value: String, rect: tui_lipan::Rect, cell_pixels: [u32; 2]) -> Node {
+    #[allow(clippy::cast_precision_loss)]
+    let cell_w = cell_pixels[0].max(1) as f32;
+    let mut lengths = Vec::with_capacity(value.len());
+    let mut positions = Vec::with_capacity(value.len());
+    let mut widths = Vec::with_capacity(value.len());
+    let mut x_px = 0.0_f32;
+    for ch in value.chars() {
+        lengths.push(u8::try_from(ch.len_utf8()).unwrap_or(1));
+        positions.push(x_px);
+        #[allow(clippy::cast_precision_loss)]
+        let width_px = ch.width().unwrap_or(0) as f32 * cell_w;
+        widths.push(width_px);
+        x_px += width_px;
+    }
+
+    let mut node = Node::new(Role::TextRun);
+    node.set_value(value);
+    node.set_text_direction(TextDirection::LeftToRight);
+    node.set_character_lengths(lengths);
+    node.set_character_positions(positions);
+    node.set_character_widths(widths);
+    node.set_bounds(cell_rect_to_pixels(rect, cell_pixels));
+    node
+}
+
+/// Where line `line_idx` is when it is scrolled out of view, one row per line from the shown line
+/// `shown_idx`. Anywhere inside the widget, a reader would take it for a visible line.
+fn scrolled_line_rect(
+    shown: tui_lipan::Rect,
+    shown_idx: usize,
+    line_idx: usize,
+) -> tui_lipan::Rect {
+    let rows = i16::try_from(line_idx.abs_diff(shown_idx)).unwrap_or(i16::MAX);
+    let y = if line_idx < shown_idx {
+        shown.y.saturating_sub(rows)
+    } else {
+        shown.y.saturating_add(rows)
+    };
+    tui_lipan::Rect { y, ..shown }
+}
+
+/// The `width` cells directly left of `line`, as far as `widget` reaches.
+fn gutter_rect(line: tui_lipan::Rect, widget: tui_lipan::Rect, width: usize) -> tui_lipan::Rect {
+    let width = i16::try_from(width).unwrap_or(i16::MAX);
+    let x = line.x.saturating_sub(width).max(widget.x).min(line.x);
+    tui_lipan::Rect {
+        x,
+        w: line.x.abs_diff(x),
+        ..line
     }
 }
 
@@ -636,6 +744,7 @@ fn map_role(semantic: &SemanticNode, parent_role: Option<SemanticRole>) -> Role 
         SemanticRole::Alert => Role::Alert,
         SemanticRole::ProgressBar => Role::ProgressIndicator,
         SemanticRole::Slider => Role::Slider,
+        SemanticRole::SpinButton => Role::SpinButton,
         SemanticRole::ScrollView => {
             if semantic.text.is_some() {
                 Role::Document
@@ -664,22 +773,35 @@ fn apply_identity_and_states(node: &mut Node, semantic: &SemanticNode, role: Rol
             node.set_label(name.clone());
         }
     }
-    if let Some(description) = &semantic.description {
-        node.set_description(description.clone());
+    let value = semantic
+        .value
+        .as_ref()
+        .and_then(|value| value.text.as_ref());
+    // Platforms read out an image's name and description. AT-SPI has no text value at all.
+    let image_value = value.filter(|_| role == Role::Image);
+    match (image_value, &semantic.description) {
+        (Some(value), Some(description)) => node.set_description(format!("{value}. {description}")),
+        (Some(text), None) | (None, Some(text)) => node.set_description(text.clone()),
+        (None, None) => {}
     }
     if let Some(range) = semantic.range {
-        node.set_numeric_value(range.value);
-        node.set_min_numeric_value(range.min);
-        node.set_max_numeric_value(range.max);
+        if let Some(value) = range.value {
+            node.set_numeric_value(value);
+        }
+        if let Some(min) = range.min {
+            node.set_min_numeric_value(min);
+        }
+        if let Some(max) = range.max {
+            node.set_max_numeric_value(max);
+        }
         if let Some(step) = range.step {
             node.set_numeric_value_step(step);
         }
     } else if semantic.text.is_none()
-        && role != Role::Label
-        && let Some(value) = &semantic.value
-        && let Some(text) = &value.text
+        && !matches!(role, Role::Label | Role::Image)
+        && let Some(value) = value
     {
-        node.set_value(text.clone());
+        node.set_value(value.clone());
     }
     if let Some(checked) = semantic.checked {
         node.set_toggled(match checked {
@@ -745,7 +867,7 @@ fn apply_actions(node: &mut Node, semantic: &SemanticNode) {
                 node.add_action(Action::SetValue);
                 if matches!(
                     semantic.role,
-                    SemanticRole::TextBox | SemanticRole::TextArea
+                    SemanticRole::TextBox | SemanticRole::TextArea | SemanticRole::SpinButton
                 ) {
                     node.add_action(Action::ReplaceSelectedText);
                 }
@@ -1081,7 +1203,8 @@ mod linux_status {
 
 #[cfg(test)]
 mod tests {
-    use accesskit_consumer::{NodeRef, Tree as ConsumerTree, TreeChangeHandler};
+    use accesskit_consumer::{FilterResult, NodeRef, Tree as ConsumerTree, TreeChangeHandler};
+    use tui_lipan::Mockup;
     use tui_lipan::host::{HostEvent, HostProfile, HostedApp, PixelSize, PresentOutcome, Wait};
     use tui_lipan::prelude::*;
 
@@ -1372,6 +1495,204 @@ mod tests {
             assert_eq!(heard.0.last().map(String::as_str), Some(expected));
         }
         assert_eq!(heard.0.len(), 2);
+    }
+
+    /// Hosts a view that never changes on 40×8 cells of 10×20 pixels.
+    fn hosted_view(view: impl Into<Element>) -> HostedApp<impl Component> {
+        let view = view.into();
+        let cell = PixelSize {
+            width: 10,
+            height: 20,
+        };
+        let profile = HostProfile::new(40, 8, cell);
+        let root = Mockup::new(move || view.clone());
+        let mut app = HostedApp::new(App::new(), root, (), profile, ()).expect("hosted app");
+        pump_hosted(&mut app);
+        app
+    }
+
+    fn view_update(builder: &mut AccessibilityTree, app: &HostedApp<impl Component>) -> TreeUpdate {
+        builder
+            .build_update(&app.semantics(), "Demo", [10, 20], [400, 160], [0, 0])
+            .expect("tree update")
+    }
+
+    #[test]
+    fn a_chart_summary_describes_its_image() {
+        let app = hosted_view(Chart::new().series([ChartSeries::new("Load", [1.0, 3.0])]));
+        let update = view_update(&mut AccessibilityTree::new(), &app);
+        let consumer = ConsumerTree::new(update, true);
+        let image = find_consumer_node(consumer.state().root(), &|n| n.role() == Role::Image)
+            .expect("chart");
+        assert_eq!(image.label().as_deref(), Some("Chart"));
+        let summary = image.description().expect("summary");
+        assert!(summary.contains("Load: latest 3"), "{summary}");
+    }
+
+    #[test]
+    fn a_number_input_is_an_editable_spin_button_with_its_limits() {
+        let app = hosted_view(
+            NumberInput::new(7.0)
+                .min(0.0)
+                .step(0.5)
+                .on_change(Callback::new(|_| {})),
+        );
+        let update = view_update(&mut AccessibilityTree::new(), &app);
+        let consumer = ConsumerTree::new(update, true);
+        let number = find_consumer_node(consumer.state().root(), &|n| n.role() == Role::SpinButton)
+            .expect("number input");
+        assert_eq!(number.numeric_value(), Some(7.0));
+        assert_eq!(number.min_numeric_value(), Some(0.0));
+        assert_eq!(number.max_numeric_value(), None);
+        assert_eq!(number.numeric_value_step(), Some(0.5));
+        assert_eq!(number.document_range().text(), "7");
+        for action in [
+            Action::Increment,
+            Action::Decrement,
+            Action::SetValue,
+            Action::ReplaceSelectedText,
+        ] {
+            assert!(
+                number.supports_action(action, &|_| FilterResult::Include),
+                "{action:?}"
+            );
+        }
+    }
+
+    /// Orca speaks a changed description of what has focus, and the live error text says the same.
+    #[test]
+    fn an_error_is_said_once_wherever_the_focus_is() {
+        for focused in [true, false] {
+            let input = Input::new("a").on_change(Callback::new(|_| {}));
+            let send = Button::new("Send").on_click(Callback::new(|_| {}));
+            let field = Field::new("Email").error(Some("No at sign")).child(input);
+            let field = Element::from(field);
+            let mut app = hosted_view(if focused {
+                VStack::new().child(field).child(send)
+            } else {
+                VStack::new().child(send).child(field)
+            });
+            app.dispatch(HostEvent::Key(KeyEvent::new(KeyCode::Tab, KeyMods::NONE)));
+            pump_hosted(&mut app);
+            let update = view_update(&mut AccessibilityTree::new(), &app);
+            let consumer = ConsumerTree::new(update, true);
+            let root = consumer.state().root();
+            let input = find_consumer_node(root, &|n| n.role() == Role::TextInput).expect("input");
+            assert_eq!(input.is_focused(), focused);
+            assert_eq!(input.description().as_deref(), Some("No at sign"));
+            let error = find_consumer_node(root, &|n| n.value().as_deref() == Some("No at sign"))
+                .expect("error text");
+            let silent = focused && READER_SPEAKS_DESCRIPTIONS;
+            assert_eq!(error.live() == Live::Off, silent, "focused: {focused}");
+        }
+    }
+
+    /// Orca reads every line that overlaps the widget as if it were on screen.
+    #[test]
+    fn lines_scrolled_out_of_view_lie_outside_the_widget() {
+        let text: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
+        let app = hosted_view(TextArea::new(text.join("\n")));
+        let update = view_update(&mut AccessibilityTree::new(), &app);
+        let consumer = ConsumerTree::new(update, true);
+        let area = find_consumer_node(consumer.state().root(), &|n| {
+            n.role() == Role::MultilineTextInput
+        })
+        .expect("text area");
+        let area_bounds = area.bounding_box().expect("bounds");
+        let mut line = area.document_range().start();
+        let mut visible = Vec::new();
+        while !line.is_document_end() {
+            let mut range = line.to_degenerate_range();
+            line = line.forward_to_line_end();
+            range.set_end(line);
+            let rect = range.bounding_boxes()[0];
+            if !rect.intersect(area_bounds).is_empty() {
+                visible.push(range.text().trim_end().to_owned());
+            }
+            line = line.biased_to_start();
+        }
+        // The view is 8 rows high.
+        assert_eq!(visible.len(), 8);
+        assert_eq!(visible[7], "line 8");
+    }
+
+    /// A reader moving by line hears the sign in the gutter, and positions still count the
+    /// characters of the line alone.
+    #[test]
+    fn diff_markers_are_read_with_their_line_and_shift_no_position() {
+        let mut app = hosted_view(
+            DiffView::new()
+                .before("one\ntwo\n")
+                .after("one\nTWO\n")
+                .mode(DiffViewMode::Unified),
+        );
+        let mut builder = AccessibilityTree::new();
+        let mut consumer = ConsumerTree::new(view_update(&mut builder, &app), true);
+        let is_pane = |n: &NodeRef| n.role() == Role::MultilineTextInput;
+
+        let pane = find_consumer_node(consumer.state().root(), &is_pane).expect("diff pane");
+        let mut heard = Vec::new();
+        let mut line = pane.document_range().start();
+        while !line.is_document_end() {
+            let mut range = line.to_degenerate_range();
+            line = line.forward_to_line_end();
+            range.set_end(line);
+            heard.push(range.text());
+            line = line.biased_to_start();
+        }
+        assert_eq!(heard, ["1 one\n", "2 - two\n", "2 + TWO"]);
+
+        // Select from the marker of the removed line to the end of "tw".
+        let pane_id = app
+            .semantics()
+            .nodes()
+            .find(|n| n.role == SemanticRole::TextArea)
+            .expect("diff pane")
+            .id;
+        let id = |key: NodeKey| *builder.key_to_id.get(&key).expect("node");
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: TreeId::ROOT,
+            target_node: id(NodeKey::Semantic(pane_id)),
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: id(NodeKey::TextMarker(pane_id, 1)),
+                    character_index: 1,
+                },
+                focus: TextPosition {
+                    node: id(NodeKey::TextRun(pane_id, 1)),
+                    character_index: 2,
+                },
+            })),
+        };
+        let action = builder.translate_action(&request).expect("translated");
+        // "one\n" is 4 characters.
+        assert_eq!(
+            action.kind,
+            HostSemanticActionKind::SetTextSelection {
+                anchor: 4,
+                focus: 6,
+            }
+        );
+
+        app.dispatch(HostEvent::SemanticAction(action));
+        pump_hosted(&mut app);
+        let diff = view_update(&mut builder, &app);
+        consumer.update_and_process_changes(diff, &mut NoopHandler);
+        let pane = find_consumer_node(consumer.state().root(), &is_pane).expect("diff pane");
+        let selection = pane.text_selection().expect("selection");
+        assert_eq!(selection.text(), "tw");
+        let bounds = app
+            .semantics()
+            .nodes()
+            .find_map(|n| n.text.as_ref()?.lines[1].bounds)
+            .expect("line bounds");
+        let left = f64::from(bounds.x) * 10.0;
+        let top = f64::from(bounds.y) * 20.0;
+        assert_eq!(
+            selection.bounding_boxes(),
+            [accesskit::Rect::new(left, top, left + 20.0, top + 20.0)]
+        );
     }
 
     #[test]

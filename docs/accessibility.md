@@ -9,11 +9,13 @@ connects.
 ## What is exposed
 
 - **Controls and structure**: roles, accessible names, descriptions, values, checked/selected/
-  expanded/disabled/read-only/invalid/busy/modal states, numeric ranges (`Slider`, `ProgressBar`),
-  tables with column headers, tab lists, lists, trees, links, and focus.
+  expanded/disabled/read-only/invalid/busy/modal states, numeric ranges (`Slider`, `NumberInput`,
+  `ProgressBar`), tables with column headers, tab lists, lists, trees, links, and focus.
 - **Editable text**: `Input` and `TextArea` expose text runs, caret position, and selection ranges.
   Masked inputs expose their mask character rather than the underlying secret; sensitive inputs
   expose no text.
+- **Diffs**: each `DiffView` line is read after its line number and change sign, such as `12 +`.
+- **Charts**: `Chart`, `Sparkline`, `Heatmap` and diagrams are images described by a text summary.
 - **Terminal panes**: embedded `Terminal` panes expose their visible viewport rows, soft-wrap
   breaks, cursor position, and active viewport selection as read-only multi-line text.
 - **Live regions**: nodes marked polite or assertive announce text changes to assistive technology.
@@ -54,10 +56,26 @@ AT-SPI bus lazily when accessibility is enabled (for example by Orca or desktop 
 settings). When accessibility is disabled, no semantic snapshots are built and idle windows emit no
 wakeups or frames.
 
+## Screen reader results
+
+Checked with Orca 51.2 on Wayland (headless Sway 1.12) and a tui-lipan build with
+[#761](https://github.com/tui-lipan/tui-lipan/issues/761) to
+[#764](https://github.com/tui-lipan/tui-lipan/issues/764) fixed. Orca got its key events from a
+stand-in for the compositor's keyboard monitor, which Sway lacks. VoiceOver, Narrator and NVDA are
+unchecked.
+
+| Task | Orca |
+| --- | --- |
+| Hear each form label once | Yes. In a `Radio`, the group's label is repeated with each option. |
+| Hear an error once when it appears | Yes, with the focus in the field or elsewhere |
+| Hear a tooltip on its control | Yes |
+| Hear whether a popover is open | No. Focus moving in and out is read, the state is not. |
+| Hear the active palette result from the query | Yes, while typing and with the arrow keys |
+| Read a chart summary, silent on updates | Yes, with Orca's object navigation |
+| Tell added from removed diff lines | Yes, with the arrow keys, Say All or flat review |
+| Hear the option an arrow key selects in a `Radio` | Yes |
+
 ## Current limits
 
 - Terminal panes expose the visible viewport rather than full scrollback history.
-- Tree updates are tested with `accesskit_consumer` and verified end-to-end against a live Linux
-  AT-SPI bus (`at-spi-bus-launcher`, `at-spi2-registryd`, and `gi.repository.Atspi`). Live screen
-  reader verification with Orca, macOS VoiceOver, and Windows Narrator/NVDA is tracked for
-  milestone 9.
+- On Linux, AccessKit does not report expanded or invalid states, or which options form a group.

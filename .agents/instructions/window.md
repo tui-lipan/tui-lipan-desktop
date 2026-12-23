@@ -106,3 +106,8 @@
 - Action requests (`ActionRequested`) translate to `tui_lipan::host::HostSemanticAction` via
   `Input::SemanticAction` -> `HostEvent::SemanticAction`, routing back into `tui-lipan` as real
   input (focus, pointer, key, text-editor/slider/terminal-selection updates).
+- Platform adapters drop every property of a `TextRun` except its text, geometry and text styling. What
+  a reader must hear with a line, such as a gutter marker, is a run of its own, joined with
+  `previous_on_line` and `next_on_line` so positions in the line's run do not move.
+- `accesskit_atspi_common` 0.21 publishes no text value and no expanded or invalid state. Test what
+  a reader says with the recipe in the `desktop-capture` skill.
