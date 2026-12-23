@@ -727,8 +727,16 @@ fn apply_identity_and_states(node: &mut Node, semantic: &SemanticNode, role: Rol
             node.set_label(name.clone());
         }
     }
-    if let Some(description) = &semantic.description {
-        node.set_description(description.clone());
+    let value = semantic
+        .value
+        .as_ref()
+        .and_then(|value| value.text.as_ref());
+    // Platforms read out an image's name and description. AT-SPI has no text value at all.
+    let image_value = value.filter(|_| role == Role::Image);
+    match (image_value, &semantic.description) {
+        (Some(value), Some(description)) => node.set_description(format!("{value}. {description}")),
+        (Some(text), None) | (None, Some(text)) => node.set_description(text.clone()),
+        (None, None) => {}
     }
     if let Some(range) = semantic.range {
         node.set_numeric_value(range.value);
@@ -738,11 +746,10 @@ fn apply_identity_and_states(node: &mut Node, semantic: &SemanticNode, role: Rol
             node.set_numeric_value_step(step);
         }
     } else if semantic.text.is_none()
-        && role != Role::Label
-        && let Some(value) = &semantic.value
-        && let Some(text) = &value.text
+        && !matches!(role, Role::Label | Role::Image)
+        && let Some(value) = value
     {
-        node.set_value(text.clone());
+        node.set_value(value.clone());
     }
     if let Some(checked) = semantic.checked {
         node.set_toggled(match checked {
@@ -1456,6 +1463,18 @@ mod tests {
         builder
             .build_update(&app.semantics(), "Demo", [10, 20], [400, 160], [0, 0])
             .expect("tree update")
+    }
+
+    #[test]
+    fn a_chart_summary_describes_its_image() {
+        let app = hosted_view(Chart::new().series([ChartSeries::new("Load", [1.0, 3.0])]));
+        let update = view_update(&mut AccessibilityTree::new(), &app);
+        let consumer = ConsumerTree::new(update, true);
+        let image = find_consumer_node(consumer.state().root(), &|n| n.role() == Role::Image)
+            .expect("chart");
+        assert_eq!(image.label().as_deref(), Some("Chart"));
+        let summary = image.description().expect("summary");
+        assert!(summary.contains("Load: latest 3"), "{summary}");
     }
 
     /// Orca reads every line that overlaps the widget as if it were on screen.
