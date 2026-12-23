@@ -33,6 +33,10 @@ enum NodeKey {
     TextMarker(SemanticNodeId, usize),
 }
 
+/// Whether the platform's screen reader itself speaks a description that changes on or around the
+/// focus. Orca does.
+const READER_SPEAKS_DESCRIPTIONS: bool = cfg!(all(unix, not(target_os = "macos")));
+
 /// Pure, headless-testable incremental builder and differ from [`SemanticTree`] to AccessKit
 /// [`TreeUpdate`]s, plus reverse translation of AccessKit [`ActionRequest`]s.
 ///
@@ -228,6 +232,10 @@ impl AccessibilityTree {
                 )));
             }
             root_children.push(child_id);
+        }
+
+        if READER_SPEAKS_DESCRIPTIONS {
+            silence_spoken_descriptions(&semantic.root, &mut built);
         }
 
         let mut window_node = Node::new(Role::Window);
@@ -519,6 +527,43 @@ impl AccessibilityTree {
 
         (child_ids, selection, line_starts)
     }
+}
+
+/// Turns off the live texts that repeat a description on the way to the focus, such as the error of
+/// the focused input. The reader would say them twice.
+fn silence_spoken_descriptions(root: &SemanticNode, built: &mut HashMap<NodeId, Node>) {
+    let mut spoken = Vec::new();
+    if !descriptions_to_focus(root, &mut spoken) || spoken.is_empty() {
+        return;
+    }
+    for node in built.values_mut().filter(|node| node.live().is_some()) {
+        let repeated = node.label().or(node.value()).is_some_and(|text| {
+            // More can follow an error, such as a tooltip.
+            let starts = |spoken: &&str| spoken.strip_prefix(text).is_some_and(is_sentence_end);
+            !text.is_empty() && spoken.iter().any(starts)
+        });
+        if repeated {
+            node.clear_live();
+        }
+    }
+}
+
+fn is_sentence_end(rest: &str) -> bool {
+    !rest.starts_with(char::is_alphanumeric)
+}
+
+/// Collects the descriptions of the focused node and everything around it. Returns whether `node`
+/// has the focus in it.
+fn descriptions_to_focus<'a>(node: &'a SemanticNode, spoken: &mut Vec<&'a str>) -> bool {
+    let found = node.focused
+        || node
+            .children
+            .iter()
+            .any(|child| descriptions_to_focus(child, spoken));
+    if found {
+        spoken.extend(node.description.as_deref());
+    }
+    found
 }
 
 /// A run of left-to-right text whose characters fill cells from the left edge of `rect`.
@@ -1511,6 +1556,34 @@ mod tests {
                 number.supports_action(action, &|_| FilterResult::Include),
                 "{action:?}"
             );
+        }
+    }
+
+    /// Orca speaks a changed description of what has focus, and the live error text says the same.
+    #[test]
+    fn an_error_is_said_once_wherever_the_focus_is() {
+        for focused in [true, false] {
+            let input = Input::new("a").on_change(Callback::new(|_| {}));
+            let send = Button::new("Send").on_click(Callback::new(|_| {}));
+            let field = Field::new("Email").error(Some("No at sign")).child(input);
+            let field = Element::from(field);
+            let mut app = hosted_view(if focused {
+                VStack::new().child(field).child(send)
+            } else {
+                VStack::new().child(send).child(field)
+            });
+            app.dispatch(HostEvent::Key(KeyEvent::new(KeyCode::Tab, KeyMods::NONE)));
+            pump_hosted(&mut app);
+            let update = view_update(&mut AccessibilityTree::new(), &app);
+            let consumer = ConsumerTree::new(update, true);
+            let root = consumer.state().root();
+            let input = find_consumer_node(root, &|n| n.role() == Role::TextInput).expect("input");
+            assert_eq!(input.is_focused(), focused);
+            assert_eq!(input.description().as_deref(), Some("No at sign"));
+            let error = find_consumer_node(root, &|n| n.value().as_deref() == Some("No at sign"))
+                .expect("error text");
+            let silent = focused && READER_SPEAKS_DESCRIPTIONS;
+            assert_eq!(error.live() == Live::Off, silent, "focused: {focused}");
         }
     }
 
