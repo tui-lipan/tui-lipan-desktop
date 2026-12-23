@@ -149,8 +149,8 @@ Open:
 
 - A release of `tui-lipan` with the enriched `SemanticTree`, `HostedApp::semantics()`, and
   `HostEvent::SemanticAction`.
-- Live screen reader testing with Orca (not installed on the dev machine), macOS VoiceOver, and
-  Windows Narrator/NVDA (milestone 9).
+- Live screen reader testing with macOS VoiceOver and Windows Narrator/NVDA (milestone 9). Orca's
+  [results](../docs/accessibility.md#screen-reader-results) list what is left on Linux.
 
 ## 9. Platforms and packaging
 

@@ -56,10 +56,25 @@ AT-SPI bus lazily when accessibility is enabled (for example by Orca or desktop 
 settings). When accessibility is disabled, no semantic snapshots are built and idle windows emit no
 wakeups or frames.
 
+## Screen reader results
+
+Checked with Orca 51.2 on Wayland (headless Sway 1.12) and tui-lipan `b2ff3a21`. Orca got its key
+events from a stand-in for the compositor's keyboard monitor, which Sway lacks. VoiceOver, Narrator
+and NVDA are unchecked.
+
+| Task | Orca |
+| --- | --- |
+| Hear each form label once | Yes for `Input`, `Checkbox` and `Slider`. `Select` says its label twice. |
+| Hear an error when it appears | Yes for `Select`. An `Input` error is read only when the field gets the focus. |
+| Hear a tooltip on its control | Yes |
+| Hear whether a popover is open | No. Focus moving in and out is read, the state is not. |
+| Hear the active palette result from the query | With the arrow keys. Typing is silent when a new match takes the active row. |
+| Read a chart summary, silent on updates | Yes, with Orca's object navigation |
+| Tell added from removed diff lines | Yes, with Say All, flat review, or the arrow keys in a `DocumentView` diff |
+
 ## Current limits
 
 - Terminal panes expose the visible viewport rather than full scrollback history.
-- Tree updates are tested with `accesskit_consumer` and verified end-to-end against a live Linux
-  AT-SPI bus (`at-spi-bus-launcher`, `at-spi2-registryd`, and `gi.repository.Atspi`). Live screen
-  reader verification with Orca, macOS VoiceOver, and Windows Narrator/NVDA is tracked for
-  milestone 9.
+- The default `DiffView` ignores the arrow and page keys, so flat review reaches only the lines on
+  screen.
+- On Linux, AccessKit does not report expanded or invalid states.
