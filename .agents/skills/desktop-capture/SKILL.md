@@ -110,6 +110,22 @@ shots at fixed delays while the keys are typed. The gallery's binaries are in
 variables. `inputs` (Tab focuses the first input) and `terminal_filetree_devtools` (Tab twice for
 the pane; set `SHELL=/bin/sh` and start it in a scratch directory) show an input and a pane.
 
+### With a screen reader
+
+Orca runs in the same kind of sway, without installing it or touching the session. Unpack the
+distribution's `orca`, `speech-dispatcher`, `libspeechd`, `liblouis`, `libwnck3`, `dotconf`,
+`python-dasbus`, `python-psutil` and `python-setproctitle` packages into one directory. Then use
+`bwrap` with `--unshare-pid --unshare-net --clearenv`, a read-only overlay of that directory on
+`/usr`, no `/dev/snd`, private home and runtime directories, and `dbus-run-session` inside.
+
+- Compile Orca's GSettings schema with the system's into a private `GSETTINGS_SCHEMA_DIR`.
+- `orca --debug-file` logs every utterance as `SPEECH OUTPUT`. To hear punctuation as a user does,
+  give speech-dispatcher an output module that logs the text it is asked to speak.
+- Sway has no `org.freedesktop.a11y.Manager`, so Orca gets no keys. Own that name on the private
+  bus, emit `KeyboardMonitor.KeyEvent` for each key, and type the same key with `wtype`. Withhold
+  the keys Orca grabs, such as the keypad. Keep one `wtype -s` running so the seat has a keyboard.
+- Flat review: keypad 7, 8, 9. Say All: keypad plus. Object navigation: `Insert+Ctrl+arrows`.
+
 At a fractional scale, place the window at 0,0 on an output whose logical size is an integer
 (2000x1500 at 1.25, 2004x1500 at 1.5), grab the whole output with `grim -o`, and crop. Anywhere else
 the compositor or `grim -g` resamples by a pixel, for Ghostty too, and text looks soft. An aligned
