@@ -517,7 +517,8 @@ mod tests {
     #[test]
     fn more_glyphs_than_the_atlas_holds() {
         let mut fonts = fonts(1.0);
-        let mut scene = scene(&fonts, 32, 7, rgb(0x0018_1825));
+        let background = crate::Rgba([24, 24, 37, 120]);
+        let mut scene = scene(&fonts, 32, 7, background);
         let letters: Vec<char> = ('!'..='~').collect();
         for (id, opacity) in [(1_u8, 1.0), (2, 0.5)] {
             let mut lines = Vec::new();
@@ -525,7 +526,13 @@ mod tests {
                 for text in letters.chunks(32) {
                     let text: String = text.iter().collect();
                     let color = rgb(0x00cd_d6f4);
-                    lines.push(Line::default().text(&mut fonts, 0, 1, style, &text, color));
+                    // A translucent background in the first batch must still replace
+                    // what is underneath it after later glyphs fill the atlas.
+                    lines.push(
+                        Line::default()
+                            .background(0..16, background)
+                            .text(&mut fonts, 0, 1, style, &text, color),
+                    );
                 }
             }
             add(&mut scene, id.into(), (4.0 * f32::from(id), 5.0), 32, lines);

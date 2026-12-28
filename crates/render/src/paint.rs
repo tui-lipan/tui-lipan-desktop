@@ -329,23 +329,6 @@ impl<'a> Painter<'a> {
                 };
                 self.part(&ink, part);
             }
-            if part == Part::Primitives && layered && self.scene.background.0[3] < u8::MAX {
-                // Use the same clipped background quads for color and replacement coverage.
-                self.batch.passes.push(Pass {
-                    into: Into::Coverage,
-                    clear: true,
-                    draws: self
-                        .pass
-                        .draws
-                        .iter()
-                        .filter_map(|(draw, range)| match draw {
-                            Draw::LayerBackground => Some((Draw::Cells, range.clone())),
-                            Draw::ReplaceFillLayer(_) => Some((Draw::FillCoverage, range.clone())),
-                            _ => None,
-                        })
-                        .collect(),
-                });
-            }
         }
         if let Some(cursor) = &self.scene.cursor
             && cursor.surface == surface.id
@@ -850,9 +833,26 @@ impl<'a> Painter<'a> {
     }
 
     fn switch(&mut self, pass: Pass) {
-        self.batch
-            .passes
-            .push(std::mem::replace(&mut self.pass, pass));
+        let previous = std::mem::replace(&mut self.pass, pass);
+        if previous.into == Into::Layer && self.scene.background.0[3] < u8::MAX {
+            // Atlas eviction can flush a layer mid-draw. Submit its replacement mask
+            // with the same quads and clear it only when the layer itself starts.
+            let mut coverage = new_pass(Into::Coverage, previous.clear);
+            coverage.draws.extend(
+                previous
+                    .draws
+                    .iter()
+                    .filter_map(|(draw, range)| match draw {
+                        Draw::LayerBackground => Some((Draw::Cells, range.clone())),
+                        Draw::ReplaceFillLayer(_) => Some((Draw::FillCoverage, range.clone())),
+                        _ => None,
+                    }),
+            );
+            if coverage.clear || !coverage.draws.is_empty() {
+                self.batch.passes.push(coverage);
+            }
+        }
+        self.batch.passes.push(previous);
     }
 
     /// Draws what is batched and goes on in the same place.
