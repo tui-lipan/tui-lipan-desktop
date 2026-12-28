@@ -66,6 +66,7 @@ impl Fonts {
             };
             glyphs.push(LineGlyph {
                 key: GlyphKey {
+                    halo: None,
                     epoch: self.epoch,
                     source: GlyphSource::Line {
                         face,

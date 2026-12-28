@@ -139,6 +139,28 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
     {
         return glass::at(scene, surface, x, y, run.color, coverage);
     }
+    let below = lower_layers(scene, surface, x, y);
+    own.map_or(below, |run| {
+        below.under(apply_backdrops(scene, Some(surface), run.color), 1.0)
+    })
+    .encode()
+}
+
+pub(crate) fn low_contrast(a: Rgba, b: Rgba) -> bool {
+    let luminance = |color| {
+        let [r, g, b] = Linear::new(color).0;
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    };
+    let a = luminance(a);
+    let b = luminance(b);
+    a.max(b) < 4.5 * a.min(b)
+}
+
+pub(crate) fn beneath(scene: &Scene, surface: usize, x: i32, y: i32) -> Rgba {
+    lower_layers(scene, surface, x, y).encode()
+}
+
+fn lower_layers(scene: &Scene, surface: usize, x: i32, y: i32) -> Linear {
     let mut below = Linear::new(apply_backdrops(scene, None, scene.background));
     for (index, lower) in scene.surfaces.iter().enumerate().take(surface) {
         if !Area::from(lower.clip).contains(x, y) {
@@ -161,8 +183,5 @@ pub(crate) fn background(scene: &Scene, surface: usize, row: usize, column: u16)
             below = below.under(color, layout::opacity(lower));
         }
     }
-    own.map_or(below, |run| {
-        below.under(apply_backdrops(scene, Some(surface), run.color), 1.0)
-    })
-    .encode()
+    below
 }

@@ -16,6 +16,12 @@ use the same widget drawing commands. To keep the host application's own widgets
 use `DesktopOptions::default().with_native_rendering(false)` or set
 `OffscreenOptions::native_rendering` to `false`. Embedded panes keep their own rendering.
 
+Standard frame borders follow the panel corners. A header or footer interrupts its own edge,
+and integrated scrollbars run along the stroke. When a label crosses an overlay edge, text and
+lines behind it fade. A thin outline in the panel color protects letters over low-contrast
+backgrounds and images. It stays for the rest of the overlay to avoid flicker during scrolling.
+The application controls the label and border colors.
+
 ## Surfaces
 
 Eligible overlays (command palettes, opaque modals including those with `dim_by` or `transform_bg`

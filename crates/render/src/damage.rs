@@ -456,6 +456,17 @@ impl Seen<'_> {
         let origin = old.geometry.origin;
         let bounds = self.window.intersect(old.geometry.clip);
         self.update_images(region, &mut old.images, &surface.images, origin, bounds);
+        // Lifted labels reference row glyphs but extend beyond their row's
+        // remaining ink. Repaint the gap even if the row is otherwise empty.
+        if let Damage::Rows(changes) = &surface.damage {
+            for op in &surface.primitives {
+                if let crate::scene::PrimitiveInk::Label(label) = &op.ink
+                    && changes.contains(&label.row)
+                {
+                    region.add(layout::shifted(op.clip, origin).intersect(bounds));
+                }
+            }
+        }
         if surface.damage == Damage::Full {
             region.add(old.primitives);
             old.primitives = primitive_area(surface, bounds);

@@ -181,9 +181,38 @@ pub struct Primitive {
     pub ink: PrimitiveInk,
 }
 
-/// A rounded box or a shaped line positioned relative to the surface origin.
+/// Strength of the exposed edge's glyph mask. Can only increase while the label is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Outline {
+    #[default]
+    None,
+    Normal,
+    Detailed,
+}
+
+/// An embedded line straddling a panel edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label {
+    pub row: u16,
+    pub content: Row,
+    pub background: Rgba,
+    pub footer: bool,
+    pub overlay: bool,
+    pub outline: Outline,
+}
+
+/// A drawing operation positioned relative to the surface origin.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrimitiveInk {
+    Label(Label),
+    /// A rounded mark allowed to extend past the panel contour.
+    Accent {
+        origin: PixelPoint,
+        width: f32,
+        height: f32,
+        radius: f32,
+        color: Rgba,
+    },
     Box {
         origin: PixelPoint,
         width: f32,

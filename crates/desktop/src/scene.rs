@@ -48,6 +48,8 @@ pub struct FrameScene {
     palette: Palette,
     #[cfg(feature = "native-render")]
     hits: HashMap<RenderSurfaceId, Vec<native::LineHit>>,
+    #[cfg(feature = "native-render")]
+    protection: tui_lipan_desktop_render::LabelProtection,
     surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
     next_surface_id: u64,
     images: Images,
@@ -66,6 +68,8 @@ impl FrameScene {
             palette,
             #[cfg(feature = "native-render")]
             hits: HashMap::new(),
+            #[cfg(feature = "native-render")]
+            protection: tui_lipan_desktop_render::LabelProtection::default(),
             surface_ids: HashMap::new(),
             next_surface_id: 1,
             images: Images::default(),
@@ -255,6 +259,7 @@ impl FrameScene {
             self.update_primitives(
                 fonts,
                 host_surface.primitives,
+                host_surface.glass.map(|g| g.cells),
                 frame_bg,
                 &mut translucency,
                 &mut surface,
@@ -283,6 +288,12 @@ impl FrameScene {
             cursor,
             images,
             recolors,
+        };
+        #[cfg(feature = "native-render")]
+        let scene = {
+            let mut scene = scene;
+            self.protection.resolve(&mut scene);
+            scene
         };
         self.retained = Some(RetainedFrame {
             scene,

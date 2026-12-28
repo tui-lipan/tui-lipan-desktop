@@ -177,7 +177,7 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     let kind = in.info.x;
     if kind == COLOR {
         let texel = textureLoad(colors, pixel + in.anchor, i32(in.info.y), 0);
-        return vec4(texel.rgb * texel.a, texel.a);
+        return vec4(texel.rgb * texel.a, texel.a) * in.color.a;
     }
     var coverage = 1.0;
     let along = pixel.x - in.anchor.x;

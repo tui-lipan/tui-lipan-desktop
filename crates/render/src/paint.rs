@@ -15,11 +15,11 @@ use crate::{
     glass,
     glyphs::Sprite,
     gpu::{Batch, Draw, Gpu, Into, Pass, SurfaceBuffers},
-    layout,
+    labels, layout,
     quads::{IMAGE_STRIDE, ImageQuad, Paint, Quad, STRIDE},
     scene::{
-        Cursor, CursorShape, Decoration, DecorationKind, Glyph, ImagePlane, Rgba, Row, Scene,
-        Surface,
+        Cursor, CursorShape, Decoration, DecorationKind, Glyph, ImagePlane, Label, Outline,
+        PrimitiveInk, Rgba, Row, Scene, Surface,
     },
 };
 
@@ -43,6 +43,7 @@ pub(crate) fn paint(
         fonts,
         scene,
         batch,
+        fades: Vec::new(),
         pass: new_pass(Into::Target, false),
     };
     let translucent = scene.background.0[3] < u8::MAX;
@@ -104,7 +105,7 @@ fn opaque_cover(surface: &Surface, metrics: &CellMetrics, window_bg: Rgba) -> Ar
             .unwrap_or(u32::MAX)
             .saturating_mul(metrics.cell.height),
     );
-    let visible = Area::from(surface.clip).intersect(surface_area);
+    let visible = body_clip(surface, Area::from(surface.clip).intersect(surface_area));
     if visible.is_empty() {
         return Area::default();
     }
@@ -243,6 +244,20 @@ fn replaces(window_bg: Rgba, glyph: &Glyph) -> bool {
     window_bg.0[3] < u8::MAX && glyph.color.0[3] == window_bg.0[3]
 }
 
+fn outside_panel(ink: &PrimitiveInk) -> bool {
+    matches!(ink, PrimitiveInk::Label(l) if l.overlay) || matches!(ink, PrimitiveInk::Accent { .. })
+}
+
+fn body_clip(surface: &Surface, bounds: Area) -> Area {
+    if let Some(rect) = surface.chrome_box
+        && surface.primitives.iter().any(|op| outside_panel(&op.ink))
+    {
+        bounds.intersect(rect.into())
+    } else {
+        bounds
+    }
+}
+
 fn needs_layer(surface: &Surface) -> bool {
     let opacity = layout::opacity(surface);
     opacity > 0.0 && (opacity < 1.0 || layout::corner_radius(surface) > 0.0)
@@ -264,6 +279,7 @@ struct Painter<'a> {
     scene: &'a Scene,
     /// Encoded, for the passes of this batch.
     batch: Batch,
+    fades: Vec<(Area, f32)>,
     pass: Pass,
 }
 
@@ -273,6 +289,15 @@ impl<'a> Painter<'a> {
         let opacity = layout::opacity(surface);
         if opacity == 0.0 {
             return;
+        }
+        self.fades.clear();
+        for top in &self.scene.surfaces[index + 1..] {
+            for op in &top.primitives {
+                let area = labels::exposed(top, op, self.scene);
+                if !area.is_empty() {
+                    self.fades.push((area, 1.0 - layout::opacity(top) * 0.97));
+                }
+            }
         }
         let window = Area::of_size(self.scene.size);
         let shadow = layout::shadow(surface, &self.scene.metrics, window);
@@ -305,6 +330,9 @@ impl<'a> Painter<'a> {
         if !draws_content {
             return;
         }
+        // Only the lifted labels and accents may escape the panel mask.
+        // Keep the entire surface in a single layer for group opacity.
+        let body = body_clip(surface, bounds);
         let layered = needs_layer(surface);
         if layered {
             self.switch(new_pass(Into::Layer, true));
@@ -323,7 +351,11 @@ impl<'a> Painter<'a> {
                     index,
                     surface,
                     row_areas: &shown.rows,
-                    clip: area.intersect(bounds),
+                    clip: area.intersect(if part == Part::Primitives {
+                        bounds
+                    } else {
+                        body
+                    }),
                     layered,
                     recolor: None,
                 };
@@ -334,7 +366,7 @@ impl<'a> Painter<'a> {
             && cursor.surface == surface.id
         {
             for area in areas {
-                self.cursor(index, shown, cursor, area.intersect(bounds));
+                self.cursor(index, shown, cursor, area.intersect(body));
             }
         }
         if layered {
@@ -350,7 +382,10 @@ impl<'a> Painter<'a> {
         let start = u32::try_from(self.batch.quads.len() as u64 / STRIDE).unwrap_or(u32::MAX);
         for area in areas {
             let area = area.intersect(bounds);
-            if !area.is_empty() {
+            let mut composite = |area: Area, corner_radius| {
+                if area.is_empty() {
+                    return;
+                }
                 let quad = Quad {
                     area,
                     color: Rgba([0; 4]),
@@ -361,6 +396,13 @@ impl<'a> Painter<'a> {
                     },
                 };
                 quad.encode(&mut self.batch.quads);
+            };
+            let body = body_clip(surface, bounds);
+            composite(area.intersect(body), corner_radius);
+            if body != bounds {
+                for piece in area.minus(body) {
+                    composite(piece, 0.0);
+                }
             }
         }
         let end = u32::try_from(self.batch.quads.len() as u64 / STRIDE).unwrap_or(u32::MAX);
@@ -505,21 +547,32 @@ impl<'a> Painter<'a> {
 
     #[allow(clippy::cast_precision_loss)]
     fn primitives(&mut self, ink: &Ink<'a>) {
-        use crate::scene::PrimitiveInk;
-
+        let body = body_clip(ink.surface, ink.clip);
         let offset = layout::origin(ink.surface);
         for command in &ink.surface.primitives {
-            let clip = layout::shifted(command.clip, offset).intersect(ink.clip);
+            let bounds = if outside_panel(&command.ink) {
+                ink.clip
+            } else {
+                body
+            };
+            let clip = layout::shifted(command.clip, offset).intersect(bounds);
             if clip.is_empty() {
                 continue;
             }
+            let clipped = Ink { clip, ..*ink };
             match &command.ink {
+                PrimitiveInk::Label(label) => {
+                    self.label(
+                        &clipped,
+                        label,
+                        labels::exposed(ink.surface, command, self.scene),
+                    );
+                }
                 PrimitiveInk::Text {
                     row,
                     glyphs,
                     background,
                 } => {
-                    let clipped = Ink { clip, ..*ink };
                     let all = 0..u16::MAX;
                     let uniform = background.filter(|_| ink.recolor.is_none()).map(|bg| {
                         (
@@ -536,21 +589,36 @@ impl<'a> Painter<'a> {
                     width,
                     height,
                     radius,
-                    stroke,
+                    color,
+                    ..
+                }
+                | PrimitiveInk::Accent {
+                    origin,
+                    width,
+                    height,
+                    radius,
                     color,
                 } => {
                     if ink.recolor.is_some() {
                         continue;
                     }
+                    let (stroke, foreground) = match command.ink {
+                        PrimitiveInk::Box { stroke, .. } => (stroke, stroke > 0.0),
+                        _ => (0.0, true),
+                    };
                     let paint = Paint::Box {
                         x: offset.x as f32 + origin.x,
                         y: offset.y as f32 + origin.y,
                         width: *width,
                         height: *height,
                         radius: *radius,
-                        stroke: *stroke,
+                        stroke,
                     };
-                    let color = blend::apply_backdrops(self.scene, Some(ink.index), *color);
+                    let color = if foreground {
+                        blend::apply_text_backdrops(self.scene, ink.index, *color)
+                    } else {
+                        blend::apply_backdrops(self.scene, Some(ink.index), *color)
+                    };
                     // Repainting a translucent background must replace the cell underneath.
                     let alpha = self.scene.background.0[3];
                     let draw = if alpha < u8::MAX && color.0[3] == alpha {
@@ -558,14 +626,16 @@ impl<'a> Painter<'a> {
                     } else {
                         Draw::Cells
                     };
-                    self.push(
-                        draw,
-                        &Quad {
-                            area: clip,
-                            color,
-                            paint,
-                        },
-                    );
+                    let quad = Quad {
+                        area: clip,
+                        color,
+                        paint,
+                    };
+                    if foreground {
+                        self.foreground(quad);
+                    } else {
+                        self.push(draw, &quad);
+                    }
                 }
             }
         }
@@ -618,6 +688,93 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn label(&mut self, ink: &Ink<'_>, label: &Label, exposed: Area) {
+        let paper = blend::apply_backdrops(self.scene, Some(ink.index), label.background);
+        let all = 0..u16::MAX;
+        let row = usize::from(label.row);
+        if ink.recolor.is_none() {
+            for run in &label.content.backgrounds {
+                let area = layout::cells(ink.surface, row, &run.columns, &self.scene.metrics);
+                let color = blend::apply_backdrops(self.scene, Some(ink.index), run.color);
+                self.fill(area, ink.clip, color);
+            }
+        }
+        for line in &label.content.decorations {
+            if line.kind != DecorationKind::Strikethrough {
+                self.decoration(ink, row, line);
+            }
+        }
+        let clip = ink.clip.intersect(exposed);
+        if label.outline != Outline::None && !clip.is_empty() && ink.recolor.is_none() {
+            let outer = Ink { clip, ..*ink };
+            for glyph in &label.content.glyphs {
+                if label.content.background(glyph.placed.column).is_some() {
+                    continue;
+                }
+                let mut mask = glyph.clone();
+                mask.placed.key = mask.placed.key.outline(label.outline == Outline::Detailed);
+                mask.color = label.background;
+                self.glyph(&outer, row, &mask, Some((&all, paper)));
+            }
+        }
+        for glyph in &label.content.glyphs {
+            let under = label
+                .content
+                .background(glyph.placed.column)
+                .map_or(paper, |run| {
+                    blend::apply_backdrops(self.scene, Some(ink.index), run.color)
+                });
+            self.glyph(ink, row, glyph, Some((&all, under)));
+        }
+        for line in &label.content.decorations {
+            if line.kind == DecorationKind::Strikethrough {
+                self.decoration(ink, row, line);
+            }
+        }
+    }
+
+    /// Split only ink crossing a label above us. The same pixel is covered
+    /// exactly once, whether the damage is a whole frame or a single row.
+    fn foreground(&mut self, quad: Quad) {
+        if !self.fades.iter().any(|(a, _)| a.intersects(quad.area)) {
+            self.push(Draw::Cells, &quad);
+            return;
+        }
+        let mut pieces = vec![quad];
+        for &(area, factor) in &self.fades {
+            let count = pieces.len();
+            for i in 0..count {
+                let original = pieces[i];
+                let inside = original.area.intersect(area);
+                if inside.is_empty() {
+                    continue;
+                }
+                let mut color = original.color;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    color.0[3] = (f32::from(color.0[3]) * factor).round() as u8;
+                }
+                pieces[i] = Quad {
+                    area: inside,
+                    color,
+                    ..original
+                };
+                pieces.extend(
+                    original
+                        .area
+                        .minus(inside)
+                        .map(|area| Quad { area, ..original }),
+                );
+            }
+            if pieces.len() > 64 {
+                break;
+            }
+        }
+        for piece in pieces {
+            self.push(Draw::Cells, &piece);
+        }
+    }
+
     fn glyph(
         &mut self,
         ink: &Ink<'_>,
@@ -628,7 +785,11 @@ impl<'a> Painter<'a> {
         if let Some((area, sprite)) = self.sprite(ink, row, glyph) {
             let quad = Quad {
                 area,
-                color: ink.color(self.scene, glyph.color),
+                color: if sprite.format == GlyphFormat::Color {
+                    Rgba([255; 4])
+                } else {
+                    ink.color(self.scene, glyph.color)
+                },
                 paint: Paint::Glyph {
                     sprite,
                     under: uniform
@@ -639,7 +800,7 @@ impl<'a> Painter<'a> {
                         ),
                 },
             };
-            self.push(Draw::Cells, &quad);
+            self.foreground(quad);
         }
     }
 
@@ -703,14 +864,14 @@ impl<'a> Painter<'a> {
                             height: line.bottom.abs_diff(line.top),
                             under: ink.under(self.scene, row, column),
                         };
-                        self.push(Draw::Cells, &Quad { area, color, paint });
+                        self.foreground(Quad { area, color, paint });
                     }
                     continue;
                 }
             };
             let area = line.intersect(ink.clip);
             if !area.is_empty() {
-                self.push(Draw::Cells, &Quad { area, color, paint });
+                self.foreground(Quad { area, color, paint });
             }
         }
     }
@@ -727,7 +888,7 @@ impl<'a> Painter<'a> {
         };
         match cursor.shape {
             CursorShape::Block { text } => {
-                self.fill(cells, clip, cursor.color);
+                self.cursor_fill(cells, clip, cursor.color);
                 let below = blend::background(self.scene, index, row, cursor.columns.start);
                 let ink = Ink {
                     index,
@@ -749,7 +910,7 @@ impl<'a> Painter<'a> {
                     self.part(&ink, part);
                 }
             }
-            CursorShape::Bar => self.fill(left, clip, cursor.color),
+            CursorShape::Bar => self.cursor_fill(left, clip, cursor.color),
             CursorShape::Underline => {
                 let top = metrics
                     .underline_position
@@ -760,7 +921,7 @@ impl<'a> Painter<'a> {
                     bottom: top.saturating_add_unsigned(thickness),
                     ..cells
                 };
-                self.fill(line, clip, cursor.color);
+                self.cursor_fill(line, clip, cursor.color);
             }
             CursorShape::Hollow => {
                 // Edges that do not share corners, for translucent colors.
@@ -794,9 +955,20 @@ impl<'a> Painter<'a> {
                         ..sides
                     },
                 ] {
-                    self.fill(edge, clip, cursor.color);
+                    self.cursor_fill(edge, clip, cursor.color);
                 }
             }
+        }
+    }
+
+    fn cursor_fill(&mut self, area: Area, clip: Area, color: Rgba) {
+        let area = area.intersect(clip);
+        if !area.is_empty() {
+            self.foreground(Quad {
+                area,
+                color,
+                paint: Paint::Fill,
+            });
         }
     }
 

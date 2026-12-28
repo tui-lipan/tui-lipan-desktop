@@ -320,3 +320,77 @@ fn shaped_glyph_uses_its_own_background_for_coverage_correction() {
     let pixels = draw(&mut gpu, &mut fonts, &scene);
     assert_eq!(pixels, reference);
 }
+
+#[test]
+fn exposed_label_survives_rounding_and_keeps_protection_as_the_backdrop_moves() {
+    use tui_lipan_desktop_render::{Label, Outline, Primitive, PrimitiveInk};
+    let mut fonts = fonts(1.5);
+    let paper = rgb(0x00ff_ffff);
+    let ink = rgb(0x0011_1111);
+    let mut scene = scene(&fonts, 12, 4, paper);
+    let cell = scene.metrics.cell;
+    let top = i32::try_from(cell.height / 2).expect("half a row");
+    add(
+        &mut scene,
+        1,
+        (0., 0.),
+        12,
+        vec![Line::default().background(0..12, paper)],
+    );
+    add(
+        &mut scene,
+        2,
+        (0., 0.),
+        12,
+        vec![
+            Line::default().glass(0..12, paper, 160),
+            Line::default().background(0..12, paper),
+        ],
+    );
+    let panel = &mut scene.surfaces[1];
+    panel.corner_radius = 6.0;
+    panel.chrome_box = Some(rect(0, top, 12 * cell.width, cell.height));
+    panel.primitives.push(Primitive {
+        clip: rect(0, 0, 12 * cell.width, cell.height),
+        ink: PrimitiveInk::Label(Label {
+            row: 0,
+            content: Line::default().regular(&mut fonts, 2, "Header", ink).0,
+            background: paper,
+            footer: false,
+            overlay: true,
+            outline: Outline::None,
+        }),
+    });
+    let mut r = renderer();
+    let mut protection = tui_lipan_desktop_render::LabelProtection::default();
+    protection.resolve(&mut scene);
+    let first = draw(&mut r, &mut fonts, &scene);
+    let upper = usize::try_from(top).expect("positive") * scene.size.width as usize * 4;
+    assert!(first.rgba[..upper].chunks_exact(4).any(|p| p[0] < 50));
+    for color in [ink, paper] {
+        scene.surfaces[1].corner_radius = 0.0;
+        scene.surfaces[1].damage = Damage::None;
+        scene.surfaces[0].rows[0].backgrounds[0].color = color;
+        scene.surfaces[0].damage = Damage::Rows(vec![0]);
+        // Recreate the display list as a resize would.
+        if let PrimitiveInk::Label(label) = &mut scene.surfaces[1].primitives[0].ink {
+            label.outline = Outline::None;
+        }
+        protection.resolve(&mut scene);
+        let PrimitiveInk::Label(label) = &scene.surfaces[1].primitives[0].ink else {
+            panic!("missing label")
+        };
+        assert_eq!(label.outline, Outline::Normal);
+        let partial = draw(&mut r, &mut fonts, &scene);
+        assert_eq!(
+            &partial.rgba[..4],
+            &color.0,
+            "square glass corners must not hide the backdrop above the panel"
+        );
+        if color == ink {
+            assert!(partial.rgba[..upper].chunks_exact(4).any(|p| p[0] > 180));
+        }
+        let full = draw(&mut renderer(), &mut fonts, &scene);
+        assert_eq!(partial.rgba, full.rgba);
+    }
+}
