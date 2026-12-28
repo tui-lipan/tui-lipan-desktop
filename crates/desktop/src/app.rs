@@ -198,6 +198,9 @@ pub struct DesktopOptions {
     pub size: WindowSize,
     /// Inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
     pub window_padding: [u16; 2],
+    /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
+    #[cfg(feature = "native-render")]
+    pub native_rendering: bool,
     pub font: FontConfig,
     /// A font catalog also available to the application, if it lists installed fonts.
     pub system_fonts: Option<SystemFonts>,
@@ -234,6 +237,8 @@ impl Default for DesktopOptions {
             app_id: None,
             size: WindowSize::default(),
             window_padding: [0, 0],
+            #[cfg(feature = "native-render")]
+            native_rendering: true,
             font: FontConfig::default(),
             system_fonts: None,
             palette: ThemePalette::default(),
@@ -252,6 +257,16 @@ impl Default for DesktopOptions {
 }
 
 impl DesktopOptions {
+    /// Enable native drawing for eligible widgets in this app and its child windows.
+    /// Disabling it keeps the app on the cell grid. Embedded panes can still supply
+    /// their own drawing commands.
+    #[cfg(feature = "native-render")]
+    #[must_use]
+    pub fn with_native_rendering(mut self, enabled: bool) -> Self {
+        self.native_rendering = enabled;
+        self
+    }
+
     /// Handle files and folders opened by Finder, the Dock, or `open -a` on macOS.
     ///
     /// Declare the supported document types in the app bundle's `Info.plist`.
@@ -390,12 +405,40 @@ impl DesktopOptions {
     }
 }
 
+fn desktop_profile(
+    [columns, rows]: [u16; 2],
+    cell: PixelSize,
+    scheme: Option<ColorScheme>,
+    palette: &Palette,
+    #[cfg(feature = "native-render")] native_rendering: bool,
+) -> HostProfile {
+    let mut profile = HostProfile::new(
+        columns,
+        rows,
+        HostPixelSize {
+            width: cell.width,
+            height: cell.height,
+        },
+    );
+    profile.color_scheme = scheme.map(to_host_color_scheme);
+    profile.palette = Some(palette.to_host_colors());
+    profile.max_surfaces = DEFAULT_MAX_SURFACES;
+    #[cfg(feature = "native-render")]
+    {
+        profile.native_rendering = native_rendering;
+    }
+    profile
+}
+
 /// Configuration for headless offscreen rendering without opening a window.
 #[derive(Clone, Debug)]
 pub struct OffscreenOptions {
     pub columns: u16,
     pub rows: u16,
     pub scale: ScaleFactor,
+    /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
+    #[cfg(feature = "native-render")]
+    pub native_rendering: bool,
     pub font: FontConfig,
     pub palette: Palette,
     pub color_scheme: Option<ColorScheme>,
@@ -412,6 +455,8 @@ impl Default for OffscreenOptions {
             columns: 100,
             rows: 32,
             scale: ScaleFactor(1.0),
+            #[cfg(feature = "native-render")]
+            native_rendering: true,
             font: FontConfig::default(),
             palette: Palette::default(),
             color_scheme: Some(ColorScheme::Dark),
@@ -540,17 +585,14 @@ where
     let cell = fonts.metrics().cell;
     let columns = options.columns.max(1);
     let rows = options.rows.max(1);
-    let mut profile = HostProfile::new(
-        columns,
-        rows,
-        HostPixelSize {
-            width: cell.width,
-            height: cell.height,
-        },
+    let profile = desktop_profile(
+        [columns, rows],
+        cell,
+        options.color_scheme,
+        &options.palette,
+        #[cfg(feature = "native-render")]
+        options.native_rendering,
     );
-    profile.color_scheme = options.color_scheme.map(to_host_color_scheme);
-    profile.palette = Some(options.palette.to_host_colors());
-    profile.max_surfaces = DEFAULT_MAX_SURFACES;
 
     let mut hosted = HostedApp::new(app, component, props, profile, ())?;
     let size = PixelSize {
@@ -1797,17 +1839,14 @@ impl WindowApp for DesktopApp {
             scene.palette(),
         );
         bridge.set_drag_and_drop(window.drag_and_drop_supported());
-        let mut profile = HostProfile::new(
-            grid[0],
-            grid[1],
-            HostPixelSize {
-                width: cell.width,
-                height: cell.height,
-            },
+        let profile = desktop_profile(
+            grid,
+            cell,
+            effective_scheme,
+            scene.palette(),
+            #[cfg(feature = "native-render")]
+            self.options.native_rendering,
         );
-        profile.color_scheme = effective_scheme.map(to_host_color_scheme);
-        profile.palette = Some(scene.palette().to_host_colors());
-        profile.max_surfaces = DEFAULT_MAX_SURFACES;
 
         let Some(mut mounted) = self.mount_window_app(id, profile, &bridge, window)? else {
             if let Some(entry) = self.windows.get_mut(&id) {
@@ -1960,7 +1999,7 @@ impl WindowApp for DesktopApp {
                 return Ok(Schedule::Wait);
             };
             for event in host_events {
-                #[cfg(feature = "native-pane")]
+                #[cfg(feature = "native-render")]
                 let event = entry.scene.remap_pointer(event);
                 entry.hosted.dispatch(event);
             }
@@ -2236,9 +2275,13 @@ mod tests {
     }
 
     fn test_fonts() -> Fonts {
+        test_fonts_with(FontConfig::default(), ScaleFactor(1.0))
+    }
+
+    fn test_fonts_with(config: FontConfig, scale: ScaleFactor) -> Fonts {
         Fonts::with_font_data(
-            FontConfig::default(),
-            ScaleFactor(1.0),
+            config,
+            scale,
             [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
         )
         .expect("embedded font")
@@ -2272,6 +2315,70 @@ mod tests {
             KeyCode::Char('+'),
             KeyMods::NONE,
         )));
+    }
+
+    #[cfg(feature = "native-render")]
+    #[test]
+    fn standalone_label_keeps_text_and_pointer_mapping_on_the_same_layer() {
+        use tui_lipan::host::{HostPointer, HostPointerKind};
+        use tui_lipan_desktop_render::PrimitiveInk;
+        use tui_lipan_desktop_text::LogicalPx;
+
+        // Compact line spacing makes the shaped label narrower than its grid fallback.
+        let mut fonts = test_fonts_with(
+            FontConfig {
+                adjust_cell_height: LogicalPx(-6.0),
+                ..FontConfig::default()
+            },
+            ScaleFactor(1.0),
+        );
+        let cell = fonts.metrics().cell;
+        let size = PixelSize {
+            width: 24 * cell.width,
+            height: cell.height,
+        };
+        for (options, native) in [
+            (DesktopOptions::default(), true),
+            (
+                DesktopOptions::default().with_native_rendering(false),
+                false,
+            ),
+        ] {
+            let mut scene = FrameScene::new(Palette::default());
+            let mut profile = desktop_profile(
+                [24, 1],
+                cell,
+                options.theme,
+                scene.palette(),
+                options.native_rendering,
+            );
+            profile.clock = ClockMode::Controlled;
+            let mut hosted = HostedApp::new(App::new(), HelloApp, (), profile, ()).expect("host");
+            hosted.advance().expect("advance");
+            let frame = hosted.frame().expect("frame").expect("present");
+            scene.update(&mut fonts, &frame, size);
+            let surface = &scene.scene().expect("scene").surfaces[0];
+            if !native {
+                assert!(surface.primitives.is_empty());
+                assert!(!surface.rows[0].glyphs.is_empty());
+                continue;
+            }
+
+            assert!(surface.rows[0].glyphs.is_empty());
+            let PrimitiveInk::Text { glyphs, .. } = &surface.primitives[0].ink else {
+                panic!("expected shaped label")
+            };
+            // Click the final 'p' in "Hello desktop" at its actual pixel position.
+            let last = &glyphs.last().expect("last glyph").placed;
+            assert!(last.column < 12);
+            let mut pointer = HostPointer::new(HostPointerKind::Moved, last.column, 0);
+            pointer.sub_cell = Some((u16::try_from(last.offset.x + 2).expect("glyph offset"), 1));
+            let HostEvent::Pointer(mapped) = scene.remap_pointer(HostEvent::Pointer(pointer))
+            else {
+                panic!("expected pointer")
+            };
+            assert_eq!(mapped.column, 12);
+        }
     }
 
     #[test]
@@ -2375,12 +2482,7 @@ mod tests {
 
         // Fonts scaled by effective_font_scale grow cell metrics relative to 1.0.
         let base_cell = test_fonts().metrics().cell;
-        let scaled_fonts = Fonts::with_font_data(
-            FontConfig::default(),
-            app.effective_font_scale(1.0),
-            [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
-        )
-        .expect("embedded scaled font");
+        let scaled_fonts = test_fonts_with(FontConfig::default(), app.effective_font_scale(1.0));
         let scaled_cell = scaled_fonts.metrics().cell;
         assert!(scaled_cell.width > base_cell.width);
         assert!(scaled_cell.height > base_cell.height);

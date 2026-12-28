@@ -158,6 +158,19 @@ fn rounded_box_shadow(
     return clamp(value / (sigma * SQRT_2PI), 0.0, 1.0);
 }
 
+fn box_coverage(in: Fragment) -> f32 {
+    let origin = bitcast<vec2<f32>>(in.anchor);
+    let half_size = bitcast<vec2<f32>>(in.info.yz) * 0.5;
+    let radius = min(min(half_size.x, half_size.y), f32(in.info.w & 0xffffu) / 16.0);
+    let stroke = f32(in.info.w >> 16u) / 16.0;
+    let dist = rounded_box_sdf(in.position.xy - origin - half_size, half_size, radius);
+    var coverage = clamp(0.5 - dist, 0.0, 1.0);
+    if stroke > 0.0 {
+        coverage -= clamp(0.5 - dist - stroke, 0.0, 1.0);
+    }
+    return coverage;
+}
+
 @fragment
 fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(in.position.xy));
@@ -187,15 +200,7 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
             coverage = corrected(line, in.color.rgb, in.under.rgb);
         }
         case ROUNDED: {
-            let origin = bitcast<vec2<f32>>(in.anchor);
-            let half_size = bitcast<vec2<f32>>(in.info.yz) * 0.5;
-            let radius = min(min(half_size.x, half_size.y), f32(in.info.w & 0xffffu) / 16.0);
-            let stroke = f32(in.info.w >> 16u) / 16.0;
-            let dist = rounded_box_sdf(in.position.xy - origin - half_size, half_size, radius);
-            coverage = clamp(0.5 - dist, 0.0, 1.0);
-            if stroke > 0.0 {
-                coverage -= clamp(0.5 - dist - stroke, 0.0, 1.0);
-            }
+            coverage = box_coverage(in);
         }
         case SHADOW: {
             let origin = vec2<f32>(in.anchor);
@@ -210,19 +215,24 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     return vec4(in.color.rgb * alpha, alpha);
 }
 
-// A fill glyph that is painted background on a translucent window. Its coverage is not corrected:
-// it interpolates between two backgrounds, and REPLACE_GLYPH_BLEND in gpu.rs adds the alpha.
-@fragment
-fn replace_glyph(in: Fragment) -> @location(0) vec4<f32> {
+// Use geometric coverage for background fills, without text contrast correction.
+fn fill_coverage(in: Fragment) -> f32 {
+    if in.info.x == ROUNDED {
+        return box_coverage(in);
+    }
     let pixel = vec2<i32>(floor(in.position.xy));
-    let coverage = textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+    return textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+}
+
+@fragment
+fn replace_fill(in: Fragment) -> @location(0) vec4<f32> {
+    let coverage = fill_coverage(in);
     return vec4(in.color.rgb * in.color.a * coverage, coverage);
 }
 
 @fragment
-fn mark_glyph_coverage(in: Fragment) -> @location(0) f32 {
-    let pixel = vec2<i32>(floor(in.position.xy));
-    return textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+fn mark_fill_mask(in: Fragment) -> @location(0) f32 {
+    return fill_coverage(in);
 }
 
 // A finished surface, drawn with its opacity and optional rounded-rectangle clip.

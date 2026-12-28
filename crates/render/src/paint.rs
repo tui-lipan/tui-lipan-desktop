@@ -207,6 +207,14 @@ struct Recolor {
 }
 
 impl<'a> Ink<'a> {
+    fn replace_fill(&self, alpha: u8) -> Draw {
+        if self.layered {
+            Draw::ReplaceFillLayer(alpha)
+        } else {
+            Draw::ReplaceFill(alpha)
+        }
+    }
+
     fn rows(&self) -> impl Iterator<Item = (usize, &'a Row)> + use<'a> {
         let clip = self.clip;
         (self.surface.rows.iter().zip(self.row_areas).enumerate())
@@ -321,7 +329,7 @@ impl<'a> Painter<'a> {
                 };
                 self.part(&ink, part);
             }
-            if part == Part::Backgrounds && layered && self.scene.background.0[3] < u8::MAX {
+            if part == Part::Primitives && layered && self.scene.background.0[3] < u8::MAX {
                 // Use the same clipped background quads for color and replacement coverage.
                 self.batch.passes.push(Pass {
                     into: Into::Coverage,
@@ -332,9 +340,7 @@ impl<'a> Painter<'a> {
                         .iter()
                         .filter_map(|(draw, range)| match draw {
                             Draw::LayerBackground => Some((Draw::Cells, range.clone())),
-                            Draw::ReplaceGlyphLayer(_) => {
-                                Some((Draw::GlyphCoverage, range.clone()))
-                            }
+                            Draw::ReplaceFillLayer(_) => Some((Draw::FillCoverage, range.clone())),
                             _ => None,
                         })
                         .collect(),
@@ -422,11 +428,7 @@ impl<'a> Painter<'a> {
         }
         // Fill glyphs in the window background's alpha are background too: they replace what is
         // under them by coverage instead of blending over it.
-        let draw = if ink.layered {
-            Draw::ReplaceGlyphLayer(window_bg.0[3])
-        } else {
-            Draw::ReplaceGlyph(window_bg.0[3])
-        };
+        let draw = ink.replace_fill(window_bg.0[3]);
         for (index, row) in ink.rows() {
             for glyph in row.glyphs.iter().filter(|glyph| replaces(window_bg, glyph)) {
                 let Some((area, sprite)) = self.sprite(ink, index, glyph) else {
@@ -566,8 +568,15 @@ impl<'a> Painter<'a> {
                         stroke: *stroke,
                     };
                     let color = blend::apply_backdrops(self.scene, Some(ink.index), *color);
+                    // Repainting a translucent background must replace the cell underneath.
+                    let alpha = self.scene.background.0[3];
+                    let draw = if alpha < u8::MAX && color.0[3] == alpha {
+                        ink.replace_fill(alpha)
+                    } else {
+                        Draw::Cells
+                    };
                     self.push(
-                        Draw::Cells,
+                        draw,
                         &Quad {
                             area: clip,
                             color,

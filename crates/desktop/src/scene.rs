@@ -1,4 +1,4 @@
-#[cfg(feature = "native-pane")]
+#[cfg(feature = "native-render")]
 mod native;
 
 use std::collections::{HashMap, HashSet};
@@ -46,7 +46,7 @@ struct RetainedFrame {
 /// when the frame says they changed.
 pub struct FrameScene {
     palette: Palette,
-    #[cfg(feature = "native-pane")]
+    #[cfg(feature = "native-render")]
     hits: HashMap<RenderSurfaceId, Vec<native::LineHit>>,
     surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
     next_surface_id: u64,
@@ -64,7 +64,7 @@ impl FrameScene {
     pub fn new(palette: Palette) -> Self {
         Self {
             palette,
-            #[cfg(feature = "native-pane")]
+            #[cfg(feature = "native-render")]
             hits: HashMap::new(),
             surface_ids: HashMap::new(),
             next_surface_id: 1,
@@ -232,6 +232,10 @@ impl FrameScene {
         let mut hyperlinks = HashMap::with_capacity(frame.surfaces.len());
         let mut live_ids = HashSet::with_capacity(frame.surfaces.len());
 
+        #[cfg(feature = "native-render")]
+        let mut translucency =
+            Translucency::new(self.translucent_cells, frame_bg, background_alpha);
+
         self.images.begin();
         for (index, host_surface) in frame.surfaces.iter().enumerate() {
             live_ids.insert(host_surface.id);
@@ -247,8 +251,14 @@ impl FrameScene {
                 allow_transparency,
                 prev,
             );
-            #[cfg(feature = "native-pane")]
-            self.update_primitives(fonts, host_surface.primitives, frame_bg, &mut surface);
+            #[cfg(feature = "native-render")]
+            self.update_primitives(
+                fonts,
+                host_surface.primitives,
+                frame_bg,
+                &mut translucency,
+                &mut surface,
+            );
             if host_surface.images_changed || surface.damage == RenderDamage::Full {
                 surface.images = self.images.convert(host_surface.images);
             } else {
@@ -261,7 +271,7 @@ impl FrameScene {
 
         self.surface_ids.retain(|id, _| live_ids.contains(id));
 
-        #[cfg(feature = "native-pane")]
+        #[cfg(feature = "native-render")]
         self.hits
             .retain(|id, _| surfaces.iter().any(|surface| surface.id == *id));
         let cursor = self.convert_cursor(frame, frame_bg);
@@ -988,7 +998,7 @@ mod tests {
         .expect("embedded test font")
     }
 
-    #[cfg(feature = "native-pane")]
+    #[cfg(feature = "native-render")]
     #[test]
     #[allow(clippy::cast_precision_loss)]
     fn shaped_label_moves_hit_targets_and_restores_the_grid_on_removal() {

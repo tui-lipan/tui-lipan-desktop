@@ -264,10 +264,10 @@ window background composited by the window manager:
   `scene.background`'s alpha use `BlendState::REPLACE` so translucent cells and pixel-scrolling
   panes overwrite without double-blending. Glyphs still draw at full alpha `1.0` with coverage
   linear-corrected against the cell's RGB (`cells.wgsl::corrected`), keeping strokes opaque and free
-  of dark fringes. A mask glyph in `scene.background`'s alpha is background instead: `paint` draws
-  it after the background runs with `Draw::ReplaceGlyph` (`REPLACE_GLYPH_BLEND`: `src + dst * (1 -
-  coverage)`, the alpha from the blend constant), so it replaces the cell by coverage, and inside
-  a layer it also marks the replacement mask.
+  of dark fringes. Fill glyphs and native fills (including text backdrops and highlights)
+  with the window background's alpha use `Draw::ReplaceFill`. The `REPLACE_FILL_BLEND` pipeline
+  applies `src + dst * (1 - coverage)` with alpha from the blend constant. Glyph masks and rounded
+  rectangles provide the coverage and also mark the replacement mask inside a layer.
 - **Documented limits**: Translucency requires a compositing display server (any Wayland compositor;
   X11 requires a running compositor such as picom/KWin/Mutter — uncomposited X11 renders opaque).
   Compositor background blur is compositor-owned (e.g. Hyprland/KWin rules) rather than driven by

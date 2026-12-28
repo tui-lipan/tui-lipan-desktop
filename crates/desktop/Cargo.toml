@@ -12,7 +12,8 @@ categories.workspace = true
 readme = "../../README.md"
 
 [features]
-native-pane = ["tui-lipan/native-pane"]
+native-render = ["tui-lipan/native-render"]
+native-pane = ["native-render", "tui-lipan/native-pane"]
 
 [dependencies]
 thiserror.workspace = true

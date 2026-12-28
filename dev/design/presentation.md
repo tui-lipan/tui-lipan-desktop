@@ -32,6 +32,8 @@ pub struct Surface<'a> {
     pub clip: PixelRect,
     pub opacity: f32,
     pub cells: CellGrid<'a>,
+    #[cfg(feature = "native-render")]
+    pub primitives: &'a [NativePrimitive], // changes require full surface damage
     pub images: &'a [ImagePlacement],     // ordered by plane, then z
     pub damage: Damage<'a>,               // Full, or rows and column ranges
 }

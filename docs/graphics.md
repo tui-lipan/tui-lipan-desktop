@@ -6,11 +6,15 @@ opacity, and images.
 
 ## Native application panes
 
-Enable the `native-pane` Cargo feature on `tui-lipan-desktop` to draw pixel-sized text and
-rounded shapes supplied by tui-lipan. Prose can use proportional fonts, including mixed
-bold, italic and monospace runs. Selection highlights, inline code backgrounds and
-pointer input follow the visible text. Other content
-keeps its grid alignment.
+Enable the `native-render` Cargo feature on `tui-lipan-desktop` to draw eligible widgets with
+proportional text and pixel-sized shapes in standalone windows, child windows and PNG captures.
+Selection, inline code backgrounds and pointer input follow the shaped text. Other content keeps
+its grid alignment.
+
+`native-pane` includes `native-render` and adds support for embedded application panes. Both paths
+use the same widget drawing commands. To keep the host application's own widgets on the grid,
+use `DesktopOptions::default().with_native_rendering(false)` or set
+`OffscreenOptions::native_rendering` to `false`. Embedded panes keep their own rendering.
 
 ## Surfaces
 
@@ -40,7 +44,7 @@ single-surface frame.
 makes the window's default background translucent for the compositor while keeping text strokes
 opaque and linear-corrected, and keeping distinct cell backgrounds, cards, modals, and selections
 opaque. `DesktopOptions::translucent_cells` (`DesktopOptions::with_translucent_cells`) chooses
-which cell backgrounds it reaches:
+which cell backgrounds and native fills it reaches.
 
 | `TranslucentCells` | Translucent cell backgrounds |
 | --- | --- |

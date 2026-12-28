@@ -17,7 +17,7 @@ use tui_lipan_desktop_text::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::{FrameScene, Palette, with_alpha};
+use super::{FrameScene, Palette, Translucency, with_alpha};
 
 // Scaling a cell-aligned edge and then intersecting clips may move it a few
 // floating-point steps across the boundary. Preserve intentional subpixel edges.
@@ -81,11 +81,16 @@ struct RunColors {
     background: Option<Rgba>,
 }
 
+fn surface_fill(rgb: [u8; 3], translucency: &mut Translucency) -> Rgba {
+    Rgba(with_alpha(rgb, translucency.alpha(rgb)))
+}
+
 fn runs<'a>(
     text: &'a str,
     base: NativeSpan,
     spans: &[NativeSpan],
     palette: &Palette,
+    translucency: &mut Translucency,
     backdrop: Option<Rgba>,
 ) -> (Vec<LineSpan<'a>>, Vec<RunColors>) {
     let mut runs = Vec::with_capacity(spans.len() + 1);
@@ -126,7 +131,7 @@ fn runs<'a>(
                     .background
                     .filter(|&bg| bg != Color::Transparent)
                     .map_or(base, |color| {
-                        Rgba(with_alpha(palette.resolve(color, [r, g, b], false), 255))
+                        surface_fill(palette.resolve(color, [r, g, b], false), translucency)
                     })
             });
             colors.push(RunColors {
@@ -143,6 +148,7 @@ fn push_box(
     output: &mut Vec<Primitive>,
     palette: &Palette,
     background: [u8; 3],
+    translucency: &mut Translucency,
     command: &NativePrimitive,
 ) {
     let NativePrimitive::Box {
@@ -162,6 +168,12 @@ fn push_box(
     }
     let mut draw = |color: Color, stroke: f32| {
         if color != Color::Transparent {
+            let rgb = palette.resolve(color, background, false);
+            let color = if stroke > 0.0 {
+                Rgba(with_alpha(rgb, 255))
+            } else {
+                surface_fill(rgb, translucency)
+            };
             output.push(Primitive {
                 clip: pixels(area),
                 ink: PrimitiveInk::Box {
@@ -173,7 +185,7 @@ fn push_box(
                     height: rect.height,
                     radius: *radius,
                     stroke,
-                    color: Rgba(with_alpha(palette.resolve(color, background, false), 255)),
+                    color,
                 },
             });
         }
@@ -293,6 +305,7 @@ fn convert(
     fonts: &mut Fonts,
     palette: &Palette,
     background: [u8; 3],
+    translucency: &mut Translucency,
     commands: &[NativePrimitive],
     rows: &mut [Row],
 ) -> (Vec<Primitive>, Vec<LineHit>) {
@@ -302,7 +315,9 @@ fn convert(
     mask(commands, rows, cell);
     for command in commands {
         match command {
-            NativePrimitive::Box { .. } => push_box(&mut output, palette, background, command),
+            NativePrimitive::Box { .. } => {
+                push_box(&mut output, palette, background, translucency, command);
+            }
             NativePrimitive::Text {
                 rect,
                 clip,
@@ -331,11 +346,13 @@ fn convert(
                 };
                 let backdrop = backdrop
                     .filter(|&color| color != Color::Transparent)
-                    .map(|color| Rgba(with_alpha(palette.resolve(color, background, false), 255)));
+                    .map(|color| {
+                        surface_fill(palette.resolve(color, background, false), translucency)
+                    });
                 if let (Some(source), Some(bg)) = (replace, backdrop) {
                     fill(&mut output, source.intersection(*clip), bg);
                 }
-                let (parts, colors) = runs(text, base, spans, palette, backdrop);
+                let (parts, colors) = runs(text, base, spans, palette, translucency, backdrop);
                 let line = fonts.shape_line(&parts, *size, rect.width, rect.height);
                 let x = rect.x
                     + (rect.width - line.width).max(0.0)
@@ -431,12 +448,19 @@ impl FrameScene {
         fonts: &mut Fonts,
         commands: &[NativePrimitive],
         frame_bg: [u8; 3],
+        translucency: &mut Translucency,
         surface: &mut super::RenderSurface,
     ) {
         match &surface.damage {
             super::RenderDamage::Full => {
-                let (primitives, hits) =
-                    convert(fonts, &self.palette, frame_bg, commands, &mut surface.rows);
+                let (primitives, hits) = convert(
+                    fonts,
+                    &self.palette,
+                    frame_bg,
+                    translucency,
+                    commands,
+                    &mut surface.rows,
+                );
                 surface.primitives = primitives;
                 if hits.is_empty() {
                     self.hits.remove(&surface.id);
@@ -602,12 +626,21 @@ mod tests {
                 span(2, Color::Black),
             ],
         };
-        let (commands, _) = convert(&mut fonts, &Palette::default(), [0; 3], &[text], &mut []);
+        let mut translucency =
+            Translucency::new(crate::TranslucentCells::WindowBackground, [0; 3], 90);
+        let (commands, _) = convert(
+            &mut fonts,
+            &Palette::default(),
+            [0; 3],
+            &mut translucency,
+            &[text],
+            &mut [],
+        );
         assert_eq!(commands[0].clip.size.width, 55);
         assert!(matches!(
             commands[0].ink,
             PrimitiveInk::Box {
-                color: Rgba([0, 0, 0, 255]),
+                color: Rgba([0, 0, 0, 90]),
                 ..
             }
         ));

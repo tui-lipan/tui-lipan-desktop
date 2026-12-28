@@ -262,6 +262,41 @@ fn clipped_rounded_outline_survives_translation_and_is_erased_on_removal() {
 }
 
 #[test]
+fn translucent_native_fills_replace_the_grid_even_in_a_layer() {
+    use tui_lipan_desktop_render::{PixelPoint, Primitive, PrimitiveInk};
+    let mut fonts = fonts(1.0);
+    let mut gpu = renderer();
+    let mut scene = scene(&fonts, 5, 2, Rgba([0, 0, 0, 110]));
+    add(
+        &mut scene,
+        1,
+        (0.0, 0.0),
+        5,
+        vec![Line::default().background(0..5, rgb(0xff_0000))],
+    );
+    add(&mut scene, 2, (0.0, 0.0), 5, vec![Line::default()]);
+    scene.surfaces[1].primitives.push(Primitive {
+        clip: rect(0, 0, 20, 16),
+        ink: PrimitiveInk::Box {
+            origin: PixelPoint::default(),
+            width: 20.0,
+            height: 16.0,
+            radius: 6.0,
+            stroke: 0.0,
+            color: Rgba([0, 0, 0, 110]),
+        },
+    });
+    for radius in [0.0, 2.0] {
+        scene.surfaces[1].corner_radius = radius;
+        let pixels = draw(&mut gpu, &mut fonts, &scene);
+        let alpha = |x: u32, y: u32| pixels.rgba[((y * pixels.size.width + x) * 4 + 3) as usize];
+        assert_eq!(alpha(10, 8), 110);
+        assert_eq!(alpha(0, 0), 255);
+        assert!((111..255).contains(&alpha(3, 0)));
+    }
+}
+
+#[test]
 fn shaped_glyph_uses_its_own_background_for_coverage_correction() {
     use tui_lipan_desktop_render::{Primitive, PrimitiveInk};
     let mut fonts = fonts(1.0);

@@ -17,7 +17,7 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 - Nerd Font icons and emoji are scaled into their cells, never clipped. An icon may also use the blank
   cell after it, never a non-blank one; whoever calls `Fonts::shape` passes that blank cell.
 - For grid text, shape runs and place each cluster on its cells. Ligatures are off unless the user enables them.
-- With `native-pane`, shape each pixel line as a unit and retain its cluster positions for pointer
+- With `native-render`, shape each pixel line as a unit and retain its cluster positions for pointer
   dispatch. Suppress only the fallback glyphs identified by the framework.
 - The atlas is bounded, evicts by least recent use, and can be dropped and rebuilt at any frame.
 - Outlines are hinted vertically only, with skrifa's port of FreeType's light autohinter. swash's own
