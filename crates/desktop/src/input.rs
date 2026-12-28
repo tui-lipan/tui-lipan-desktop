@@ -96,12 +96,15 @@ impl InputAdapter {
                 kind,
                 mods,
             } => {
+                let Some(host_kind) = map_mouse_kind(*kind) else {
+                    return;
+                };
                 let inside_cell = position
                     .and_then(|pointer| self.content_pointer(pointer).cell(cell_pixels, grid));
                 if let Some(cell) = inside_cell {
                     self.last_cell = Some(cell);
                     out.push(HostEvent::Pointer(make_pointer(
-                        map_mouse_kind(*kind),
+                        host_kind,
                         cell,
                         cell_pixels,
                         *mods,
@@ -119,7 +122,7 @@ impl InputAdapter {
                     if let Some(cell) = clamped {
                         self.last_cell = Some(cell);
                         out.push(HostEvent::Pointer(make_pointer(
-                            map_mouse_kind(*kind),
+                            host_kind,
                             cell,
                             cell_pixels,
                             *mods,
@@ -215,15 +218,17 @@ fn map_scroll_delta(delta: ScrollDelta) -> Option<HostScrollDelta> {
     }
 }
 
-const fn map_mouse_kind(kind: MouseKind) -> HostPointerKind {
-    match kind {
+/// `None` for a kind this version does not know.
+const fn map_mouse_kind(kind: MouseKind) -> Option<HostPointerKind> {
+    Some(match kind {
         MouseKind::Down(button) => HostPointerKind::Down(button),
         MouseKind::Up(button) => HostPointerKind::Up(button),
         MouseKind::Drag(button) => HostPointerKind::Drag(button),
         MouseKind::Moved => HostPointerKind::Moved,
         MouseKind::ScrollUp => HostPointerKind::ScrollUp,
         MouseKind::ScrollDown => HostPointerKind::ScrollDown,
-    }
+        _ => return None,
+    })
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

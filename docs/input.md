@@ -17,7 +17,8 @@ The desktop frontend translates platform input into `tui_lipan::host::HostEvent`
   mouse buttons and shortcut modifiers are released. On sway, a window that opened before the seat had
   any keyboard gets no input method until its focus moves away and back (a sway bug).
 - **Pointer**: cell coordinates, sub-cell physical pixel offsets, button press/release/drag, motion,
-  and pointer leave.
+  and pointer leave. Besides left, right and middle, the back and forward side buttons are reported
+  everywhere, and buttons 10 and 11 on X11 and macOS.
 - **Scroll**: vertical and horizontal wheel notches (`Notches`) and trackpad pixel deltas (`Pixels`)
   are forwarded unrounded with their cell position, sub-cell offset, and modifiers so `tui-lipan`
   owns fractional accumulation and direction-reversal resets.
