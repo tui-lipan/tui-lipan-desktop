@@ -62,6 +62,13 @@ pub(crate) enum GlyphSource {
         glyph: u32,
         fit: Fit,
     },
+    /// On a baseline in pixels, independent of the cell font size.
+    Line {
+        face: FaceId,
+        glyph: u16,
+        size: u32,
+        stretch: u32,
+    },
     /// Drawn by us, over `width` cells.
     Sprite {
         symbol: char,

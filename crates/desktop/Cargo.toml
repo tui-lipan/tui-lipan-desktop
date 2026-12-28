@@ -11,6 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
 
+[features]
+native-pane = ["tui-lipan/native-pane"]
+
 [dependencies]
 thiserror.workspace = true
 tui-lipan.workspace = true

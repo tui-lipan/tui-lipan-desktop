@@ -1,7 +1,7 @@
 //! Turns the damaged part of a scene into quads, in paint order.
 //!
-//! Within a surface: backgrounds, images below text, underlines, glyphs, strikethroughs, images
-//! above text, each for all rows, since ink reaches into neighboring rows; then the cursor. Every
+//! Within a surface: backgrounds, images below text, underlines, glyphs, strikethroughs,
+//! ordered primitives, images above text, each for all rows, since ink reaches into neighboring rows; then the cursor. Every
 //! quad is clipped to the damage, so a partial redraw paints exactly the pixels a full one would.
 
 use std::ops::Range;
@@ -186,6 +186,7 @@ enum Part {
     Underlines,
     Glyphs,
     Strikethroughs,
+    Primitives,
 }
 
 /// The rows of a surface that reach into an area.
@@ -306,6 +307,7 @@ impl<'a> Painter<'a> {
             Part::Underlines,
             Part::Glyphs,
             Part::Strikethroughs,
+            Part::Primitives,
             Part::Images(ImagePlane::AboveText),
         ] {
             for area in areas {
@@ -468,6 +470,10 @@ impl<'a> Painter<'a> {
             self.images(ink, plane);
             return;
         }
+        if part == Part::Primitives {
+            self.primitives(ink);
+            return;
+        }
         if part == Part::Backgrounds {
             self.backgrounds(ink);
             return;
@@ -507,7 +513,68 @@ impl<'a> Painter<'a> {
                         self.glyph(ink, index, glyph, uniform);
                     }
                 }
-                Part::Backgrounds | Part::Images(_) => {}
+                Part::Backgrounds | Part::Images(_) | Part::Primitives => {}
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn primitives(&mut self, ink: &Ink<'a>) {
+        use crate::scene::PrimitiveInk;
+
+        let offset = layout::origin(ink.surface);
+        for command in &ink.surface.primitives {
+            let clip = layout::shifted(command.clip, offset).intersect(ink.clip);
+            if clip.is_empty() {
+                continue;
+            }
+            match &command.ink {
+                PrimitiveInk::Text {
+                    row,
+                    glyphs,
+                    background,
+                } => {
+                    let clipped = Ink { clip, ..*ink };
+                    let all = 0..u16::MAX;
+                    let uniform = background.filter(|_| ink.recolor.is_none()).map(|bg| {
+                        (
+                            &all,
+                            blend::apply_backdrops(self.scene, Some(ink.index), bg),
+                        )
+                    });
+                    for glyph in glyphs {
+                        self.glyph(&clipped, usize::from(*row), glyph, uniform);
+                    }
+                }
+                PrimitiveInk::Box {
+                    origin,
+                    width,
+                    height,
+                    radius,
+                    stroke,
+                    color,
+                } => {
+                    if ink.recolor.is_some() {
+                        continue;
+                    }
+                    let paint = Paint::Box {
+                        x: offset.x as f32 + origin.x,
+                        y: offset.y as f32 + origin.y,
+                        width: *width,
+                        height: *height,
+                        radius: *radius,
+                        stroke: *stroke,
+                    };
+                    let color = blend::apply_backdrops(self.scene, Some(ink.index), *color);
+                    self.push(
+                        Draw::Cells,
+                        &Quad {
+                            area: clip,
+                            color,
+                            paint,
+                        },
+                    );
+                }
             }
         }
     }
@@ -681,7 +748,12 @@ impl<'a> Painter<'a> {
                         under: blend::over(below, cursor.color),
                     }),
                 };
-                for part in [Part::Underlines, Part::Glyphs, Part::Strikethroughs] {
+                for part in [
+                    Part::Underlines,
+                    Part::Glyphs,
+                    Part::Strikethroughs,
+                    Part::Primitives,
+                ] {
                     self.part(&ink, part);
                 }
             }

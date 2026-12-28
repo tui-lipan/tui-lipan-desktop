@@ -30,7 +30,7 @@ pub use renderer::{GpuContext, Outcome, Renderer, Skip, WindowTarget};
 pub use scene::{
     BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind,
     Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint,
-    Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface,
-    SurfaceId, SurfaceShadow,
+    Primitive, PrimitiveInk, Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba,
+    Row, Scene, Surface, SurfaceId, SurfaceShadow,
 };
 pub use window::PresentTiming;

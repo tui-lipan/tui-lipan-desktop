@@ -16,7 +16,9 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
   font, so they join across cells. `tui-lipan`'s `src/capture/png/boxdraw.rs` is prior art.
 - Nerd Font icons and emoji are scaled into their cells, never clipped. An icon may also use the blank
   cell after it, never a non-blank one; whoever calls `Fonts::shape` passes that blank cell.
-- Shape runs, then place each cluster on its cells. Ligatures are off unless the user enables them.
+- For grid text, shape runs and place each cluster on its cells. Ligatures are off unless the user enables them.
+- With `native-pane`, shape each pixel line as a unit and retain its cluster positions for pointer
+  dispatch. Suppress only the fallback glyphs identified by the framework.
 - The atlas is bounded, evicts by least recent use, and can be dropped and rebuilt at any frame.
 - Outlines are hinted vertically only, with skrifa's port of FreeType's light autohinter. swash's own
   hinting does not match Ghostty; never go through it for outlines.
@@ -26,8 +28,8 @@ The frame contract is [dev/design/presentation.md](../../dev/design/presentation
 
 ## Composition
 
-- Paint order within a surface: background, images below text, glyphs and decorations, images
-  above text, cursor.
+- Paint each surface in order from backgrounds through images below text, grid glyphs and
+  decorations, native drawing commands, images above text and finally the cursor.
 - Transparency is carried by `CellRef::is_transparent()`, separate from `Color::Reset`. On surfaces
   above surface `0`, transparent cells are skipped; painted `Color::Reset` cells resolve to
   `frame_bg` on any surface. Layered surfaces on translucent windows keep a separate mask for

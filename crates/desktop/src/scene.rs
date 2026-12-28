@@ -1,3 +1,6 @@
+#[cfg(feature = "native-pane")]
+mod native;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -43,6 +46,8 @@ struct RetainedFrame {
 /// when the frame says they changed.
 pub struct FrameScene {
     palette: Palette,
+    #[cfg(feature = "native-pane")]
+    hits: HashMap<RenderSurfaceId, Vec<native::LineHit>>,
     surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
     next_surface_id: u64,
     images: Images,
@@ -59,6 +64,8 @@ impl FrameScene {
     pub fn new(palette: Palette) -> Self {
         Self {
             palette,
+            #[cfg(feature = "native-pane")]
+            hits: HashMap::new(),
             surface_ids: HashMap::new(),
             next_surface_id: 1,
             images: Images::default(),
@@ -240,6 +247,8 @@ impl FrameScene {
                 allow_transparency,
                 prev,
             );
+            #[cfg(feature = "native-pane")]
+            self.update_primitives(fonts, host_surface.primitives, frame_bg, &mut surface);
             if host_surface.images_changed || surface.damage == RenderDamage::Full {
                 surface.images = self.images.convert(host_surface.images);
             } else {
@@ -252,6 +261,9 @@ impl FrameScene {
 
         self.surface_ids.retain(|id, _| live_ids.contains(id));
 
+        #[cfg(feature = "native-pane")]
+        self.hits
+            .retain(|id, _| surfaces.iter().any(|surface| surface.id == *id));
         let cursor = self.convert_cursor(frame, frame_bg);
         let scene = Scene {
             size,
@@ -402,17 +414,24 @@ impl FrameScene {
 
         // A full repaint changes what to read, but the row allocations are
         // still useful when the geometry is unchanged.
-        let (mut rows, mut links, images, damage) = match previous {
+        let (mut rows, mut links, images, primitives, damage) = match previous {
             Some((surface, links))
                 if surface.columns == columns
                     && surface.rows.len() == count
                     && links.len() == count =>
             {
-                (surface.rows, links, surface.images, host.damage)
+                (
+                    surface.rows,
+                    links,
+                    surface.images,
+                    surface.primitives,
+                    host.damage,
+                )
             }
             _ => (
                 vec![Row::default(); count],
                 vec![Vec::new(); count],
+                Vec::new(),
                 Vec::new(),
                 HostDamage::Full,
             ),
@@ -464,6 +483,7 @@ impl FrameScene {
             columns,
             rows,
             images,
+            primitives,
             damage,
         };
         (surface, links)
@@ -959,13 +979,87 @@ mod tests {
 
     use super::*;
 
-    fn test_fonts() -> Fonts {
+    pub(super) fn test_fonts() -> Fonts {
         Fonts::with_font_data(
             FontConfig::default(),
             ScaleFactor(1.0),
             [include_bytes!("../../text/tests/fonts/JetBrainsMono-Regular.ttf").to_vec()],
         )
         .expect("embedded test font")
+    }
+
+    #[cfg(feature = "native-pane")]
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn shaped_label_moves_hit_targets_and_restores_the_grid_on_removal() {
+        use tui_lipan::host::{
+            HostPointer, HostPointerKind, NativeAlign, NativeFont, NativePrimitive, NativeRect,
+            NativeSpan,
+        };
+        use tui_lipan_desktop_render::PrimitiveInk;
+        let mut fonts = test_fonts();
+        let PixelSize { width, height } = fonts.metrics().cell;
+        let mut hosted = HostedApp::new(
+            App::new(),
+            CounterApp,
+            (),
+            controlled_profile(20, 4, HostPixelSize { width, height }),
+            (),
+        )
+        .expect("host");
+        hosted.advance().expect("advance");
+        let size = PixelSize {
+            width: 20 * width,
+            height: 4 * height,
+        };
+        let mut scene = FrameScene::new(Palette::default());
+        let commands = [NativePrimitive::Text {
+            rect: NativeRect::new((10 * width) as f32, height as f32, 64.0, height as f32),
+            clip: NativeRect::new(0.0, 0.0, size.width as f32, size.height as f32),
+            replace: Some(NativeRect::new(0.0, 0.0, (2 * width) as f32, height as f32)),
+            text: "He".to_owned(),
+            backdrop: None,
+            font: NativeFont::Mono,
+            color: Color::White,
+            bold: false,
+            italic: false,
+            size: 12.0,
+            align: NativeAlign::Left,
+            spans: vec![NativeSpan {
+                start: 1,
+                color: Color::Rgb(1, 2, 3),
+                background: None,
+                bold: true,
+                italic: true,
+                font: NativeFont::Mono,
+            }],
+        }];
+        let mut frame = hosted.frame().expect("frame").expect("present");
+        frame.surfaces[0].primitives = &commands;
+        scene.update(&mut fonts, &frame, size);
+        let rendered = &scene.scene().expect("scene").surfaces[0];
+        let PrimitiveInk::Text { row, glyphs, .. } = &rendered.primitives[0].ink else {
+            panic!("text expected")
+        };
+        assert_eq!((*row, glyphs[0].placed.column), (1, 10));
+        assert_eq!(glyphs[0].placed.offset.x, 0);
+        assert_eq!(glyphs[1].color, Rgba([1, 2, 3, 255]));
+        assert_eq!(rendered.rows[0].glyphs[0].placed.column, 2);
+        let mut pointer = HostPointer::new(HostPointerKind::Moved, 10, 1);
+        pointer.sub_cell = Some((0, 2));
+        let HostEvent::Pointer(mapped) = scene.remap_pointer(HostEvent::Pointer(pointer)) else {
+            panic!("pointer expected")
+        };
+        assert_eq!((mapped.column, mapped.sub_cell), (0, Some((0, 2))));
+        frame.surfaces[0].primitives = &[];
+        scene.update(&mut fonts, &frame, size);
+        assert!(scene.hits.is_empty());
+        assert_eq!(
+            scene.scene().expect("scene").surfaces[0].rows[0].glyphs[0]
+                .placed
+                .column,
+            0
+        );
     }
 
     struct CounterApp;

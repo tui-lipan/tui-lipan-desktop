@@ -123,6 +123,27 @@ impl Library {
             }
         }
         let configured = families.len();
+        // fontdb's generic sans can name an uninstalled family, particularly on Linux.
+        // Prefer a known proportional UI font over fallback to an arbitrary first face.
+        let mut database = database;
+        if database
+            .query(&Query {
+                families: &[Family::SansSerif],
+                ..Query::default()
+            })
+            .is_none()
+            && let Some(sans) = [
+                "Segoe UI",
+                "Helvetica Neue",
+                "Noto Sans",
+                "DejaVu Sans",
+                "Liberation Sans",
+            ]
+            .iter()
+            .find_map(|name| installed(&database, name))
+        {
+            database.set_sans_serif_family(sans);
+        }
         Self {
             system: FontSystem::new_with_locale_and_db(locale, database),
             families,
@@ -354,19 +375,57 @@ impl Library {
             },
         };
         let id = self.system.db().query(&query)?;
+        self.by_id(id, style)
+    }
+
+    pub(crate) fn shape_line(
+        &mut self,
+        spans: &[crate::LineSpan<'_>],
+        size: f32,
+        height: f32,
+    ) -> cosmic_text::Buffer {
+        use cosmic_text::{Align, Attrs, Buffer, Metrics, Shaping, Wrap};
+        let mut buffer = Buffer::new_empty(Metrics::new(size, height));
+        buffer.set_wrap(Wrap::None);
+        let mono = self
+            .families
+            .first()
+            .map_or(Family::Monospace, |name| Family::Name(name));
+        let attrs = Attrs::new();
+        let runs = spans.iter().enumerate().map(|(i, s)| {
+            let attrs = Attrs::new()
+                .metadata(i)
+                .family(if s.monospace { mono } else { Family::SansSerif })
+                .weight(if s.style.is_bold() {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                })
+                .style(if s.style.is_italic() {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                });
+            (s.text, attrs)
+        });
+        buffer.set_rich_text(runs, &attrs, Shaping::Advanced, Some(Align::Left));
+        buffer.shape_until_scroll(&mut self.system, false);
+        buffer
+    }
+
+    pub(crate) fn by_id(&mut self, id: ID, style: FaceStyle) -> Option<FaceId> {
         if let Some(face) = self.loaded.get(&(id, style)) {
             return *face;
         }
-        let configured = self.families[..self.configured]
-            .iter()
-            .any(|name| name == family);
+        let family = self.family_of(id)?;
+        let configured = self.families[..self.configured].contains(&family);
         let variations: &[FontVariation] = if configured { &self.variations } else { &[] };
         let face = (self.faces.len() < MAX_FACES)
             .then(|| Face::load(&mut self.system, id, style, variations))
             .flatten()
             .and_then(|mut face| {
                 let index = u16::try_from(self.faces.len()).ok()?;
-                face.fallback = self.families.first().is_none_or(|first| first != family);
+                face.fallback = self.families.first().is_none_or(|first| first != &family);
                 self.faces.push(face);
                 self.size_fallback(usize::from(index));
                 Some(FaceId(index))

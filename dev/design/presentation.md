@@ -5,8 +5,9 @@ tui-lipan owns the logical frame. The desktop host reads it through the
 
 ## Decisions
 
-1. **Cells are canonical.** Layout, hit testing and widget painting stay in cells. Pixels are a
-   presentation of them.
+1. **Cells are canonical.** The framework can also supply native drawing commands and designate
+   which grid glyphs they replace. The host shapes text, draws the display list over the grid
+   and maps pointer positions through the measured clusters to the original input targets.
 2. **A frame is a back-to-front list of surfaces**, not one buffer with layers on top. `render()`
    paints everything into one buffer in painter's order, so cells under an overlay are lost; a pane
    that slides needs the cells it uncovers.

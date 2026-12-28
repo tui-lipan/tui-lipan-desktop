@@ -71,6 +71,49 @@ impl Rasterizer {
         self.mask(&outline, bold, target.metrics)
     }
 
+    /// Rasterize a shaped line glyph relative to its baseline. Rendering and hit testing
+    /// share exactly the horizontal scale chosen by the shaper.
+    pub(crate) fn draw_line(
+        &mut self,
+        face: &mut Face,
+        glyph: u16,
+        size: f32,
+        stretch: f32,
+        mut target: Target,
+    ) -> Option<GlyphImage> {
+        let glyph = u32::from(glyph);
+        target.metrics.baseline = 0;
+        if face.color
+            && let Some(source) = self.color_source(face, glyph, size)
+        {
+            let scale = size / (source.placement.height as f32).max(size);
+            let image_size = PixelSize {
+                width: (source.placement.width as f32 * scale * stretch)
+                    .round()
+                    .max(1.0) as u32,
+                height: (source.placement.height as f32 * scale).round().max(1.0) as u32,
+            };
+            return Some(GlyphImage {
+                format: GlyphFormat::Color,
+                size: image_size,
+                offset: PixelOffset {
+                    x: (source.placement.left as f32 * scale * stretch).round() as i32,
+                    y: -(source.placement.top as f32 * scale).round() as i32,
+                },
+                pixels: resample(&source, image_size),
+            });
+        }
+        let mut outline = face.outline(glyph, size, target.hinting)?;
+        if face.synthesis.italic {
+            outline.skew(ITALIC_SKEW);
+        }
+        if stretch < 1.0 {
+            outline.stretch(stretch);
+        }
+        let bold = face.synthesis.bold.then(|| (size / 24.0).max(0.5));
+        self.mask(&outline, bold, target.metrics)
+    }
+
     /// Whether the face can draw a glyph in color.
     pub(crate) fn has_color(&mut self, face: &Face, glyph: u32) -> bool {
         face.color && self.color_source(face, glyph, 0.0).is_some()

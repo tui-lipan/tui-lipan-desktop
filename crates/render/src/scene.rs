@@ -165,10 +165,41 @@ pub struct Surface {
     pub rows: Vec<Row>,
     /// Drawn over the cell backgrounds: those below text first, then each plane back to front.
     pub images: Vec<ImagePlacement>,
+    /// Ordered pixel commands above grid ink, below foreground images. Use full damage
+    /// when this display list changes.
+    pub primitives: Vec<Primitive>,
     /// What changed inside the rows. A changed origin, clip, opacity, backdrop, corner radius,
     /// shadow or stacking order, a new or removed surface, and any change of images, are noticed
     /// without it.
     pub damage: Damage,
+}
+
+/// A display-list entry clipped in surface-local pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Primitive {
+    pub clip: PixelRect,
+    pub ink: PrimitiveInk,
+}
+
+/// A rounded box or a shaped line positioned relative to the surface origin.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrimitiveInk {
+    Box {
+        origin: PixelPoint,
+        width: f32,
+        height: f32,
+        radius: f32,
+        /// Zero fills the box. Positive values draw an inside stroke.
+        stroke: f32,
+        color: Rgba,
+    },
+    /// Glyph offsets are relative to the indicated row and each glyph's first cell.
+    Text {
+        row: u16,
+        glyphs: Vec<Glyph>,
+        /// The background under a highlighted run, overriding the grid for coverage correction.
+        background: Option<Rgba>,
+    },
 }
 
 /// One row of a [`Surface`].

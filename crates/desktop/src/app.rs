@@ -1960,6 +1960,8 @@ impl WindowApp for DesktopApp {
                 return Ok(Schedule::Wait);
             };
             for event in host_events {
+                #[cfg(feature = "native-pane")]
+                let event = entry.scene.remap_pointer(event);
                 entry.hosted.dispatch(event);
             }
             let wait = entry.hosted.advance()?;

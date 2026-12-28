@@ -4,6 +4,14 @@ The window draws everything an application paints on the GPU, at the display's p
 cells, all five underline styles with their own colors, strikethrough, cursors, overlays with their
 opacity, and images.
 
+## Native application panes
+
+Enable the `native-pane` Cargo feature on `tui-lipan-desktop` to draw pixel-sized text and
+rounded shapes supplied by tui-lipan. Prose can use proportional fonts, including mixed
+bold, italic and monospace runs. Selection highlights, inline code backgrounds and
+pointer input follow the visible text. Other content
+keeps its grid alignment.
+
 ## Surfaces
 
 Eligible overlays (command palettes, opaque modals including those with `dim_by` or `transform_bg`

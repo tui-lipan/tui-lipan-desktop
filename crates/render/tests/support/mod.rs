@@ -167,6 +167,7 @@ pub(crate) fn add(scene: &mut Scene, id: u64, at: (f32, f32), columns: u16, line
         chrome_box: None,
         columns,
         rows: lines.into_iter().map(|line| line.0).collect(),
+        primitives: Vec::new(),
         images: Vec::new(),
         damage: Damage::Full,
     });

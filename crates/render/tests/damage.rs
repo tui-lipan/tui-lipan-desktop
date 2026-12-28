@@ -224,3 +224,64 @@ fn partial_redraws_equal_full_ones() {
     let idle = partial.render(&scene, &mut fonts, || {}).expect("idle");
     assert_eq!(idle, Outcome::Unchanged);
 }
+
+#[test]
+fn clipped_rounded_outline_survives_translation_and_is_erased_on_removal() {
+    use tui_lipan_desktop_render::{PixelPoint, Primitive, PrimitiveInk};
+    let mut fonts = fonts(1.0);
+    let mut gpu = renderer();
+    let mut scene = scene(&fonts, 8, 3, rgb(0));
+    add(&mut scene, 1, (4.0, 3.0), 8, vec![Line::default()]);
+    let empty = draw(&mut gpu, &mut fonts, &scene);
+    scene.surfaces[0].primitives.push(Primitive {
+        clip: rect(0, 0, 20, 20),
+        ink: PrimitiveInk::Box {
+            origin: PixelPoint::default(),
+            width: 30.0,
+            height: 20.0,
+            radius: 8.0,
+            stroke: 2.0,
+            color: rgb(0x00ff_ffff),
+        },
+    });
+    let pixels = draw(&mut gpu, &mut fonts, &scene);
+    let red = |x: u32, y: u32| pixels.rgba[((y * pixels.size.width + x) * 4) as usize];
+    assert_eq!(red(4, 3), 0);
+    assert_eq!(red(15, 3), 255);
+    assert_eq!(red(15, 6), 0);
+    assert_eq!(red(24, 3), 0);
+    assert!((1..255).contains(&red(9, 3)));
+    scene.surfaces[0].damage = Damage::None;
+    scene.surfaces[0].origin.x = 23.0;
+    let moved = draw(&mut gpu, &mut fonts, &scene);
+    assert_ne!(pixels, moved);
+    assert_eq!(moved, draw_full(&mut gpu, &mut fonts, &scene));
+    scene.surfaces[0].damage = Damage::Full;
+    scene.surfaces[0].primitives.clear();
+    assert_eq!(empty, draw(&mut gpu, &mut fonts, &scene));
+}
+
+#[test]
+fn shaped_glyph_uses_its_own_background_for_coverage_correction() {
+    use tui_lipan_desktop_render::{Primitive, PrimitiveInk};
+    let mut fonts = fonts(1.0);
+    let mut gpu = renderer();
+    let mut scene = scene(&fonts, 6, 3, rgb(0));
+    let label =
+        Line::default()
+            .background(2..5, rgb(0x00ff_ffff))
+            .regular(&mut fonts, 2, "Hi", rgb(0));
+    add(&mut scene, 1, (0.0, 0.0), 6, vec![Line::default(), label]);
+    let reference = draw(&mut gpu, &mut fonts, &scene);
+    let glyphs = std::mem::take(&mut scene.surfaces[0].rows[1].glyphs);
+    scene.surfaces[0].primitives.push(Primitive {
+        clip: rect(0, 0, scene.size.width, scene.size.height),
+        ink: PrimitiveInk::Text {
+            row: 1,
+            glyphs,
+            background: None,
+        },
+    });
+    let pixels = draw(&mut gpu, &mut fonts, &scene);
+    assert_eq!(pixels, reference);
+}

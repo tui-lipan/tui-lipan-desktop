@@ -19,6 +19,7 @@ const DOTTED: u32 = 3u;
 const DASHED: u32 = 4u;
 const CURLY: u32 = 5u;
 const SHADOW: u32 = 6u;
+const ROUNDED: u32 = 7u;
 
 const TAU: f32 = 6.283185307;
 const SQRT_2: f32 = 1.414213562;
@@ -184,6 +185,17 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
             let at = vec2<f32>(pixel - in.anchor) + 0.5;
             let line = curl(at, f32(in.info.y), f32(in.info.z));
             coverage = corrected(line, in.color.rgb, in.under.rgb);
+        }
+        case ROUNDED: {
+            let origin = bitcast<vec2<f32>>(in.anchor);
+            let half_size = bitcast<vec2<f32>>(in.info.yz) * 0.5;
+            let radius = min(min(half_size.x, half_size.y), f32(in.info.w & 0xffffu) / 16.0);
+            let stroke = f32(in.info.w >> 16u) / 16.0;
+            let dist = rounded_box_sdf(in.position.xy - origin - half_size, half_size, radius);
+            coverage = clamp(0.5 - dist, 0.0, 1.0);
+            if stroke > 0.0 {
+                coverage -= clamp(0.5 - dist - stroke, 0.0, 1.0);
+            }
         }
         case SHADOW: {
             let origin = vec2<f32>(in.anchor);

@@ -325,3 +325,34 @@ fn spacing_scales_and_resizing_replaces_glyph_keys() {
     assert!(fonts.metrics().cell.width > original.cell.width);
     assert!(fonts.rasterize(glyph).is_none());
 }
+
+#[test]
+fn pixel_line_preserves_clusters_and_sizes_each_run_before_fitting() {
+    use tui_lipan_desktop_text::LineSpan;
+    let mut fonts = fonts(config(), 1.0);
+    let spans = [
+        LineSpan {
+            text: "M",
+            style: FaceStyle::Regular,
+            monospace: true,
+        },
+        LineSpan {
+            text: "éM",
+            style: FaceStyle::Bold,
+            monospace: true,
+        },
+    ];
+    let line = fonts.shape_line(&spans, 24.0, 128.0, 32.0);
+    assert_eq!(line.glyphs.len(), 3);
+    assert_eq!(line.glyphs[1].cluster, 1..3);
+    assert_eq!(line.glyphs[2].span, 1);
+    assert_ne!(line.glyphs[0].key, line.glyphs[2].key);
+    let natural = fonts.rasterize(line.glyphs[0].key).unwrap();
+    let small = fonts.shape_line(&spans, 12.0, 128.0, 32.0);
+    assert!(fonts.rasterize(small.glyphs[0].key).unwrap().size.height < natural.size.height);
+    let fitted = fonts.shape_line(&spans, 24.0, 24.0, 32.0);
+    let narrow = fonts.rasterize(fitted.glyphs[0].key).unwrap();
+    assert!(narrow.size.width < natural.size.width);
+    assert_eq!(natural.size.height, narrow.size.height);
+    assert!((fitted.width - 24.0).abs() < 0.01);
+}

@@ -84,6 +84,7 @@ pub(crate) struct ShownSurface {
     /// Cached [`layout::covers_glyphs`] per row, computed only for rows above another surface.
     covers_glyphs: Vec<Option<bool>>,
     images: Vec<ShownImage>,
+    primitives: Area,
     /// Window-clipped drop-shadow bounds drawn behind this surface (empty when unshadowed).
     shadow_area: Area,
 }
@@ -327,6 +328,8 @@ impl Seen<'_> {
         let mut measure_local =
             |index: usize, row: &Row| layout::row_area_local(index, row, self.metrics, extent);
         let clip_local = |local: Area| local.translate(geometry.origin).intersect(bounds);
+        let primitives = primitive_area(surface, bounds);
+        region.add(primitives);
         let (rows, local_rows, covers_glyphs) = match old {
             Some(old)
                 if old.geometry.columns == geometry.columns
@@ -354,7 +357,7 @@ impl Seen<'_> {
                 old.rows
                     .into_iter()
                     .chain(gone_images)
-                    .chain(std::iter::once(old.shadow_area))
+                    .chain([old.shadow_area, old.primitives])
                     .chain(rows.iter().copied())
                     .chain(shown_images)
                     .chain(std::iter::once(shadow_area))
@@ -386,6 +389,7 @@ impl Seen<'_> {
             local_rows,
             covers_glyphs,
             images,
+            primitives,
             shadow_area,
         }
     }
@@ -452,6 +456,11 @@ impl Seen<'_> {
         let origin = old.geometry.origin;
         let bounds = self.window.intersect(old.geometry.clip);
         self.update_images(region, &mut old.images, &surface.images, origin, bounds);
+        if surface.damage == Damage::Full {
+            region.add(old.primitives);
+            old.primitives = primitive_area(surface, bounds);
+            region.add(old.primitives);
+        }
         let ShownSurface {
             rows,
             local_rows,
@@ -495,8 +504,17 @@ impl ShownSurface {
         self.rows
             .into_iter()
             .chain(images)
-            .chain(std::iter::once(self.shadow_area))
+            .chain([self.shadow_area, self.primitives])
     }
+}
+
+fn primitive_area(surface: &Surface, bounds: Area) -> Area {
+    let origin = layout::origin(surface);
+    surface
+        .primitives
+        .iter()
+        .map(|command| layout::shifted(command.clip, origin).intersect(bounds))
+        .fold(Area::default(), Area::union)
 }
 
 fn same_stacking(old: &[ShownSurface], new: &[Surface]) -> bool {
@@ -616,6 +634,7 @@ mod tests {
                 chrome_box: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
+                primitives: Vec::new(),
                 images: Vec::new(),
                 damage: Damage::None,
             }],
@@ -706,6 +725,7 @@ mod tests {
                 chrome_box: None,
                 columns: 10,
                 rows: vec![row(0..10); 5],
+                primitives: Vec::new(),
                 images: Vec::new(),
                 damage: Damage::None,
             }],
