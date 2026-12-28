@@ -263,6 +263,27 @@ fn needs_layer(surface: &Surface) -> bool {
     opacity > 0.0 && (opacity < 1.0 || layout::corner_radius(surface) > 0.0)
 }
 
+/// Only coincident contours share coverage. Compare the full box in window
+/// pixels, since a border can arrive in bands clipped again by damage.
+#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::float_cmp,
+    reason = "nearby contours must keep independent antialiasing"
+)]
+fn matches_panel(ink: &Ink<'_>, metrics: &CellMetrics, edges: [f32; 4], radius: f32) -> bool {
+    if !ink.layered || radius <= 0.0 || radius != layout::corner_radius(ink.surface) {
+        return false;
+    }
+    let panel = layout::surface_box(ink.surface, metrics);
+    edges
+        == [
+            panel.left as f32,
+            panel.top as f32,
+            panel.right as f32,
+            panel.bottom as f32,
+        ]
+}
+
 fn new_pass(into: Into, clear: bool) -> Pass {
     Pass {
         into,
@@ -606,13 +627,17 @@ impl<'a> Painter<'a> {
                         PrimitiveInk::Box { stroke, .. } => (stroke, stroke > 0.0),
                         _ => (0.0, true),
                     };
+                    let x = offset.x as f32 + origin.x;
+                    let y = offset.y as f32 + origin.y;
+                    let edges = [x, y, x + width, y + height];
                     let paint = Paint::Box {
-                        x: offset.x as f32 + origin.x,
-                        y: offset.y as f32 + origin.y,
+                        x,
+                        y,
                         width: *width,
                         height: *height,
                         radius: *radius,
                         stroke,
+                        panel_edge: matches_panel(ink, &self.scene.metrics, edges, *radius),
                     };
                     let color = if foreground {
                         blend::apply_text_backdrops(self.scene, ink.index, *color)

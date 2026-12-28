@@ -262,6 +262,51 @@ fn clipped_rounded_outline_survives_translation_and_is_erased_on_removal() {
 }
 
 #[test]
+fn matching_panel_clip_preserves_the_coverage_of_a_rounded_box() {
+    use tui_lipan_desktop_render::{PixelPoint, Primitive, PrimitiveInk};
+    let mut fonts = fonts(1.0);
+    let mut gpu = renderer();
+    let mut scene = scene(&fonts, 8, 3, rgb(0));
+    add(
+        &mut scene,
+        1,
+        (4.0, 3.0),
+        8,
+        vec![Line::default(), Line::default()],
+    );
+    let panel = &mut scene.surfaces[0];
+    panel.chrome_box = Some(rect(6, 8, 32, 24));
+    for stroke in [1.0, 0.0] {
+        scene.surfaces[0].primitives = vec![Primitive {
+            clip: rect(2, 5, 32, 24),
+            ink: PrimitiveInk::Box {
+                origin: PixelPoint { x: 2.0, y: 5.0 },
+                width: 32.0,
+                height: 24.0,
+                radius: 10.0,
+                stroke,
+                color: rgb(0x00ff_ffff),
+            },
+        }];
+        scene.surfaces[0].corner_radius = 0.0;
+        let direct = draw(&mut gpu, &mut fonts, &scene);
+        scene.surfaces[0].corner_radius = 10.0;
+        let layered = draw(&mut gpu, &mut fonts, &scene);
+        let delta = direct
+            .rgba
+            .iter()
+            .zip(&layered.rgba)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .expect("nonempty frame");
+        assert!(
+            delta <= 1,
+            "stroke {stroke}, maximum channel difference {delta}"
+        );
+    }
+}
+
+#[test]
 fn translucent_native_fills_replace_the_grid_even_in_a_layer() {
     use tui_lipan_desktop_render::{PixelPoint, Primitive, PrimitiveInk};
     let mut fonts = fonts(1.0);

@@ -82,6 +82,7 @@ pub(crate) enum Paint {
         height: f32,
         radius: f32,
         stroke: f32,
+        panel_edge: bool,
     },
     /// Soft analytical drop shadow behind a surface.
     Shadow {
@@ -133,6 +134,7 @@ impl Quad {
                 height,
                 radius,
                 stroke,
+                panel_edge,
             } => {
                 // Both lengths fit in one word in sixteenths of a pixel.
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -142,7 +144,7 @@ impl Quad {
                     y: i32::from_ne_bytes(y.to_ne_bytes()),
                 };
                 (
-                    7,
+                    if panel_edge { 8 } else { 7 },
                     anchor,
                     width.to_bits(),
                     height.to_bits(),

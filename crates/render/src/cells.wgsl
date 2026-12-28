@@ -20,6 +20,7 @@ const DASHED: u32 = 4u;
 const CURLY: u32 = 5u;
 const SHADOW: u32 = 6u;
 const ROUNDED: u32 = 7u;
+const PANEL_EDGE: u32 = 8u;
 
 const TAU: f32 = 6.283185307;
 const SQRT_2: f32 = 1.414213562;
@@ -164,9 +165,15 @@ fn box_coverage(in: Fragment) -> f32 {
     let radius = min(min(half_size.x, half_size.y), f32(in.info.w & 0xffffu) / 16.0);
     let stroke = f32(in.info.w >> 16u) / 16.0;
     let dist = rounded_box_sdf(in.position.xy - origin - half_size, half_size, radius);
-    var coverage = clamp(0.5 - dist, 0.0, 1.0);
+    let outer = clamp(0.5 - dist, 0.0, 1.0);
+    var coverage = outer;
     if stroke > 0.0 {
         coverage -= clamp(0.5 - dist - stroke, 0.0, 1.0);
+    }
+    // The layer mask applies the outer coverage at composite time. Store
+    // only the fraction inside that contour, also for subpixel strokes.
+    if in.info.x == PANEL_EDGE && outer > 0.0 {
+        return coverage / outer;
     }
     return coverage;
 }
@@ -199,7 +206,7 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
             let line = curl(at, f32(in.info.y), f32(in.info.z));
             coverage = corrected(line, in.color.rgb, in.under.rgb);
         }
-        case ROUNDED: {
+        case ROUNDED, PANEL_EDGE: {
             coverage = box_coverage(in);
         }
         case SHADOW: {
@@ -217,7 +224,7 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
 
 // Use geometric coverage for background fills, without text contrast correction.
 fn fill_coverage(in: Fragment) -> f32 {
-    if in.info.x == ROUNDED {
+    if in.info.x == ROUNDED || in.info.x == PANEL_EDGE {
         return box_coverage(in);
     }
     let pixel = vec2<i32>(floor(in.position.xy));
