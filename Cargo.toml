@@ -47,7 +47,7 @@ accesskit_consumer = "0.39.2"
 accesskit_winit = "0.34.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-zbus = { version = "6.6.0", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6.9.0", default-features = false, features = ["default-rt", "proxy"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
