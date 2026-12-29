@@ -7,6 +7,7 @@ mod clipboard;
 mod color_scheme;
 mod dnd;
 mod drag_drop;
+mod geometry;
 mod host;
 mod icon;
 mod input;
@@ -28,9 +29,10 @@ pub use clipboard::{
     MAX_CLIPBOARD_IMAGE_RGBA_BYTES, MAX_CLIPBOARD_PNG_BYTES,
 };
 pub use dnd::DndInput;
+pub use geometry::GeometryFile;
 pub use host::{
     DrawStatus, Schedule, SurfaceTarget, Update, Viewport, Waker, WindowApp, WindowError,
-    WindowOptions, run,
+    WindowOptions, run, run_with_geometry,
 };
 pub use icon::{WindowIcon, WindowIconError};
 #[cfg(feature = "key-fixtures")]

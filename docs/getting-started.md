@@ -20,6 +20,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+To remember the launch window's size and position, pass a file in an existing private state
+directory to `DesktopOptions::with_window_geometry_file(path)`. The first launch uses the
+configured size. Closing a maximized or fullscreen window saves its last normal bounds.
+On Wayland the compositor chooses the position and may override the size.
+
 Use `DesktopOptions::with_window_padding(horizontal, vertical)` (or `window_padding`) to add
 logical-pixel padding around the cell grid, filled with the frame background; initial cell-sized
 windows (`with_cells`) expand to include the padding. Use `with_background_opacity` to make the

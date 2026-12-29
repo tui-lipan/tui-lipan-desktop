@@ -16,20 +16,19 @@ accesskit.workspace = true
 accesskit_winit.workspace = true
 arboard.workspace = true
 png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tui-lipan.workspace = true
 winit.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
 
-serde = { workspace = true, optional = true }
-
 [features]
 # Key reports that serialize, to record and replay what a platform reports for keys.
-key-fixtures = ["dep:serde", "winit/serde"]
+key-fixtures = ["winit/serde"]
 
 [dev-dependencies]
 accesskit_consumer.workspace = true
-serde_json.workspace = true
 tui-lipan = { workspace = true, features = ["diff-view"] }
 # The key recorder shows a plain frame, which a Wayland compositor needs to map and focus it.
 softbuffer = { version = "0.4.6", default-features = false, features = ["wayland", "x11"] }
