@@ -387,6 +387,15 @@ fn run_in_terminal(
     Ok(())
 }
 
+// The single-example and batch runners build as separate Cargo projects.
+const DESKTOP_FEATURES: &[&str] = if cfg!(feature = "native-pane") {
+    &["native-pane"]
+} else if cfg!(feature = "native-render") {
+    &["native-render"]
+} else {
+    &[]
+};
+
 fn generate_runner_crate(
     runner_dir: &Path,
     workspace_root: &Path,
@@ -453,7 +462,7 @@ path = {example_path:?}\n\
 {feature_defs}\n\
 [dependencies]\n\
 tui-lipan-real = {{ package = \"tui-lipan\", path = {tui_lipan:?}, default-features = false, features = [{features_toml}] }}\n\
-tui-lipan-desktop = {{ path = {desktop_crate:?} }}\n\
+tui-lipan-desktop = {{ path = {desktop_crate:?}, features = {DESKTOP_FEATURES:?} }}\n\
 {extra_deps}\n\
 [patch.crates-io]\n\
 tui-lipan = {{ path = {tui_lipan:?} }}\n",
@@ -653,7 +662,7 @@ path = \"src/lib.rs\"\n\
 {feature_defs}\n\
 [dependencies]\n\
 tui-lipan-real = {{ package = \"tui-lipan\", path = {tui_lipan:?}, default-features = false, features = [{features_toml}] }}\n\
-tui-lipan-desktop = {{ path = {desktop_crate:?} }}\n\
+tui-lipan-desktop = {{ path = {desktop_crate:?}, features = {DESKTOP_FEATURES:?} }}\n\
 {extra_deps}\n\
 [patch.crates-io]\n\
 tui-lipan = {{ path = {tui_lipan:?} }}\n",

@@ -1,6 +1,6 @@
 # Architecture
 
-tui-lipan produces frames of cells and images and consumes host events. This repository is a host:
+tui-lipan produces frames of cells, images and optional pixel commands and consumes host events. This repository is a host:
 it supplies a window, events and pixels. It makes no UI decisions.
 
 ## Crates

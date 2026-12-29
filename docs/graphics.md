@@ -4,6 +4,24 @@ The window draws everything an application paints on the GPU, at the display's p
 cells, all five underline styles with their own colors, strikethrough, cursors, overlays with their
 opacity, and images.
 
+## Native application panes
+
+Enable the `native-render` Cargo feature on `tui-lipan-desktop` to draw eligible widgets with
+proportional text and pixel-sized shapes in standalone windows, child windows and PNG captures.
+Selection, inline code backgrounds and pointer input follow the shaped text. Other content keeps
+its grid alignment.
+
+`native-pane` includes `native-render` and adds support for embedded application panes. Both paths
+use the same widget drawing commands. To keep the host application's own widgets on the grid,
+use `DesktopOptions::default().with_native_rendering(false)` or set
+`OffscreenOptions::native_rendering` to `false`. Embedded panes keep their own rendering.
+
+Standard frame borders follow the panel corners. A header or footer interrupts its own edge,
+and integrated scrollbars run along the stroke. When a label crosses an overlay edge, text and
+lines behind it fade. A thin outline in the panel color protects letters over low-contrast
+backgrounds and images. It stays for the rest of the overlay to avoid flicker during scrolling.
+The application controls the label and border colors.
+
 ## Surfaces
 
 Eligible overlays (command palettes, opaque modals including those with `dim_by` or `transform_bg`
@@ -32,7 +50,7 @@ single-surface frame.
 makes the window's default background translucent for the compositor while keeping text strokes
 opaque and linear-corrected, and keeping distinct cell backgrounds, cards, modals, and selections
 opaque. `DesktopOptions::translucent_cells` (`DesktopOptions::with_translucent_cells`) chooses
-which cell backgrounds it reaches:
+which cell backgrounds and native fills it reaches.
 
 | `TranslucentCells` | Translucent cell backgrounds |
 | --- | --- |

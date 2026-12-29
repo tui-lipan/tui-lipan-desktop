@@ -12,6 +12,7 @@ fi
 step scripts/fmt --check
 step cargo clippy --locked --workspace --all-targets -- -D warnings
 step cargo test --locked --workspace
+step cargo test --locked -p tui-lipan-desktop --features native-render --lib
 step git diff --check
 step git diff --cached --check
 step scripts/sync-tui-lipan-skills --check

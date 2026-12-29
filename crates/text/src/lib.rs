@@ -23,7 +23,7 @@ mod unicode;
 pub use atlas::{Atlas, AtlasError, AtlasLimits, AtlasSlot};
 pub use config::{FontConfig, FontError, FontFeature, FontVariation, Hinting, IconSpan, Ligatures};
 pub use discovery::{SystemFontSnapshot, SystemFonts};
-pub use fonts::Fonts;
+pub use fonts::{Fonts, LineGlyph, LineSpan, ShapedLine};
 pub use geometry::{CellMetrics, LogicalPx, PixelOffset, PixelRect, PixelSize, ScaleFactor};
 pub use glyph::{FaceStyle, GlyphFormat, GlyphImage, GlyphKey, PlacedGlyph, ShapeCell};
 pub use sprite::{rasterize_sprite, sprite_supported};

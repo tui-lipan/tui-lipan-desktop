@@ -347,9 +347,9 @@ struct Pipelines {
     composite: wgpu::RenderPipeline,
     composite_punch: wgpu::RenderPipeline,
     composite_add: wgpu::RenderPipeline,
-    replace_glyph_target: wgpu::RenderPipeline,
-    replace_glyph_layer: wgpu::RenderPipeline,
-    glyph_coverage: wgpu::RenderPipeline,
+    replace_fill_target: wgpu::RenderPipeline,
+    replace_fill_layer: wgpu::RenderPipeline,
+    fill_mask: wgpu::RenderPipeline,
     image_target: wgpu::RenderPipeline,
     image_layer: wgpu::RenderPipeline,
 }
@@ -371,13 +371,12 @@ pub(crate) enum Draw {
     Replace,
     /// Layer background quads that also draw into the replacement mask.
     LayerBackground,
-    /// Fill glyphs that replace the target by coverage with color in this alpha, the window
-    /// background's: the glyph's color where it covers, what was there where it does not.
-    ReplaceGlyph(u8),
-    /// [`Draw::ReplaceGlyph`] inside a layer; also marks the replacement mask.
-    ReplaceGlyphLayer(u8),
-    /// Marks the replacement mask with a glyph's coverage.
-    GlyphCoverage,
+    /// Replace covered pixels with a background glyph or box at the window's alpha.
+    ReplaceFill(u8),
+    /// [`Draw::ReplaceFill`] inside a layer; also marks the replacement mask.
+    ReplaceFillLayer(u8),
+    /// Marks the replacement mask with a fill's coverage.
+    FillCoverage,
     Composite,
     /// Attenuates target pixels before [`Draw::CompositeAdd`] on translucent windows.
     CompositePunch,
@@ -647,7 +646,7 @@ impl Gpu {
             let pipeline = match draw {
                 Draw::Cells | Draw::LayerBackground => cells,
                 Draw::Replace => &self.pipelines.replace_target,
-                Draw::ReplaceGlyph(alpha) | Draw::ReplaceGlyphLayer(alpha) => {
+                Draw::ReplaceFill(alpha) | Draw::ReplaceFillLayer(alpha) => {
                     commands.set_blend_constant(wgpu::Color {
                         r: 0.0,
                         g: 0.0,
@@ -655,11 +654,11 @@ impl Gpu {
                         a: f64::from(*alpha) / 255.0,
                     });
                     match pass.into {
-                        Into::Layer => &self.pipelines.replace_glyph_layer,
-                        _ => &self.pipelines.replace_glyph_target,
+                        Into::Layer => &self.pipelines.replace_fill_layer,
+                        _ => &self.pipelines.replace_fill_target,
                     }
                 }
-                Draw::GlyphCoverage => &self.pipelines.glyph_coverage,
+                Draw::FillCoverage => &self.pipelines.fill_mask,
                 Draw::Composite | Draw::CompositePunch | Draw::CompositeAdd => {
                     let Some(layer) = &buffers.layer else {
                         continue;
@@ -789,9 +788,9 @@ const COMPOSITE_PUNCH_BLEND: wgpu::BlendState = {
 };
 
 /// `out = src + dst * (1 - coverage)`, where the shader gives the premultiplied color times
-/// coverage and coverage as alpha. The alpha the glyph adds is the blend constant's, so what it
+/// coverage and coverage as alpha. The alpha the fill adds is the blend constant's, so what it
 /// covers takes that alpha instead of gaining it on top of what was there.
-const REPLACE_GLYPH_BLEND: wgpu::BlendState = wgpu::BlendState {
+const REPLACE_FILL_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
@@ -907,24 +906,19 @@ impl Pipelines {
                 TARGET_FORMAT,
                 COMPOSITE_ADD_BLEND,
             ),
-            replace_glyph_target: cell_pipeline(
+            replace_fill_target: cell_pipeline(
                 &cells_layout,
-                "replace_glyph",
+                "replace_fill",
                 TARGET_FORMAT,
-                REPLACE_GLYPH_BLEND,
+                REPLACE_FILL_BLEND,
             ),
-            replace_glyph_layer: cell_pipeline(
+            replace_fill_layer: cell_pipeline(
                 &cells_layout,
-                "replace_glyph",
+                "replace_fill",
                 LAYER_FORMAT,
-                REPLACE_GLYPH_BLEND,
+                REPLACE_FILL_BLEND,
             ),
-            glyph_coverage: cell_pipeline(
-                &cells_layout,
-                "mark_glyph_coverage",
-                COVERAGE_FORMAT,
-                MAX_BLEND,
-            ),
+            fill_mask: cell_pipeline(&cells_layout, "mark_fill_mask", COVERAGE_FORMAT, MAX_BLEND),
             image_target: image_pipeline(TARGET_FORMAT),
             image_layer: image_pipeline(LAYER_FORMAT),
             frame_layout,

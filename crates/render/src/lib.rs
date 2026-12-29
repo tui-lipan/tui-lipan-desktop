@@ -10,6 +10,7 @@ mod error;
 mod glass;
 mod glyphs;
 mod gpu;
+mod labels;
 mod layout;
 mod paint;
 mod pixels;
@@ -25,12 +26,13 @@ extern crate self as tui_lipan_desktop_render;
 
 pub use error::RenderError;
 pub use gpu::{AdapterChoice, AdapterInfo, Warmup, WarmupStatus};
+pub use labels::LabelProtection;
 pub use pixels::Pixels;
 pub use renderer::{GpuContext, Outcome, Renderer, Skip, WindowTarget};
 pub use scene::{
     BackdropTransform, BackgroundRun, Cursor, CursorShape, Damage, Decoration, DecorationKind,
-    Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, PixelPoint,
-    Recolor, RecolorArea, RecolorId, RecolorSource, RecolorTable, Rgba, Row, Scene, Surface,
-    SurfaceId, SurfaceShadow,
+    Glyph, Image, ImageId, ImagePixels, ImagePlacement, ImagePlane, ImageSource, Label, Outline,
+    PixelPoint, Primitive, PrimitiveInk, Recolor, RecolorArea, RecolorId, RecolorSource,
+    RecolorTable, Rgba, Row, Scene, Surface, SurfaceId, SurfaceShadow,
 };
 pub use window::PresentTiming;

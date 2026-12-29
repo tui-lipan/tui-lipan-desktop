@@ -281,6 +281,7 @@ mod tests {
     fn key(glyph: u32) -> GlyphKey {
         GlyphKey {
             epoch: 0,
+            halo: None,
             source: GlyphSource::Font {
                 face: FaceId(0),
                 glyph,

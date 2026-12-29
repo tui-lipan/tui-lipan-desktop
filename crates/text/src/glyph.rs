@@ -53,6 +53,8 @@ pub struct GlyphKey {
     /// The fonts and scale the key belongs to, unique in the process, so stale keys never hit.
     pub(crate) epoch: u64,
     pub(crate) source: GlyphSource,
+    /// Logical tenths of a pixel, included in atlas identity.
+    pub(crate) halo: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,6 +63,13 @@ pub(crate) enum GlyphSource {
         face: FaceId,
         glyph: u32,
         fit: Fit,
+    },
+    /// On a baseline in pixels, independent of the cell font size.
+    Line {
+        face: FaceId,
+        glyph: u16,
+        size: u32,
+        stretch: u32,
     },
     /// Drawn by us, over `width` cells.
     Sprite {
@@ -97,4 +106,71 @@ pub struct PlacedGlyph {
     pub column: u16,
     /// Added to the top-left corner of that cell, before [`GlyphImage::offset`].
     pub offset: PixelOffset,
+}
+
+impl GlyphKey {
+    /// A separately cached coverage mask, widened by 1 or 1.4 logical pixels.
+    #[must_use]
+    pub fn outline(self, detailed: bool) -> Self {
+        Self {
+            halo: Some(if detailed { 14 } else { 10 }),
+            ..self
+        }
+    }
+}
+
+impl GlyphImage {
+    /// Expand coverage with a circular kernel. Only computed on an atlas miss.
+    /// The extra texels belong to this glyph so adjacent atlas slots never bleed.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn dilate(self, radius: f64) -> Option<Self> {
+        let radius = radius.clamp(1.0, 6.0);
+        let pad = radius.ceil() as u32;
+        let size = PixelSize {
+            width: self.size.width.checked_add(pad * 2)?,
+            height: self.size.height.checked_add(pad * 2)?,
+        };
+        let offset = PixelOffset {
+            x: self.offset.x.saturating_sub_unsigned(pad),
+            y: self.offset.y.saturating_sub_unsigned(pad),
+        };
+        let stride = size.width as usize;
+        let mut pixels = vec![0u8; stride.checked_mul(size.height as usize)?];
+        let mut kernel = Vec::new();
+        for y in 0..=2 * pad {
+            for x in 0..=2 * pad {
+                let distance = f64::from(x.abs_diff(pad)).hypot(f64::from(y.abs_diff(pad)));
+                if distance < radius + 1.0 {
+                    kernel.push((
+                        y as usize * stride + x as usize,
+                        ((radius - distance) * 255.0).round() as i32,
+                    ));
+                }
+            }
+        }
+        let channels = if self.format == GlyphFormat::Color {
+            4
+        } else {
+            1
+        };
+        for (i, pixel) in self.pixels.chunks_exact(channels).enumerate() {
+            let alpha = pixel[channels - 1];
+            if alpha == 0 {
+                continue;
+            }
+            let width = self.size.width as usize;
+            let at = i / width * stride + i % width;
+            for &(shift, weight) in &kernel {
+                let coverage = (i32::from(alpha) + weight).clamp(0, 255) as u8;
+                let dst = &mut pixels[at + shift];
+                *dst = (*dst).max(coverage);
+            }
+        }
+        Some(Self {
+            format: GlyphFormat::Mask,
+            size,
+            offset,
+            pixels,
+        })
+    }
 }

@@ -75,6 +75,15 @@ pub(crate) enum Paint {
         height: u32,
         under: Rgba,
     },
+    Box {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+        stroke: f32,
+        panel_edge: bool,
+    },
     /// Soft analytical drop shadow behind a surface.
     Shadow {
         bounds: Area,
@@ -118,6 +127,31 @@ impl Quad {
                 height,
                 under,
             } => (5, start, thickness, height, 0, under),
+            Paint::Box {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                stroke,
+                panel_edge,
+            } => {
+                // Both lengths fit in one word in sixteenths of a pixel.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let fixed = |value: f32| u32::from((value * 16.0).round() as u16);
+                let anchor = PixelOffset {
+                    x: i32::from_ne_bytes(x.to_ne_bytes()),
+                    y: i32::from_ne_bytes(y.to_ne_bytes()),
+                };
+                (
+                    if panel_edge { 8 } else { 7 },
+                    anchor,
+                    width.to_bits(),
+                    height.to_bits(),
+                    fixed(radius) | (fixed(stroke) << 16),
+                    opaque,
+                )
+            }
             Paint::Shadow {
                 bounds,
                 corner_radius,

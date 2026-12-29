@@ -41,6 +41,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --no-fail-fast
         if: ${{ !cancelled() }}
+      - run: cargo test --locked -p tui-lipan-desktop --features native-render --lib
 
   repo:
     name: repository rules

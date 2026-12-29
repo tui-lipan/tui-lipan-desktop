@@ -19,6 +19,8 @@ const DOTTED: u32 = 3u;
 const DASHED: u32 = 4u;
 const CURLY: u32 = 5u;
 const SHADOW: u32 = 6u;
+const ROUNDED: u32 = 7u;
+const PANEL_EDGE: u32 = 8u;
 
 const TAU: f32 = 6.283185307;
 const SQRT_2: f32 = 1.414213562;
@@ -157,13 +159,32 @@ fn rounded_box_shadow(
     return clamp(value / (sigma * SQRT_2PI), 0.0, 1.0);
 }
 
+fn box_coverage(in: Fragment) -> f32 {
+    let origin = bitcast<vec2<f32>>(in.anchor);
+    let half_size = bitcast<vec2<f32>>(in.info.yz) * 0.5;
+    let radius = min(min(half_size.x, half_size.y), f32(in.info.w & 0xffffu) / 16.0);
+    let stroke = f32(in.info.w >> 16u) / 16.0;
+    let dist = rounded_box_sdf(in.position.xy - origin - half_size, half_size, radius);
+    let outer = clamp(0.5 - dist, 0.0, 1.0);
+    var coverage = outer;
+    if stroke > 0.0 {
+        coverage -= clamp(0.5 - dist - stroke, 0.0, 1.0);
+    }
+    // The layer mask applies the outer coverage at composite time. Store
+    // only the fraction inside that contour, also for subpixel strokes.
+    if in.info.x == PANEL_EDGE && outer > 0.0 {
+        return coverage / outer;
+    }
+    return coverage;
+}
+
 @fragment
 fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     let pixel = vec2<i32>(floor(in.position.xy));
     let kind = in.info.x;
     if kind == COLOR {
         let texel = textureLoad(colors, pixel + in.anchor, i32(in.info.y), 0);
-        return vec4(texel.rgb * texel.a, texel.a);
+        return vec4(texel.rgb * texel.a, texel.a) * in.color.a;
     }
     var coverage = 1.0;
     let along = pixel.x - in.anchor.x;
@@ -185,6 +206,9 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
             let line = curl(at, f32(in.info.y), f32(in.info.z));
             coverage = corrected(line, in.color.rgb, in.under.rgb);
         }
+        case ROUNDED, PANEL_EDGE: {
+            coverage = box_coverage(in);
+        }
         case SHADOW: {
             let origin = vec2<f32>(in.anchor);
             let size = vec2<f32>(f32(in.info.y & 0xffffu), f32(in.info.y >> 16u));
@@ -198,19 +222,24 @@ fn fragment(in: Fragment) -> @location(0) vec4<f32> {
     return vec4(in.color.rgb * alpha, alpha);
 }
 
-// A fill glyph that is painted background on a translucent window. Its coverage is not corrected:
-// it interpolates between two backgrounds, and REPLACE_GLYPH_BLEND in gpu.rs adds the alpha.
-@fragment
-fn replace_glyph(in: Fragment) -> @location(0) vec4<f32> {
+// Use geometric coverage for background fills, without text contrast correction.
+fn fill_coverage(in: Fragment) -> f32 {
+    if in.info.x == ROUNDED || in.info.x == PANEL_EDGE {
+        return box_coverage(in);
+    }
     let pixel = vec2<i32>(floor(in.position.xy));
-    let coverage = textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+    return textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+}
+
+@fragment
+fn replace_fill(in: Fragment) -> @location(0) vec4<f32> {
+    let coverage = fill_coverage(in);
     return vec4(in.color.rgb * in.color.a * coverage, coverage);
 }
 
 @fragment
-fn mark_glyph_coverage(in: Fragment) -> @location(0) f32 {
-    let pixel = vec2<i32>(floor(in.position.xy));
-    return textureLoad(masks, pixel + in.anchor, i32(in.info.y), 0).r;
+fn mark_fill_mask(in: Fragment) -> @location(0) f32 {
+    return fill_coverage(in);
 }
 
 // A finished surface, drawn with its opacity and optional rounded-rectangle clip.

@@ -20,6 +20,8 @@ use crate::library::{Choice, Library, Paint, Role};
 use crate::raster::{Rasterizer, Target};
 use crate::sprite::{rasterize_sprite, sprite_supported};
 use crate::unicode;
+mod line;
+pub use line::{LineGlyph, LineSpan, ShapedLine};
 
 /// Cells remembered per style and width.
 const CELL_CACHE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
@@ -197,6 +199,7 @@ impl Fonts {
         while let Some(cell) = cells.get(start) {
             let place = |part: &Part| PlacedGlyph {
                 key: GlyphKey {
+                    halo: None,
                     epoch,
                     source: part.source,
                 },
@@ -266,14 +269,34 @@ impl Fonts {
         if key.epoch != self.epoch {
             return None;
         }
-        match key.source {
+        let image = match key.source {
             GlyphSource::Font { face, glyph, fit } => {
                 let face = self.library.face_mut(face)?;
                 self.rasterizer.draw(face, glyph, fit, self.target)
             }
+            GlyphSource::Line {
+                face,
+                glyph,
+                size,
+                stretch,
+            } => {
+                let face = self.library.face_mut(face)?;
+                self.rasterizer.draw_line(
+                    face,
+                    glyph,
+                    f32::from_bits(size),
+                    f32::from_bits(stretch),
+                    self.target,
+                )
+            }
             GlyphSource::Sprite { symbol, width } => {
                 rasterize_sprite(symbol, width, &self.target.metrics)
             }
+        }?;
+        match key.halo {
+            None => Some(image),
+            Some(width) => image
+                .dilate(f64::from(width) * self.target.ppem / f64::from(self.config.size.0) / 10.0),
         }
     }
 

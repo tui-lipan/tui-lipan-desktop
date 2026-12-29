@@ -165,10 +165,70 @@ pub struct Surface {
     pub rows: Vec<Row>,
     /// Drawn over the cell backgrounds: those below text first, then each plane back to front.
     pub images: Vec<ImagePlacement>,
+    /// Ordered pixel commands above grid ink, below foreground images. Use full damage
+    /// when this display list changes.
+    pub primitives: Vec<Primitive>,
     /// What changed inside the rows. A changed origin, clip, opacity, backdrop, corner radius,
     /// shadow or stacking order, a new or removed surface, and any change of images, are noticed
     /// without it.
     pub damage: Damage,
+}
+
+/// A display-list entry clipped in surface-local pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Primitive {
+    pub clip: PixelRect,
+    pub ink: PrimitiveInk,
+}
+
+/// Strength of the exposed edge's glyph mask. Can only increase while the label is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Outline {
+    #[default]
+    None,
+    Normal,
+    Detailed,
+}
+
+/// An embedded line straddling a panel edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Label {
+    pub row: u16,
+    pub content: Row,
+    pub background: Rgba,
+    pub footer: bool,
+    pub overlay: bool,
+    pub outline: Outline,
+}
+
+/// A drawing operation positioned relative to the surface origin.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrimitiveInk {
+    Label(Label),
+    /// A rounded mark allowed to extend past the panel contour.
+    Accent {
+        origin: PixelPoint,
+        width: f32,
+        height: f32,
+        radius: f32,
+        color: Rgba,
+    },
+    Box {
+        origin: PixelPoint,
+        width: f32,
+        height: f32,
+        radius: f32,
+        /// Zero fills the box. Positive values draw an inside stroke.
+        stroke: f32,
+        color: Rgba,
+    },
+    /// Glyph offsets are relative to the indicated row and each glyph's first cell.
+    Text {
+        row: u16,
+        glyphs: Vec<Glyph>,
+        /// The background under a highlighted run, overriding the grid for coverage correction.
+        background: Option<Rgba>,
+    },
 }
 
 /// One row of a [`Surface`].

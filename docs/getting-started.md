@@ -32,6 +32,8 @@ Use `render_offscreen` / `render_offscreen_with_props` to render a component's f
 bytes without opening a window. `OffscreenOptions` takes the same `background_opacity` and
 `translucent_cells` as a window, and the PNG keeps the alpha.
 
+For proportional text and pixel-sized shapes, see [native rendering](graphics.md#native-application-panes).
+
 ## Run any tui-lipan example (gallery)
 
 The `gallery` launcher compiles and runs unmodified examples and reads their assets from a local
@@ -40,7 +42,7 @@ The `gallery` launcher compiles and runs unmodified examples and reads their ass
 
 ```sh
 cargo run -p tui-lipan-desktop --example gallery -- --list
-cargo run -p tui-lipan-desktop --example gallery -- todo
+cargo run -p tui-lipan-desktop --features native-render --example gallery -- todo
 cargo run -p tui-lipan-desktop --example gallery -- widget_gallery --theme dark --font-size 16
 ```
 

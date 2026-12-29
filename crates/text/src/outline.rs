@@ -69,6 +69,10 @@ impl Outline {
         self.map(|point| Point::new(point.x + point.y * skew, point.y));
     }
 
+    pub(crate) fn stretch(&mut self, factor: f32) {
+        self.map(|point| Point::new(point.x * factor, point.y));
+    }
+
     pub(crate) fn shift(&mut self, x: f32) {
         self.map(|point| Point::new(point.x + x, point.y));
     }

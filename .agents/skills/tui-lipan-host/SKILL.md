@@ -93,6 +93,12 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
   into a retained `render::Scene` using per-surface `Damage::Rows` and retains OSC 8 hyperlink runs
   per row. It converts a surface's images only when `images_changed` (or the surface is new) and
   keeps each shown image's `ImageSource`. The old `TestBackend`/`CaptureScene` path is gone.
+- With `native-render`, set `HostProfile::native_rendering` to request drawing commands for the
+  hosted app. Always consume `Surface::primitives` for embedded panes, even with that flag off.
+  Changed or removed commands trigger full damage for the affected surface. Remap pointers through
+  the shaped text before dispatch. Embedded labels reuse their source rows, so refresh the
+  lifted ink on row damage even when commands are unchanged. Resolve label protection after
+  assembling the surfaces and image placements.
 
 ## Images for a host
 
@@ -122,7 +128,7 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - `accesskit_unix` 0.24.1 depends on `atspi` 0.29 / `zbus` 5.19, which carry three `unmaintained`
   crate-consolidation advisories (`RUSTSEC-2026-0370` `zvariant`, `RUSTSEC-2026-0371` `zbus_names`,
   `RUSTSEC-2026-0372` `zvariant_derive`; merged into `zbus` 6, ignored in `deny.toml`).
-  `crates/window` stays on `zbus` 6.6 for notifications/portal color scheme; sharing `zbus` waits
+  `crates/window` stays on `zbus` 6.9 for notifications/portal color scheme; sharing `zbus` waits
   on upstream `atspi`/`accesskit_unix`.
 - cosmic-text 0.19 discovers fonts through fontdb, which parses them with the unmaintained
   ttf-parser (ignored in `deny.toml`).
