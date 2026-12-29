@@ -31,6 +31,17 @@ pub struct ShapedLine {
 }
 
 impl Fonts {
+    /// Measure the uncompressed advance without resolving glyph keys for rasterization.
+    pub fn measure_line(&mut self, spans: &[LineSpan<'_>], size: f32, height: f32) -> Option<f32> {
+        if !(1.0..=512.0).contains(&size) || !height.is_finite() || height <= 0.0 {
+            return None;
+        }
+        let buffer = self.library.shape_line(spans, size, height);
+        let mut lines = buffer.layout_runs();
+        let width = lines.next()?.line_w;
+        lines.next().is_none().then_some(width)
+    }
+
     /// Shape one line within a box of physical pixels. Position each face on a common baseline.
     pub fn shape_line(
         &mut self,

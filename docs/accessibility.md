@@ -18,6 +18,10 @@ connects.
 - **Charts**: `Chart`, `Sparkline`, `Heatmap` and diagrams are images described by a text summary.
 - **Terminal panes**: embedded `Terminal` panes expose their visible viewport rows, soft-wrap
   breaks, cursor position, and active viewport selection as read-only multi-line text.
+  With `native-pane`, a trusted local host can [request the pane's outline](https://docs.tui-lipan.dev/hosting.html#embedding-a-local-app)
+  and set `PaneFrameHandle::accessibility(true)`. The reader then gets the visible controls
+  instead of a second copy of the terminal text. Focus follows the active pane. Password fields
+  keep their role. Editor contents and control actions stay private.
 - **Live regions**: nodes marked polite or assertive announce text changes to assistive technology.
   `Spinner` defaults to a polite busy status region.
 - **Actions**: assistive technology requests (focus, activate/click, set text, replace selected
@@ -74,6 +78,10 @@ unchecked.
 | Read a chart summary, silent on updates | Yes, with Orca's object navigation |
 | Tell added from removed diff lines | Yes, with the arrow keys, Say All or flat review |
 | Hear the option an arrow key selects in a `Radio` | Yes |
+
+With a masked input focused inside a native pane, Orca 51.2 announced the label and
+“password text” once. The AT-SPI tree and Speech Dispatcher logs contained no password.
+This check used a private Wayland session with headless Sway 1.12 and audio disabled.
 
 ## Current limits
 

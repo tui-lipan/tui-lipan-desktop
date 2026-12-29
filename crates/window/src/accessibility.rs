@@ -713,7 +713,12 @@ fn map_role(semantic: &SemanticNode, parent_role: Option<SemanticRole>) -> Role 
         SemanticRole::Heading => Role::Heading,
         SemanticRole::Button => Role::Button,
         SemanticRole::TextBox => {
-            if semantic.text.as_ref().is_some_and(|t| t.masked) {
+            // Embedded controls retain sensitivity without exporting their editor text.
+            if semantic.text.as_ref().is_some_and(|t| t.masked)
+                || semantic.value.as_ref().is_some_and(|v| {
+                    v.sensitivity == tui_lipan::automation::ValueSensitivity::Masked
+                })
+            {
                 Role::PasswordInput
             } else {
                 Role::TextInput

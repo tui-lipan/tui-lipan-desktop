@@ -8,7 +8,8 @@
 use std::ops::Range;
 
 use tui_lipan::host::{
-    HostEvent, NativeAlign, NativeFont, NativePrimitive, NativeRect, NativeSpan,
+    HostEvent, NativeAlign, NativeCluster, NativeFont, NativeHitMap, NativeParagraph,
+    NativePrimitive, NativeRect, NativeSpan,
 };
 use tui_lipan::style::Color;
 use tui_lipan_desktop_render::{
@@ -170,6 +171,20 @@ fn surface_fill(rgb: [u8; 3], translucency: &mut Translucency) -> Rgba {
     Rgba(with_alpha(rgb, translucency.alpha(rgb)))
 }
 
+fn line_span(text: &str, span: NativeSpan) -> LineSpan<'_> {
+    let style = match (span.bold, span.italic) {
+        (true, true) => FaceStyle::BoldItalic,
+        (false, true) => FaceStyle::Italic,
+        (true, false) => FaceStyle::Bold,
+        (false, false) => FaceStyle::Regular,
+    };
+    LineSpan {
+        text,
+        style,
+        monospace: span.font == NativeFont::Mono,
+    }
+}
+
 fn runs<'a>(
     text: &'a str,
     base: NativeSpan,
@@ -189,17 +204,7 @@ fn runs<'a>(
             continue;
         };
         if !part.is_empty() {
-            let style = match (current.bold, current.italic) {
-                (true, true) => FaceStyle::BoldItalic,
-                (false, true) => FaceStyle::Italic,
-                (true, false) => FaceStyle::Bold,
-                (false, false) => FaceStyle::Regular,
-            };
-            runs.push(LineSpan {
-                text: part,
-                style,
-                monospace: current.font == NativeFont::Mono,
-            });
+            runs.push(line_span(part, current));
             let rgb = palette.resolve(
                 current.color,
                 palette.foreground,
@@ -449,36 +454,141 @@ fn chrome(
     }
 }
 
+struct Drawing {
+    output: Vec<Primitive>,
+    hits: Vec<LineHit>,
+}
+
+impl Drawing {
+    // Replace a complete range or keep every original command. In particular a
+    // missing font on the last line must not leave the first line drawn twice.
+    fn paragraph(
+        &mut self,
+        paragraph: &NativeParagraph,
+        fonts: &mut Fonts,
+        palette: &Palette,
+        background: [u8; 3],
+        translucency: &mut Translucency,
+    ) -> Option<()> {
+        let cell = fonts.metrics().cell;
+        let lines = paragraph.reflow_styled(|text, spans| {
+            let parts: Vec<_> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, span)| {
+                    let end = spans.get(i + 1).map_or(text.len(), |s| s.start as usize);
+                    line_span(&text[span.start as usize..end], *span)
+                })
+                .collect();
+            fonts
+                .measure_line(&parts, paragraph.size, cell.height as f32)
+                .unwrap_or_default()
+        })?;
+        let backdrop = paragraph
+            .backdrop
+            .map(|color| surface_fill(palette.resolve(color, background, false), translucency));
+        let mut shaped = Vec::with_capacity(lines.len());
+        for line in lines {
+            let (parts, colors) = runs(
+                line.text,
+                paragraph.style,
+                &line.spans,
+                palette,
+                translucency,
+                backdrop,
+            );
+            let glyphs = fonts
+                .shape_line(&parts, paragraph.size, line.rect.width, line.rect.height)
+                .glyphs;
+            if !glyphs.iter().any(|g| !g.advance.is_empty()) {
+                return None;
+            }
+            shaped.push((line, glyphs, colors));
+        }
+        if let Some(bg) = backdrop {
+            fill(
+                &mut self.output,
+                paragraph.rect.intersection(paragraph.clip),
+                bg,
+            );
+        }
+        let mut remaining = shaped.into_iter();
+        while let Some((line, glyphs, colors)) = remaining.next() {
+            let placement = LinePlacement {
+                cell,
+                area: line.clip,
+                rect: line.rect,
+                x: line.rect.x,
+            };
+            placement.draw(&mut self.output, &glyphs, &colors, backdrop);
+            let clusters = clusters(glyphs, 0.0);
+            // The rows vacated by a shorter paragraph still belong to its
+            // allocation. A drag through them should end at its logical end.
+            let bottom = line.rect.y + line.rect.height;
+            let spare = paragraph.rect.y + paragraph.rect.height - bottom;
+            if remaining.len() == 0
+                && spare > 0.0
+                && let Some(last) = clusters.iter().max_by_key(|c| c.bytes.end)
+            {
+                let area = NativeRect::new(line.rect.x, bottom, line.rect.width, spare)
+                    .intersection(paragraph.clip);
+                let x = if last.rtl {
+                    line.rect.x + last.advance.start
+                } else {
+                    (line.rect.x + last.advance.end).next_down()
+                };
+                if let Some(hit) = line.hit_test(x, line.rect.y, std::slice::from_ref(last)) {
+                    self.hits.push(LineHit::End { area, hit });
+                }
+            }
+            self.hits.push(LineHit::Paragraph {
+                map: line.hit_map(),
+                top: line.rect.y,
+                clusters,
+            });
+        }
+        Some(())
+    }
+}
+
 fn convert(
     fonts: &mut Fonts,
     palette: &Palette,
     background: [u8; 3],
     translucency: &mut Translucency,
-    commands: &[NativePrimitive],
+    (commands, paragraphs): (&[NativePrimitive], &[NativeParagraph]),
     rows: &mut [Row],
     glass: Option<(NativeRect, Color)>,
 ) -> (Vec<Primitive>, Vec<LineHit>) {
-    let mut output = Vec::with_capacity(commands.len());
-    let mut hits = Vec::new();
+    let mut drawing = Drawing {
+        output: Vec::with_capacity(commands.len()),
+        hits: Vec::new(),
+    };
     let cell = fonts.metrics().cell;
-
-    for command in commands {
+    let mut pending = paragraphs.iter().peekable();
+    let mut skip_to = 0;
+    for (index, command) in commands.iter().enumerate() {
+        if index < skip_to {
+            continue;
+        }
+        if let Some(paragraph) = pending.next_if(|p| p.primitives.start == index)
+            && drawing
+                .paragraph(paragraph, fonts, palette, background, translucency)
+                .is_some()
+        {
+            skip_to = paragraph.primitives.end;
+            continue;
+        }
+        let Drawing { output, hits } = &mut drawing;
         match command {
             NativePrimitive::Contour { .. }
             | NativePrimitive::Mask { .. }
             | NativePrimitive::Label { .. }
             | NativePrimitive::Accent { .. } => {
-                chrome(command, palette, background, cell, rows, &mut output);
+                chrome(command, palette, background, cell, rows, output);
             }
             NativePrimitive::Box { .. } => {
-                push_box(
-                    &mut output,
-                    palette,
-                    background,
-                    translucency,
-                    command,
-                    glass,
-                );
+                push_box(output, palette, background, translucency, command, glass);
             }
             NativePrimitive::Text {
                 rect,
@@ -512,7 +622,7 @@ fn convert(
                         surface_fill(palette.resolve(color, background, false), translucency)
                     });
                 if let (Some(source), Some(bg)) = (replace, backdrop) {
-                    fill(&mut output, source.intersection(*clip), bg);
+                    fill(output, source.intersection(*clip), bg);
                 }
                 let (parts, colors) = runs(text, base, spans, palette, translucency, backdrop);
                 let line = fonts.shape_line(&parts, *size, rect.width, rect.height);
@@ -529,48 +639,85 @@ fn convert(
                     rect: *rect,
                     x,
                 };
-                placement.draw(&mut output, &line.glyphs, &colors, backdrop);
+                placement.draw(output, &line.glyphs, &colors, backdrop);
                 if let Some(source) = replace {
-                    let clusters: Vec<_> = line
-                        .glyphs
-                        .into_iter()
-                        .filter(|glyph| !glyph.advance.is_empty())
-                        .map(|glyph| Cluster {
-                            x: x + glyph.advance.start..x + glyph.advance.end,
-                            bytes: glyph.cluster,
-                            rtl: glyph.rtl,
-                        })
-                        .collect();
+                    let clusters = clusters(line.glyphs, x);
                     if !clusters.is_empty() {
-                        hits.push(LineHit {
+                        hits.push(LineHit::Grid(GridHit {
                             area,
                             source: *source,
                             clusters,
                             text: text.clone(),
-                        });
+                        }));
                     }
                 }
             }
         }
     }
     mask(commands, rows, cell);
-    (output, hits)
+    (drawing.output, drawing.hits)
 }
 
-pub(super) struct LineHit {
-    area: NativeRect,
-    source: NativeRect,
-    clusters: Vec<Cluster>,
-    text: String,
+pub(super) struct SurfaceHits {
+    origin: tui_lipan::host::PixelPoint,
+    lines: Vec<LineHit>,
 }
 
-struct Cluster {
-    x: Range<f32>,
-    bytes: Range<usize>,
-    rtl: bool,
+enum LineHit {
+    Grid(GridHit),
+    Paragraph {
+        map: NativeHitMap,
+        top: f32,
+        clusters: Vec<NativeCluster>,
+    },
+    End {
+        area: NativeRect,
+        hit: tui_lipan::host::NativeTextHit,
+    },
 }
 
 impl LineHit {
+    fn target(&self, x: f32, y: f32, cell: PixelSize) -> Option<(f32, f32)> {
+        let (hit, dy) = match self {
+            Self::Grid(line) => return line.target(x, y, cell),
+            Self::Paragraph { map, top, clusters } => (map.hit_test(x, y, clusters)?, y - top),
+            Self::End { area, hit }
+                if (area.x..area.x + area.width).contains(&x)
+                    && (area.y..area.y + area.height).contains(&y) =>
+            {
+                (*hit, 0.0)
+            }
+            Self::End { .. } => return None,
+        };
+        let width = cell.width as f32;
+        let dx = (hit.fraction * width).floor().min(width - 1.0);
+        Some((
+            f32::from(hit.column) * width + dx,
+            f32::from(hit.row) * cell.height as f32 + dy,
+        ))
+    }
+}
+
+struct GridHit {
+    area: NativeRect,
+    source: NativeRect,
+    clusters: Vec<NativeCluster>,
+    text: String,
+}
+
+fn clusters(glyphs: Vec<LineGlyph>, offset: f32) -> Vec<NativeCluster> {
+    glyphs
+        .into_iter()
+        .filter(|g| !g.advance.is_empty())
+        .map(|g| NativeCluster {
+            advance: offset + g.advance.start..offset + g.advance.end,
+            bytes: g.cluster,
+            rtl: g.rtl,
+        })
+        .collect()
+}
+
+impl GridHit {
     fn target(&self, x: f32, y: f32, cell: PixelSize) -> Option<(f32, f32)> {
         let r = self.area;
         if !(r.x..r.x + r.width).contains(&x) || !(r.y..r.y + r.height).contains(&y) {
@@ -578,17 +725,19 @@ impl LineHit {
         }
         // Leading and trailing space still belong to the allocated line. Pick by
         // visual distance so the same rule works for mixed-direction runs.
-        let distance = |c: &Cluster| (x - c.x.end).max(c.x.start - x);
+        let distance = |c: &NativeCluster| (x - c.advance.end).max(c.advance.start - x);
         let cluster = self
             .clusters
             .iter()
-            .find(|c| c.x.contains(&x))
+            .find(|c| c.advance.contains(&x))
             .or_else(|| {
                 self.clusters
                     .iter()
                     .min_by(|a, b| distance(a).total_cmp(&distance(b)))
             })?;
-        let fraction = ((x - cluster.x.start) / (cluster.x.end - cluster.x.start)).clamp(0.0, 1.0);
+        let fraction = ((x - cluster.advance.start)
+            / (cluster.advance.end - cluster.advance.start))
+            .clamp(0.0, 1.0);
         let fraction = if cluster.rtl {
             1.0 - fraction
         } else {
@@ -609,12 +758,13 @@ impl FrameScene {
     pub(super) fn update_primitives(
         &mut self,
         fonts: &mut Fonts,
-        commands: &[NativePrimitive],
-        glass: Option<Color>,
+        host: &super::HostSurface<'_>,
         frame_bg: [u8; 3],
         translucency: &mut Translucency,
         surface: &mut super::RenderSurface,
     ) {
+        let commands = host.primitives;
+        let glass = host.glass.map(|g| g.cells);
         let panel = commands.iter().find_map(|command| match command {
             NativePrimitive::Contour { rect, .. } => Some(*rect),
             _ => None,
@@ -631,6 +781,15 @@ impl FrameScene {
                 .saturating_add(surface.origin.y.round() as i32);
             surface.chrome_box = Some(contour);
         }
+        let cell = fonts.metrics().cell;
+        let origin = host.input_origin(tui_lipan::host::PixelSize {
+            width: cell.width,
+            height: cell.height,
+        });
+        // The compositor may move a retained surface without changing its ink.
+        if let Some(hits) = self.hits.get_mut(&surface.id) {
+            hits.origin = origin;
+        }
         match &surface.damage {
             super::RenderDamage::Full => {
                 let (primitives, hits) = convert(
@@ -638,7 +797,7 @@ impl FrameScene {
                     &self.palette,
                     frame_bg,
                     translucency,
-                    commands,
+                    (commands, host.paragraphs),
                     &mut surface.rows,
                     panel.zip(glass),
                 );
@@ -646,7 +805,13 @@ impl FrameScene {
                 if hits.is_empty() {
                     self.hits.remove(&surface.id);
                 } else {
-                    self.hits.insert(surface.id, hits);
+                    self.hits.insert(
+                        surface.id,
+                        SurfaceHits {
+                            origin,
+                            lines: hits,
+                        },
+                    );
                 }
             }
             super::RenderDamage::Rows(dirty) => {
@@ -703,13 +868,24 @@ impl FrameScene {
             {
                 continue;
             }
-            if let Some((tx, ty)) = self
-                .hits
-                .get(&surface.id)
-                .and_then(|lines| lines.iter().rev().find_map(|line| line.target(x, y, cell)))
+            if let Some(hits) = self.hits.get(&surface.id)
+                && let Some((tx, ty)) = hits
+                    .lines
+                    .iter()
+                    .rev()
+                    .find_map(|line| line.target(x, y, cell))
             {
-                let tx = (surface.origin.x + tx - self.content_origin.x as f32) as u32;
-                let ty = (surface.origin.y + ty - self.content_origin.y as f32) as u32;
+                let tx = hits.origin.x as f32 + tx;
+                let ty = hits.origin.y as f32 + ty;
+                // Overscan belongs to the scrolling surface, never to its neighbours.
+                if !(0.0..clip.size.width as f32)
+                    .contains(&(tx + self.content_origin.x as f32 - clip.origin.x as f32))
+                    || !(0.0..clip.size.height as f32)
+                        .contains(&(ty + self.content_origin.y as f32 - clip.origin.y as f32))
+                {
+                    break;
+                }
+                let (tx, ty) = (tx as u32, ty as u32);
                 pointer.column = (tx / cell.width) as u16;
                 pointer.row = (ty / cell.height) as u16;
                 pointer.sub_cell = Some(((tx % cell.width) as u16, (ty % cell.height) as u16));
@@ -891,7 +1067,7 @@ mod tests {
             &Palette::default(),
             [0; 3],
             &mut translucency,
-            &[text],
+            (&[text], &[]),
             &mut [],
             None,
         );
@@ -927,36 +1103,36 @@ mod tests {
             width: 10,
             height: 20,
         };
-        let mut line = LineHit {
+        let mut line = GridHit {
             area: NativeRect::new(0.0, 0.0, 200.0, 20.0),
             source: NativeRect::new(0.0, 0.0, 200.0, 20.0),
             text: "abcdefghijklmnopqrst".to_owned(),
             clusters: vec![
-                Cluster {
-                    x: 10.0..15.0,
+                NativeCluster {
+                    advance: 10.0..15.0,
                     bytes: 0..1,
                     rtl: false,
                 },
-                Cluster {
-                    x: 105.0..110.0,
+                NativeCluster {
+                    advance: 105.0..110.0,
                     bytes: 19..20,
                     rtl: false,
                 },
             ],
         };
-        let target = |line: &LineHit, x| line.target(x, 4.0, cell).map(|p| p.0 as u32);
+        let target = |line: &GridHit, x| line.target(x, 4.0, cell).map(|p| p.0 as u32);
         assert_eq!(target(&line, 109.0), Some(198));
         assert_eq!(target(&line, 110.0), Some(199));
         assert_eq!(target(&line, 190.0), Some(199));
         assert_eq!(target(&line, 200.0), None);
         line.clusters = vec![
-            Cluster {
-                x: 105.0..110.0,
+            NativeCluster {
+                advance: 105.0..110.0,
                 bytes: 0..1,
                 rtl: true,
             },
-            Cluster {
-                x: 10.0..15.0,
+            NativeCluster {
+                advance: 10.0..15.0,
                 bytes: 19..20,
                 rtl: true,
             },

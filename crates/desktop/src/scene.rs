@@ -47,7 +47,7 @@ struct RetainedFrame {
 pub struct FrameScene {
     palette: Palette,
     #[cfg(feature = "native-render")]
-    hits: HashMap<RenderSurfaceId, Vec<native::LineHit>>,
+    hits: HashMap<RenderSurfaceId, native::SurfaceHits>,
     #[cfg(feature = "native-render")]
     protection: tui_lipan_desktop_render::LabelProtection,
     surface_ids: HashMap<HostSurfaceId, RenderSurfaceId>,
@@ -258,8 +258,7 @@ impl FrameScene {
             #[cfg(feature = "native-render")]
             self.update_primitives(
                 fonts,
-                host_surface.primitives,
-                host_surface.glass.map(|g| g.cells),
+                host_surface,
                 frame_bg,
                 &mut translucency,
                 &mut surface,

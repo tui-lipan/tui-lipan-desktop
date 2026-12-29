@@ -69,6 +69,12 @@ lists them in `AcceptDrops`. A drop onto a window is always a copy: the app is o
 because both systems settle a drop before the app has finished it, and a source told of a move
 deletes its original.
 
+With `native-pane`, a host that accepts drops can also call
+`PaneFrameHandle::drag_and_drop(true)` on a trusted local pane with an input queue.
+Dropping text or local files over that pane delivers a copy to the embedded app's
+`Component::on_direct_drop` in pane coordinates. A refused transfer never becomes pasted text.
+Drops without a position stay with the outer app.
+
 On X11, dropping files onto the window delivers `HostEvent::FilesDropped`, and `tui-lipan`'s
 drag-and-drop service sees them as `text/uri-list`. Text drops and dragging out are not supported
 there yet.

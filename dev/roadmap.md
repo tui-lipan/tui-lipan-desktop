@@ -133,6 +133,8 @@ Open:
 
 ## 8. Accessibility
 
+- Native panes can expose focused, read-only controls through AccessKit with per-pane consent.
+
 - AccessKit (`accesskit 0.25.2` / `accesskit_winit 0.34.2`) built incrementally from tui-lipan's
   `SemanticTree` (`HostedApp::semantics()`), with zero per-frame or idle work while inactive.
 - Roles, names, descriptions, values, numeric ranges, checked/selected/expanded/disabled/read-only/
@@ -163,7 +165,8 @@ packages on every release tag, from tui-lipan-desktop on crates.io.
 
 Open: native clipboard without data control still requires a winit integration for gesture
 serials and protocol dispatch. Keep the XWayland fallback on GNOME in the meantime.
-Wayland file drops, dropped text and drop positions are also open.
+Wayland, Windows and macOS report positioned drops. Trusted local native panes accept copies
+of text and files under the pointer. X11 file drops have no position.
 
 The macOS lab verified native Metal presentation on an M1, Retina scaling, idle presentation,
 and Rozi pane, Kitty image, reattach, workspace motion and window lifecycle. The Windows lab
