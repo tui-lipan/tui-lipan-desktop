@@ -3097,9 +3097,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan"
-version = "0.62.0"
+version = "0.63.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8503aa6fd31e106edbc4113ce3148b97e1ec0977872c84c05629d08a519b8e4"
+checksum = "ad82e051007455060138cb0e5dcbb0d015d183893ac96785c19645503b59ccce"
 dependencies = [
  "arboard",
  "base64",
@@ -3117,6 +3117,8 @@ dependencies = [
  "lipan-vt",
  "memchr",
  "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
  "sha2",
  "signal-hook 0.4.6",
  "simd-adler32",
@@ -3207,9 +3209,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-macro"
-version = "0.62.0"
+version = "0.63.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc222cfe9cc9e91b9aec79bcedafefd85987d9eb4522db2a184b734bd807d91a"
+checksum = "49debdadbb5f7f731927211b9087940bffa0fa8476afc0419272ab4e33bfbd01"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4286,12 +4288,12 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17f93525a9098423fbb5e6106aec63a65c00ef72ead7e25b8c494b68ba6ce66c"
+checksum = "23027b21d353bf1a7f8cad440bd361e40c1c408d240053e94aafb6fc44a45102"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

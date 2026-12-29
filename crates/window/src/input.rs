@@ -285,6 +285,11 @@ impl MacosOptionAsAlt {
 /// fcitx5) may emit a synthetic `ModifiersChanged(empty)` while a modifier key is still held.
 const IME_MODIFIER_RESET_WINDOW: Duration = Duration::from_millis(150);
 
+/// winit names the back and forward buttons and passes on the platform's number for any after them:
+/// macOS counts those from 5, X11 from 10. Wayland and Windows number neither.
+const BUTTON_10: u16 = if cfg!(target_os = "macos") { 5 } else { 10 };
+const BUTTON_11: u16 = BUTTON_10 + 1;
+
 const MODIFIER_FLAGS: [ModifiersState; 4] = [
     ModifiersState::SHIFT,
     ModifiersState::CONTROL,
@@ -477,7 +482,11 @@ impl InputTranslator {
             WinitButton::Left => MouseButton::Left,
             WinitButton::Right => MouseButton::Right,
             WinitButton::Middle => MouseButton::Middle,
-            _ => return None,
+            WinitButton::Back => MouseButton::Back,
+            WinitButton::Forward => MouseButton::Forward,
+            WinitButton::Other(BUTTON_10) => MouseButton::Button10,
+            WinitButton::Other(BUTTON_11) => MouseButton::Button11,
+            WinitButton::Other(_) => return None,
         };
         self.buttons.retain(|held| *held != button);
         let kind = if state.is_pressed() {
@@ -1245,5 +1254,25 @@ mod tests {
                 ..
             }) if !mods.alt
         ));
+    }
+
+    #[test]
+    fn side_buttons_are_reported_and_unknown_ones_are_not() {
+        let mut input = InputTranslator::default();
+        for (button, reported) in [
+            (WinitButton::Back, MouseButton::Back),
+            (WinitButton::Forward, MouseButton::Forward),
+            (WinitButton::Other(super::BUTTON_11), MouseButton::Button11),
+        ] {
+            assert!(matches!(
+                input.button(button, ElementState::Pressed),
+                Some(Input::Pointer { kind: MouseKind::Down(down), .. }) if down == reported
+            ));
+            input.button(button, ElementState::Released);
+        }
+        // `BTN_TASK`, as Wayland numbers it.
+        let unknown = WinitButton::Other(0x117);
+        assert!(input.button(unknown, ElementState::Pressed).is_none());
+        assert!(!input.has_active_gesture());
     }
 }
