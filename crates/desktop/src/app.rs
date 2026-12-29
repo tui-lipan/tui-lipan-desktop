@@ -2407,11 +2407,14 @@ mod tests {
     #[cfg(feature = "native-render")]
     #[test]
     fn reflow_routes_the_last_glyph_to_its_original_row_after_present() {
+        use HostPointerKind::{Down, Drag, Up};
+        use std::{cell::RefCell, rc::Rc};
         use tui_lipan::Update;
+        use tui_lipan::core::event::MouseButton;
         use tui_lipan::host::{HostPointer, HostPointerKind};
         use tui_lipan_desktop_render::PrimitiveInk;
         use tui_lipan_desktop_text::LogicalPx;
-        struct Prose;
+        struct Prose(Rc<RefCell<String>>);
         impl Component for Prose {
             type Properties = ();
             type State = ();
@@ -2421,8 +2424,12 @@ mod tests {
                 Update::none()
             }
             fn view(&self, _: &Context<Self>) -> Element {
+                let text = self.0.clone();
                 DocumentView::new("office cafe\u{301} end")
                     .scrollbar(false)
+                    .on_select(Callback::new(move |e: tui_lipan::DocumentSelectEvent| {
+                        *text.borrow_mut() = e.selected_text.to_string();
+                    }))
                     .into()
             }
         }
@@ -2436,7 +2443,9 @@ mod tests {
         let cell = fonts.metrics().cell;
         let mut scene = FrameScene::new(Palette::default());
         let profile = desktop_profile([12, 3], cell, None, scene.palette(), true);
-        let mut hosted = HostedApp::new(App::new(), Prose, (), profile, ()).expect("host");
+        let text = Rc::new(RefCell::new(String::new()));
+        let mut hosted =
+            HostedApp::new(App::new(), Prose(text.clone()), (), profile, ()).expect("host");
         hosted.advance().expect("advance");
         let frame = hosted.frame().expect("frame").expect("present");
         let size = PixelSize {
@@ -2467,11 +2476,17 @@ mod tests {
         };
         assert_eq!((mapped.column, mapped.row), (2, 1));
         assert_eq!(mapped.sub_cell.expect("pixel offset").1, 2);
-        let below = HostPointer::new(HostPointerKind::Moved, 0, 1);
-        let HostEvent::Pointer(mapped) = scene.remap_pointer(HostEvent::Pointer(below)) else {
-            panic!("expected pointer")
-        };
-        assert_eq!((mapped.column, mapped.row), (2, 1));
+        for kind in [
+            Down(MouseButton::Left),
+            Drag(MouseButton::Left),
+            Up(MouseButton::Left),
+        ] {
+            let row = u16::from(!matches!(kind, Down(_)));
+            let pointer = HostPointer::new(kind, 0, row);
+            hosted.dispatch(scene.remap_pointer(HostEvent::Pointer(pointer)));
+            hosted.advance().expect("dispatch selection");
+        }
+        assert_eq!(&*text.borrow(), "office cafe\u{301} end");
     }
 
     #[test]

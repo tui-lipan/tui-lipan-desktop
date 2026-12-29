@@ -71,7 +71,8 @@ deletes its original.
 
 With `native-pane`, a host that accepts drops can also call
 `PaneFrameHandle::drag_and_drop(true)` on a trusted local pane with an input queue.
-Dropping text or local files over that pane delivers a copy to the embedded app's
+The receiving app must opt in with `Component::accepts_direct_drops`. Dropping text or local
+files over that pane delivers a copy to the embedded app's
 `Component::on_direct_drop` in pane coordinates. A refused transfer never becomes pasted text.
 Drops without a position stay with the outer app.
 

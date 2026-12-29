@@ -163,6 +163,7 @@ fn lift_label(rows: &mut [Row], cell: PixelSize, rect: NativeRect, offset: f32, 
 }
 
 struct RunColors {
+    end: usize,
     ink: Rgba,
     background: Option<Rgba>,
 }
@@ -225,6 +226,7 @@ fn runs<'a>(
                     })
             });
             colors.push(RunColors {
+                end: next.start as usize,
                 ink: Rgba(with_alpha(rgb, alpha)),
                 background,
             });
@@ -321,6 +323,78 @@ struct LinePlacement {
 
 impl LinePlacement {
     fn draw(
+        &self,
+        output: &mut Vec<Primitive>,
+        text: &str,
+        glyphs: &mut [LineGlyph],
+        colors: &[RunColors],
+        backdrop: Option<Rgba>,
+    ) {
+        // The shaper can keep a ligature across a color-only boundary.
+        // Paint it through adjacent clips using the same logical widths as
+        // hit testing. Keep the original advance and glyph key throughout.
+        let mut start = 0;
+        if colors.len() > 1 {
+            for i in 0..glyphs.len() {
+                let g = &glyphs[i];
+                if colors[g.span].end >= g.cluster.end || g.advance.is_empty() {
+                    continue;
+                }
+                let width = text[g.cluster.clone()].width();
+                if width == 0 {
+                    continue;
+                }
+                self.paint(output, &glyphs[start..i], colors, backdrop);
+                let g = &mut glyphs[i];
+                let original = g.span;
+                let edge = |byte: usize| {
+                    let fraction = text[g.cluster.start..byte].width() as f32 / width as f32;
+                    let fraction = if g.rtl { 1.0 - fraction } else { fraction };
+                    (self.x + g.advance.start + fraction * (g.advance.end - g.advance.start))
+                        .round()
+                };
+                let mut from = g.cluster.start;
+                for (span, run) in colors.iter().enumerate().skip(original) {
+                    let to = run.end.min(g.cluster.end);
+                    let a = edge(from);
+                    let b = edge(to);
+                    let first = from == g.cluster.start;
+                    let last = to == g.cluster.end;
+                    let (leftmost, rightmost) = if g.rtl { (last, first) } else { (first, last) };
+                    let left = if leftmost { self.area.x } else { a.min(b) };
+                    let right = if rightmost {
+                        self.area.x + self.area.width
+                    } else {
+                        a.max(b)
+                    };
+                    let area = self.area.intersection(NativeRect::new(
+                        left,
+                        self.rect.y,
+                        right - left,
+                        self.rect.height,
+                    ));
+                    if area.width > 0.0 {
+                        g.span = span;
+                        Self { area, ..*self }.paint(
+                            output,
+                            std::slice::from_ref(g),
+                            colors,
+                            backdrop,
+                        );
+                    }
+                    if to == g.cluster.end {
+                        break;
+                    }
+                    from = to;
+                }
+                g.span = original;
+                start = i + 1;
+            }
+        }
+        self.paint(output, &glyphs[start..], colors, backdrop);
+    }
+
+    fn paint(
         &self,
         output: &mut Vec<Primitive>,
         glyphs: &[LineGlyph],
@@ -513,33 +587,26 @@ impl Drawing {
             );
         }
         let mut remaining = shaped.into_iter();
-        while let Some((line, glyphs, colors)) = remaining.next() {
+        while let Some((line, mut glyphs, colors)) = remaining.next() {
             let placement = LinePlacement {
                 cell,
                 area: line.clip,
                 rect: line.rect,
                 x: line.rect.x,
             };
-            placement.draw(&mut self.output, &glyphs, &colors, backdrop);
+            placement.draw(&mut self.output, line.text, &mut glyphs, &colors, backdrop);
             let clusters = clusters(glyphs, 0.0);
             // The rows vacated by a shorter paragraph still belong to its
             // allocation. A drag through them should end at its logical end.
             let bottom = line.rect.y + line.rect.height;
             let spare = paragraph.rect.y + paragraph.rect.height - bottom;
-            if remaining.len() == 0
-                && spare > 0.0
-                && let Some(last) = clusters.iter().max_by_key(|c| c.bytes.end)
-            {
+            if remaining.len() == 0 && spare > 0.0 {
                 let area = NativeRect::new(line.rect.x, bottom, line.rect.width, spare)
                     .intersection(paragraph.clip);
-                let x = if last.rtl {
-                    line.rect.x + last.advance.start
-                } else {
-                    (line.rect.x + last.advance.end).next_down()
-                };
-                if let Some(hit) = line.hit_test(x, line.rect.y, std::slice::from_ref(last)) {
-                    self.hits.push(LineHit::End { area, hit });
-                }
+                self.hits.push(LineHit::End {
+                    area,
+                    hit: line.hit_map().end_hit(),
+                });
             }
             self.hits.push(LineHit::Paragraph {
                 map: line.hit_map(),
@@ -625,7 +692,7 @@ fn convert(
                     fill(output, source.intersection(*clip), bg);
                 }
                 let (parts, colors) = runs(text, base, spans, palette, translucency, backdrop);
-                let line = fonts.shape_line(&parts, *size, rect.width, rect.height);
+                let mut line = fonts.shape_line(&parts, *size, rect.width, rect.height);
                 let x = rect.x
                     + (rect.width - line.width).max(0.0)
                         * match align {
@@ -639,7 +706,7 @@ fn convert(
                     rect: *rect,
                     x,
                 };
-                placement.draw(output, &line.glyphs, &colors, backdrop);
+                placement.draw(output, text, &mut line.glyphs, &colors, backdrop);
                 if let Some(source) = replace {
                     let clusters = clusters(line.glyphs, x);
                     if !clusters.is_empty() {
@@ -677,7 +744,7 @@ enum LineHit {
 }
 
 impl LineHit {
-    fn target(&self, x: f32, y: f32, cell: PixelSize) -> Option<(f32, f32)> {
+    fn target(&self, x: f32, y: f32, cell: PixelSize) -> Option<(f32, f32, bool)> {
         let (hit, dy) = match self {
             Self::Grid(line) => return line.target(x, y, cell),
             Self::Paragraph { map, top, clusters } => (map.hit_test(x, y, clusters)?, y - top),
@@ -694,6 +761,7 @@ impl LineHit {
         Some((
             f32::from(hit.column) * width + dx,
             f32::from(hit.row) * cell.height as f32 + dy,
+            hit.fraction >= 0.5,
         ))
     }
 }
@@ -718,7 +786,7 @@ fn clusters(glyphs: Vec<LineGlyph>, offset: f32) -> Vec<NativeCluster> {
 }
 
 impl GridHit {
-    fn target(&self, x: f32, y: f32, cell: PixelSize) -> Option<(f32, f32)> {
+    fn target(&self, x: f32, y: f32, cell: PixelSize) -> Option<(f32, f32, bool)> {
         let r = self.area;
         if !(r.x..r.x + r.width).contains(&x) || !(r.y..r.y + r.height).contains(&y) {
             return None;
@@ -750,6 +818,7 @@ impl GridHit {
         Some((
             self.source.x + dx.min((self.source.width - 1.0).max(0.0)),
             self.source.y + dy,
+            (dx / cell.width as f32).fract() >= 0.5,
         ))
     }
 }
@@ -869,7 +938,7 @@ impl FrameScene {
                 continue;
             }
             if let Some(hits) = self.hits.get(&surface.id)
-                && let Some((tx, ty)) = hits
+                && let Some((tx, ty, trailing)) = hits
                     .lines
                     .iter()
                     .rev()
@@ -886,6 +955,7 @@ impl FrameScene {
                     break;
                 }
                 let (tx, ty) = (tx as u32, ty as u32);
+                pointer.set_text_hit(trailing);
                 pointer.column = (tx / cell.width) as u16;
                 pointer.row = (ty / cell.height) as u16;
                 pointer.sub_cell = Some(((tx % cell.width) as u16, (ty % cell.height) as u16));
@@ -1095,6 +1165,63 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn middle_of_a_ligature_has_its_own_selection_clip_in_both_directions() {
+        let mut fonts = test_fonts();
+        let paper = Rgba([0, 0, 0, 255]);
+        let highlight = Rgba([24, 63, 134, 255]);
+        let run = |end, background| RunColors {
+            end,
+            background: Some(background),
+            ink: Rgba([255; 4]),
+        };
+        let colors = [run(1, paper), run(2, highlight), run(3, paper)];
+        let rect = NativeRect::new(0., 0., 60., 20.);
+        let place = LinePlacement {
+            cell: fonts.metrics().cell,
+            area: rect,
+            rect,
+            x: 0.,
+        };
+        let part = LineSpan {
+            text: "f",
+            style: FaceStyle::Regular,
+            monospace: true,
+        };
+        let mut line = fonts.shape_line(&[part], 14., 60., 20.);
+        // Model the output of a shaper that keeps ffi together without
+        // depending on a particular version of an installed font.
+        let glyph = &mut line.glyphs[0];
+        glyph.cluster = 0..3;
+        glyph.advance = 3.0..30.0;
+        for rtl in [false, true] {
+            glyph.rtl = rtl;
+            let mut output = Vec::new();
+            place.draw(
+                &mut output,
+                "ffi",
+                std::slice::from_mut(glyph),
+                &colors,
+                Some(paper),
+            );
+            let ink: Vec<_> = output
+                .iter()
+                .filter_map(|op| match op.ink {
+                    PrimitiveInk::Text {
+                        background: Some(bg),
+                        ..
+                    } if bg == highlight => Some(op.clip),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ink, [pixels(NativeRect::new(12., 0., 9., 20.))]);
+            assert!(output.iter().any(
+                |op| matches!(op.ink,PrimitiveInk::Box{color,..} if color==highlight)
+                    && op.clip == ink[0]
+            ));
+        }
     }
 
     #[test]
