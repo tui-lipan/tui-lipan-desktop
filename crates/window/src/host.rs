@@ -25,6 +25,7 @@ use crate::clipboard::ClipboardService;
 use crate::color_scheme::ColorSchemeWatcher;
 use crate::dnd::DndInput;
 use crate::drag_drop::DroppedFiles;
+use crate::geometry::GeometryFile;
 use crate::icon::WindowIcon;
 use crate::input::{Input, InputTranslator, KeyReport, MacosOptionAsAlt};
 use crate::notification::NotificationService;
@@ -273,6 +274,15 @@ pub enum WindowError<E: Error + 'static> {
 
 /// Starts the event loop on the calling thread.
 pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowError<A::Error>> {
+    run_with_geometry(options, app, None)
+}
+
+/// Start the event loop with optional geometry persistence for the launch window.
+pub fn run_with_geometry<A: WindowApp>(
+    options: WindowOptions,
+    app: A,
+    geometry: Option<GeometryFile>,
+) -> Result<(), WindowError<A::Error>> {
     let events = EventLoop::<LoopEvent>::with_user_event().build()?;
     let proxy = events.create_proxy();
     #[cfg(target_os = "macos")]
@@ -287,7 +297,7 @@ pub fn run<A: WindowApp>(options: WindowOptions, app: A) -> Result<(), WindowErr
         Waker::service(proxy.clone()),
     );
     let mut host = Host {
-        initial_options: Some(options),
+        initial_options: Some((options, geometry)),
         #[cfg(target_os = "macos")]
         pending_documents: Vec::new(),
         app,
@@ -334,7 +344,7 @@ impl SharedServices {
 }
 
 struct Host<A: WindowApp> {
-    initial_options: Option<WindowOptions>,
+    initial_options: Option<(WindowOptions, Option<GeometryFile>)>,
     #[cfg(target_os = "macos")]
     pending_documents: Vec<PathBuf>,
     app: A,
@@ -385,6 +395,7 @@ impl RedrawState {
 }
 
 struct OpenWindow {
+    geometry: Option<GeometryFile>,
     id: HostWindowId,
     window: Arc<Window>,
     viewport: Viewport,
@@ -431,6 +442,7 @@ impl OpenWindow {
             options.window_padding,
         );
         Self {
+            geometry: None,
             id,
             viewport: Viewport {
                 physical_size: [size.width, size.height],
@@ -486,6 +498,11 @@ impl OpenWindow {
     fn set_viewport(&mut self, viewport: Viewport) {
         if self.viewport == viewport {
             return;
+        }
+        // A synchronous size request (e.g. first-frame cell fitting on Wayland)
+        // can update the viewport without delivering a Resized event.
+        if let Some(geometry) = &mut self.geometry {
+            geometry.mark_changed();
         }
         let old_scale = self.viewport.scale;
         self.viewport = viewport;
@@ -556,6 +573,12 @@ impl OpenWindow {
                 self.dropped_files.push(path);
                 None
             }
+            WindowEvent::Moved(_) => {
+                if let Some(geometry) = &mut self.geometry {
+                    geometry.mark_changed();
+                }
+                None
+            }
             WindowEvent::CloseRequested => Some(Input::CloseRequested),
             WindowEvent::MouseInput { state, button, .. } => self.translator.button(button, state),
             WindowEvent::MouseWheel { delta, .. } => self.translator.scroll(delta.into()),
@@ -577,6 +600,9 @@ impl OpenWindow {
         let size = self.window.inner_size();
         let scale = valid_scale(self.window.scale_factor()).unwrap_or(self.viewport.scale);
         self.sync_viewport([size.width, size.height], scale);
+        if let Some(geometry) = &mut self.geometry {
+            geometry.observe_if_changed(&self.window);
+        }
     }
 
     fn sync_viewport(&mut self, physical_size: [u32; 2], scale: f64) {
@@ -734,6 +760,7 @@ impl<A: WindowApp> Host<A> {
         event_loop: &ActiveEventLoop,
         id: HostWindowId,
         options: WindowOptions,
+        geometry: Option<GeometryFile>,
     ) -> Result<(), WindowError<A::Error>> {
         #[cfg(all(unix, not(target_os = "macos")))]
         let mut options = options;
@@ -772,6 +799,10 @@ impl<A: WindowApp> Host<A> {
         };
         let attributes =
             chrome::attributes(attributes, options.macos_titlebar, options.icon.as_ref());
+        let attributes = match &geometry {
+            Some(file) => file.restore(event_loop, attributes),
+            None => attributes,
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
         self.shared.drag_and_drop.start(
             &event_loop.owned_display_handle(),
@@ -814,6 +845,7 @@ impl<A: WindowApp> Host<A> {
         self.app
             .window_opened(id, target, &mut services, waker)
             .map_err(WindowError::App)?;
+        open.geometry = geometry;
         open.sync_viewport_from_window();
         self.by_winit_id.insert(winit_id, id);
         self.windows.insert(id, open);
@@ -893,7 +925,9 @@ impl<A: WindowApp> Host<A> {
         self.order.retain(|existing| *existing != id);
         self.shared.drag_and_drop.close(id);
         self.app.window_closed(id);
-        drop(open);
+        if let Some(geometry) = open.geometry {
+            let _ = geometry.save();
+        }
         if self.windows.is_empty() {
             event_loop.exit();
         }
@@ -905,7 +939,7 @@ impl<A: WindowApp> Host<A> {
             for command in self.commands.drain() {
                 match command {
                     WindowCommand::Open { id, options } => {
-                        match self.create_window(event_loop, id, options) {
+                        match self.create_window(event_loop, id, options, None) {
                             Ok(()) => opened_any = true,
                             Err(WindowError::Create(err)) => {
                                 self.app.window_open_failed(id, err.to_string());
@@ -1008,10 +1042,10 @@ impl<A: WindowApp> Host<A> {
 impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.windows.is_empty()
-            && let Some(options) = self.initial_options.take()
+            && let Some((options, geometry)) = self.initial_options.take()
         {
             let id = self.commands.alloc_id();
-            if let Err(error) = self.create_window(event_loop, id, options) {
+            if let Err(error) = self.create_window(event_loop, id, options, geometry) {
                 self.fail(event_loop, error);
                 return;
             }
@@ -1158,6 +1192,15 @@ impl<A: WindowApp> ApplicationHandler<LoopEvent> for Host<A> {
                 if let Some(window) = self.windows.get_mut(&host_id) {
                     window.queue_event(input);
                 }
+            }
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // An app-wide quit can bypass individual window close requests.
+        for window in self.windows.values() {
+            if let Some(geometry) = &window.geometry {
+                let _ = geometry.save();
             }
         }
     }

@@ -196,6 +196,8 @@ pub struct DesktopOptions {
     pub app_id: Option<String>,
     pub title: String,
     pub size: WindowSize,
+    /// File for remembering the initial window's size and position between launches.
+    pub window_geometry_file: Option<PathBuf>,
     /// Inner padding `[horizontal, vertical]` around the terminal grid in logical pixels.
     pub window_padding: [u16; 2],
     /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
@@ -236,6 +238,7 @@ impl Default for DesktopOptions {
             activation_token: None,
             app_id: None,
             size: WindowSize::default(),
+            window_geometry_file: None,
             window_padding: [0, 0],
             #[cfg(feature = "native-render")]
             native_rendering: true,
@@ -322,6 +325,14 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_app_id(mut self, id: impl Into<String>) -> Self {
         self.app_id = Some(id.into());
+        self
+    }
+
+    /// Restore the first window's normal bounds, falling back to the configured size.
+    /// The parent directory must exist. Persistence is best effort.
+    #[must_use]
+    pub fn with_window_geometry_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.window_geometry_file = Some(path.into());
         self
     }
 
@@ -518,13 +529,24 @@ where
         at_pointer: false,
     };
 
+    let geometry = options
+        .window_geometry_file
+        .clone()
+        .map(window::GeometryFile::load);
     let initial_mount = InitialMount {
         shared_fonts: initial_fonts,
         build: Box::new(move |profile, services| {
             HostedApp::new(app, component, props, profile, services).map(BoxedHostedApp::from)
         }),
         initial_logical_size: logical_size,
-        cell_size_target,
+        cell_size_target: if geometry
+            .as_ref()
+            .is_some_and(window::GeometryFile::restoring)
+        {
+            None
+        } else {
+            cell_size_target
+        },
     };
 
     let desktop_app = DesktopApp {
@@ -545,7 +567,7 @@ where
         metrics,
     };
 
-    window::run(window_options, desktop_app).map_err(|err| match err {
+    window::run_with_geometry(window_options, desktop_app, geometry).map_err(|err| match err {
         WindowError::EventLoop(err) => DesktopError::EventLoop(err.to_string()),
         WindowError::Create(err) => DesktopError::CreateWindow(err.to_string()),
         WindowError::App(err) => err,
