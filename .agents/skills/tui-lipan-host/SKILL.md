@@ -99,6 +99,12 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
   the shaped text before dispatch. Embedded labels reuse their source rows, so refresh the
   lifted ink on row damage even when commands are unchanged. Resolve label protection after
   assembling the surfaces and image placements.
+- With `HostProfile::native_paragraphs`, measure uncompressed lines with `Fonts::measure_line`.
+  Replace the whole primitive range only on success. Keep `NativeHitMap` with the final glyph
+  clusters. Call `HostPointer::set_text_hit` before changing the event coordinates. Use
+  `Surface::input_origin` for the source position during pixel scroll.
+- Pane owners opt into accessibility and positioned drops per connection. Keep unpositioned
+  file batches with the outer app. Never clamp a drop in window padding onto a pane.
 
 ## Images for a host
 
@@ -128,7 +134,7 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
 - `accesskit_unix` 0.24.1 depends on `atspi` 0.29 / `zbus` 5.19, which carry three `unmaintained`
   crate-consolidation advisories (`RUSTSEC-2026-0370` `zvariant`, `RUSTSEC-2026-0371` `zbus_names`,
   `RUSTSEC-2026-0372` `zvariant_derive`; merged into `zbus` 6, ignored in `deny.toml`).
-  `crates/window` stays on `zbus` 6.9 for notifications/portal color scheme; sharing `zbus` waits
+  `crates/window` stays on `zbus` 6.10 for notifications/portal color scheme; sharing `zbus` waits
   on upstream `atspi`/`accesskit_unix`.
 - cosmic-text 0.19 discovers fonts through fontdb, which parses them with the unmaintained
   ttf-parser (ignored in `deny.toml`).

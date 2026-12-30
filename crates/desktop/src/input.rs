@@ -53,7 +53,7 @@ impl InputAdapter {
     fn place_drag(
         &self,
         event: &mut TerminalEvent,
-        position: Pointer,
+        position: Option<Pointer>,
         cell_pixels: [u32; 2],
         grid: [u16; 2],
     ) {
@@ -63,11 +63,12 @@ impl InputAdapter {
         else {
             return;
         };
-        let content = self.content_pointer(position);
-        let cell = content.clamped_cell(cell_pixels, grid);
+        // Positionless events and window padding must not select an edge pane.
+        let content = position.map_or(Pointer { x: -1., y: -1. }, |p| self.content_pointer(p));
+        let cell = content.cell(cell_pixels, grid);
         *at = DragPosition {
-            cell_x: cell.map_or(0, |cell| u32::from(cell.column)),
-            cell_y: cell.map_or(0, |cell| u32::from(cell.row)),
+            cell_x: cell.map_or(u32::MAX, |cell| u32::from(cell.column)),
+            cell_y: cell.map_or(u32::MAX, |cell| u32::from(cell.row)),
             pixel_x: whole_pixel(content.x),
             pixel_y: whole_pixel(content.y),
         };
@@ -159,9 +160,7 @@ impl InputAdapter {
             }
             Input::DragAndDrop(DndInput::Event { event, position }) => {
                 let mut event = event.clone();
-                if let Some(position) = position {
-                    self.place_drag(&mut event.event, *position, cell_pixels, grid);
-                }
+                self.place_drag(&mut event.event, *position, cell_pixels, grid);
                 out.push(HostEvent::DragAndDrop(event));
             }
             Input::CloseRequested => out.push(HostEvent::CloseRequested),
@@ -266,10 +265,10 @@ fn make_scroll(
     scroll
 }
 
-/// A pixel coordinate within the window, clamped to the protocol's range.
+/// Match the pointer's containing pixel, including negative offsets in the padding.
 #[allow(clippy::cast_possible_truncation)]
 fn whole_pixel(value: f64) -> i32 {
-    value.round().clamp(0.0, f64::from(i32::MAX)) as i32
+    value.floor() as i32
 }
 
 #[cfg(test)]
@@ -488,6 +487,32 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![HostEvent::FilesDropped(paths)]);
+    }
+
+    #[test]
+    fn drag_positions_never_round_into_the_next_pane_or_snap_to_an_edge() {
+        let mut adapter = InputAdapter::default();
+        adapter.set_content_origin([16, 12]);
+        let at = |pointer| {
+            let mut event = TerminalEvent::Drop {
+                position: DragPosition::default(),
+                operations: tui_lipan::dnd::DropOperations::COPY,
+                mimes: Vec::new(),
+            };
+            adapter.place_drag(&mut event, pointer, [10, 20], [8, 2]);
+            let TerminalEvent::Drop { position, .. } = event else {
+                unreachable!()
+            };
+            position
+        };
+        let last = at(Some(Pointer { x: 55.9, y: 31.7 }));
+        assert_eq!(
+            (last.cell_x, last.cell_y, last.pixel_x, last.pixel_y),
+            (3, 0, 39, 19)
+        );
+        let padding = at(Some(Pointer { x: 15.9, y: 13.0 }));
+        assert_eq!((padding.cell_x, padding.pixel_x), (u32::MAX, -1));
+        assert_eq!(at(None).cell_y, u32::MAX);
     }
 
     #[test]

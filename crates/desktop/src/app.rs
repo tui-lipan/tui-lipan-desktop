@@ -437,6 +437,7 @@ fn desktop_profile(
     #[cfg(feature = "native-render")]
     {
         profile.native_rendering = native_rendering;
+        profile.native_paragraphs = native_rendering;
     }
     profile
 }
@@ -2401,6 +2402,91 @@ mod tests {
             };
             assert_eq!(mapped.column, 12);
         }
+    }
+
+    #[cfg(feature = "native-render")]
+    #[test]
+    fn reflow_routes_the_last_glyph_to_its_original_row_after_present() {
+        use HostPointerKind::{Down, Drag, Up};
+        use std::{cell::RefCell, rc::Rc};
+        use tui_lipan::Update;
+        use tui_lipan::core::event::MouseButton;
+        use tui_lipan::host::{HostPointer, HostPointerKind};
+        use tui_lipan_desktop_render::PrimitiveInk;
+        use tui_lipan_desktop_text::LogicalPx;
+        struct Prose(Rc<RefCell<String>>);
+        impl Component for Prose {
+            type Properties = ();
+            type State = ();
+            type Message = ();
+            fn create_state(&self, (): &()) {}
+            fn update(&mut self, (): (), _: &mut Context<Self>) -> Update {
+                Update::none()
+            }
+            fn view(&self, _: &Context<Self>) -> Element {
+                let text = self.0.clone();
+                DocumentView::new("office cafe\u{301} end")
+                    .scrollbar(false)
+                    .on_select(Callback::new(move |e: tui_lipan::DocumentSelectEvent| {
+                        *text.borrow_mut() = e.selected_text.to_string();
+                    }))
+                    .into()
+            }
+        }
+        let mut fonts = test_fonts_with(
+            FontConfig {
+                adjust_cell_height: LogicalPx(-7.0),
+                ..FontConfig::default()
+            },
+            ScaleFactor(1.0),
+        );
+        let cell = fonts.metrics().cell;
+        let mut scene = FrameScene::new(Palette::default());
+        let profile = desktop_profile([12, 3], cell, None, scene.palette(), true);
+        let text = Rc::new(RefCell::new(String::new()));
+        let mut hosted =
+            HostedApp::new(App::new(), Prose(text.clone()), (), profile, ()).expect("host");
+        hosted.advance().expect("advance");
+        let frame = hosted.frame().expect("frame").expect("present");
+        let size = PixelSize {
+            width: 12 * cell.width,
+            height: 3 * cell.height,
+        };
+        let cells = frame.surfaces[0].cells;
+        assert_eq!(cells.cell(2, 1).expect("source").symbol(), "d");
+        scene.update(&mut fonts, &frame, size);
+        let generation = frame.generation;
+        drop(frame);
+        hosted.presented(generation, PresentOutcome::Presented);
+        let surface = &scene.scene().expect("scene").surfaces[0];
+        let last = surface
+            .primitives
+            .iter()
+            .rev()
+            .find_map(|op| match &op.ink {
+                PrimitiveInk::Text { row, glyphs, .. } => Some((*row, &glyphs.last()?.placed)),
+                _ => None,
+            })
+            .expect("shaped prose");
+        assert_eq!(last.0, 0);
+        let mut pointer = HostPointer::new(HostPointerKind::Moved, last.1.column, 0);
+        pointer.sub_cell = Some((u16::try_from(last.1.offset.x + 1).expect("pixel"), 2));
+        let HostEvent::Pointer(mapped) = scene.remap_pointer(HostEvent::Pointer(pointer)) else {
+            panic!("expected pointer")
+        };
+        assert_eq!((mapped.column, mapped.row), (2, 1));
+        assert_eq!(mapped.sub_cell.expect("pixel offset").1, 2);
+        for kind in [
+            Down(MouseButton::Left),
+            Drag(MouseButton::Left),
+            Up(MouseButton::Left),
+        ] {
+            let row = u16::from(!matches!(kind, Down(_)));
+            let pointer = HostPointer::new(kind, 0, row);
+            hosted.dispatch(scene.remap_pointer(HostEvent::Pointer(pointer)));
+            hosted.advance().expect("dispatch selection");
+        }
+        assert_eq!(&*text.borrow(), "office cafe\u{301} end");
     }
 
     #[test]

@@ -8,8 +8,9 @@ opacity, and images.
 
 Enable the `native-render` Cargo feature on `tui-lipan-desktop` to draw eligible widgets with
 proportional text and pixel-sized shapes in standalone windows, child windows and PNG captures.
-Selection, inline code backgrounds and pointer input follow the shaped text. Other content keeps
-its grid alignment.
+Wrapped `DocumentView` prose uses the available width within its original rows. Selection,
+inline code backgrounds and pointer input follow the shaped text, including right-to-left runs.
+Lines that cannot fit or would cross a clip keep their original layout.
 
 `native-pane` includes `native-render` and adds support for embedded application panes. Both paths
 use the same widget drawing commands. To keep the host application's own widgets on the grid,

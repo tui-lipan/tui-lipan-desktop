@@ -82,7 +82,7 @@
 - Crate stack (decided in milestone 8): `accesskit 0.25.2` + `accesskit_winit 0.34.2` (requires
   `winit 0.30.5+`; workspace uses `winit 0.30.13`), which pulls `accesskit_unix 0.24.1` (AT-SPI
   over `zbus 5.19` / `atspi 0.29`), `accesskit_macos 0.27.2`, and `accesskit_windows 0.35.2`.
-  - `crates/window` stays on `zbus 6.6` for notifications and portal color scheme rather than
+  - `crates/window` stays on `zbus 6.10` for notifications and portal color scheme rather than
     downgrading to `zbus 5` to match `accesskit_unix`; once upstream `atspi` / `accesskit_unix`
     migrate to `zbus 6`, `zbus 5` drops out automatically.
   - `deny.toml` ignores three `unmaintained` crate-consolidation advisories from `zbus 5.19`
