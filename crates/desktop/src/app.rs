@@ -203,6 +203,9 @@ pub struct DesktopOptions {
     /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
     #[cfg(feature = "native-render")]
     pub native_rendering: bool,
+    /// Opt in to proportional text and paragraph reflow when native drawing is enabled.
+    #[cfg(feature = "native-render")]
+    pub native_text: bool,
     pub font: FontConfig,
     /// A font catalog also available to the application, if it lists installed fonts.
     pub system_fonts: Option<SystemFonts>,
@@ -242,6 +245,8 @@ impl Default for DesktopOptions {
             window_padding: [0, 0],
             #[cfg(feature = "native-render")]
             native_rendering: true,
+            #[cfg(feature = "native-render")]
+            native_text: false,
             font: FontConfig::default(),
             system_fonts: None,
             palette: ThemePalette::default(),
@@ -267,6 +272,15 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_native_rendering(mut self, enabled: bool) -> Self {
         self.native_rendering = enabled;
+        self
+    }
+
+    /// Enable proportional text and paragraph reflow for eligible widgets in this app and its
+    /// child windows. Text stays on the cell grid by default or when native drawing is disabled.
+    #[cfg(feature = "native-render")]
+    #[must_use]
+    pub fn with_native_text(mut self, enabled: bool) -> Self {
+        self.native_text = enabled;
         self
     }
 
@@ -422,6 +436,7 @@ fn desktop_profile(
     scheme: Option<ColorScheme>,
     palette: &Palette,
     #[cfg(feature = "native-render")] native_rendering: bool,
+    #[cfg(feature = "native-render")] native_text: bool,
 ) -> HostProfile {
     let mut profile = HostProfile::new(
         columns,
@@ -437,7 +452,8 @@ fn desktop_profile(
     #[cfg(feature = "native-render")]
     {
         profile.native_rendering = native_rendering;
-        profile.native_paragraphs = native_rendering;
+        profile.native_text = native_rendering && native_text;
+        profile.native_paragraphs = profile.native_text;
     }
     profile
 }
@@ -451,6 +467,9 @@ pub struct OffscreenOptions {
     /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
     #[cfg(feature = "native-render")]
     pub native_rendering: bool,
+    /// Opt in to proportional text and paragraph reflow when native drawing is enabled.
+    #[cfg(feature = "native-render")]
+    pub native_text: bool,
     pub font: FontConfig,
     pub palette: Palette,
     pub color_scheme: Option<ColorScheme>,
@@ -469,6 +488,8 @@ impl Default for OffscreenOptions {
             scale: ScaleFactor(1.0),
             #[cfg(feature = "native-render")]
             native_rendering: true,
+            #[cfg(feature = "native-render")]
+            native_text: false,
             font: FontConfig::default(),
             palette: Palette::default(),
             color_scheme: Some(ColorScheme::Dark),
@@ -615,6 +636,8 @@ where
         &options.palette,
         #[cfg(feature = "native-render")]
         options.native_rendering,
+        #[cfg(feature = "native-render")]
+        options.native_text,
     );
 
     let mut hosted = HostedApp::new(app, component, props, profile, ())?;
@@ -1869,6 +1892,8 @@ impl WindowApp for DesktopApp {
             scene.palette(),
             #[cfg(feature = "native-render")]
             self.options.native_rendering,
+            #[cfg(feature = "native-render")]
+            self.options.native_text,
         );
 
         let Some(mut mounted) = self.mount_window_app(id, profile, &bridge, window)? else {
@@ -2361,9 +2386,12 @@ mod tests {
             height: cell.height,
         };
         for (options, native) in [
-            (DesktopOptions::default(), true),
+            (DesktopOptions::default(), false),
+            (DesktopOptions::default().with_native_text(true), true),
             (
-                DesktopOptions::default().with_native_rendering(false),
+                DesktopOptions::default()
+                    .with_native_rendering(false)
+                    .with_native_text(true),
                 false,
             ),
         ] {
@@ -2374,6 +2402,7 @@ mod tests {
                 options.theme,
                 scene.palette(),
                 options.native_rendering,
+                options.native_text,
             );
             profile.clock = ClockMode::Controlled;
             let mut hosted = HostedApp::new(App::new(), HelloApp, (), profile, ()).expect("host");
@@ -2442,7 +2471,7 @@ mod tests {
         );
         let cell = fonts.metrics().cell;
         let mut scene = FrameScene::new(Palette::default());
-        let profile = desktop_profile([12, 3], cell, None, scene.palette(), true);
+        let profile = desktop_profile([12, 3], cell, None, scene.palette(), true, true);
         let text = Rc::new(RefCell::new(String::new()));
         let mut hosted =
             HostedApp::new(App::new(), Prose(text.clone()), (), profile, ()).expect("host");
