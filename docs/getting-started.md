@@ -10,7 +10,7 @@ or assign public fields.
 use tui_lipan::prelude::*;
 use tui_lipan_desktop::{DesktopOptions, run};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let options = DesktopOptions::default()
         .with_title("My app")
         .with_cells(100, 32)

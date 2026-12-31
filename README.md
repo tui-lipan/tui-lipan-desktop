@@ -13,7 +13,7 @@ tui-lipan-desktop = "0.14.0"
 use tui_lipan::prelude::*;
 use tui_lipan_desktop::{DesktopOptions, run};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     run(App::new(), MyApp, DesktopOptions::default().with_title("My app"))?;
     Ok(())
 }
