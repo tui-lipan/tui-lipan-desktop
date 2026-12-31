@@ -94,7 +94,8 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
   per row. It converts a surface's images only when `images_changed` (or the surface is new) and
   keeps each shown image's `ImageSource`. The old `TestBackend`/`CaptureScene` path is gone.
 - With `native-render`, set `HostProfile::native_rendering` to request borders and controls.
-  Enable `native_text` and `native_paragraphs` only when the app opts into native text.
+  Keep `native_text` (labels and individual lines) and `native_paragraphs` (document prose)
+  independent. Both default to false in desktop windows and offscreen captures.
   Always consume `Surface::primitives` for embedded panes, even with native drawing off.
   Changed or removed commands trigger full damage for the affected surface. Remap pointers through
   the shaped text before dispatch. Embedded labels reuse their source rows, so refresh the

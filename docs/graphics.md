@@ -9,11 +9,19 @@ opacity, and images.
 Enable the `native-render` Cargo feature on `tui-lipan-desktop` for pixel-sized borders and controls.
 Text keeps its cell spacing by default in standalone windows, child windows and PNG captures.
 
-For proportional text in eligible widgets, use `DesktopOptions::default().with_native_text(true)`
-or set `OffscreenOptions::native_text` to `true` for captures. Wrapped `DocumentView` prose then
-uses the available width within its original rows. Selection, inline code backgrounds and pointer
-input follow the shaped text, including right-to-left runs.
-Lines that cannot fit or would cross a clip keep their original layout.
+Choose either option or both on `DesktopOptions::default()`. Both require native drawing.
+
+| Window option | `OffscreenOptions` field | Effect |
+| --- | --- | --- |
+| `.with_native_text(true)` | `native_text` | Shape eligible labels and individual lines proportionally. |
+| `.with_native_paragraphs(true)` | `native_paragraphs` | Shape and reflow `DocumentView` prose within its original rows. |
+
+Use the paragraph option alone to read proportional prose while keeping controls on the grid.
+Selection, inline code backgrounds and pointer input follow the shaped text, including
+right-to-left runs. Lines that cannot fit or would cross a clip keep their original layout.
+
+Compare four renderings of the same view in `captures/render_modes/` with
+`cargo run -p tui-lipan-desktop --features native-render --example render_modes`.
 
 `native-pane` includes `native-render` and adds support for embedded application panes.
 To keep the host application's widgets on the grid, use

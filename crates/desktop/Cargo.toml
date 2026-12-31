@@ -15,6 +15,10 @@ readme = "../../README.md"
 native-render = ["tui-lipan/native-render"]
 native-pane = ["native-render", "tui-lipan/native-pane"]
 
+[[example]]
+name = "render_modes"
+required-features = ["native-render"]
+
 [dependencies]
 thiserror.workspace = true
 tui-lipan.workspace = true
