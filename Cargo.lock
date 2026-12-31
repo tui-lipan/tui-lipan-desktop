@@ -3097,9 +3097,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "217ffeed7a2180f54152bd332ee200f5b1ed31def434a825a5bcf8b22ac67c4a"
+checksum = "77aaa4e0c21ce1caf6770b57ec83eae48cb9af6ce0c12954ed9667c6bac499c2"
 dependencies = [
  "arboard",
  "base64",
@@ -3209,9 +3209,9 @@ dependencies = [
 
 [[package]]
 name = "tui-lipan-macro"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8835acdbe186bd1dc18b7e4544064721d262aa95263e4c83f2b302c66de3e57"
+checksum = "2218effaf0bc76c40056b8eba388ed046dad32730cab3be7f58aea67f8108e11"
 dependencies = [
  "proc-macro2",
  "quote",
