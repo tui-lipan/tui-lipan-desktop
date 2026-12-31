@@ -203,6 +203,12 @@ pub struct DesktopOptions {
     /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
     #[cfg(feature = "native-render")]
     pub native_rendering: bool,
+    /// Opt in to proportional labels and individually shaped lines with native drawing.
+    #[cfg(feature = "native-render")]
+    pub native_text: bool,
+    /// Opt in to proportional `DocumentView` prose and reflow independently of native text.
+    #[cfg(feature = "native-render")]
+    pub native_paragraphs: bool,
     pub font: FontConfig,
     /// A font catalog also available to the application, if it lists installed fonts.
     pub system_fonts: Option<SystemFonts>,
@@ -242,6 +248,10 @@ impl Default for DesktopOptions {
             window_padding: [0, 0],
             #[cfg(feature = "native-render")]
             native_rendering: true,
+            #[cfg(feature = "native-render")]
+            native_text: false,
+            #[cfg(feature = "native-render")]
+            native_paragraphs: false,
             font: FontConfig::default(),
             system_fonts: None,
             palette: ThemePalette::default(),
@@ -267,6 +277,24 @@ impl DesktopOptions {
     #[must_use]
     pub fn with_native_rendering(mut self, enabled: bool) -> Self {
         self.native_rendering = enabled;
+        self
+    }
+
+    /// Shape eligible labels and individual lines proportionally in this app and its child
+    /// windows. Off by default. Requires native drawing.
+    #[cfg(feature = "native-render")]
+    #[must_use]
+    pub fn with_native_text(mut self, enabled: bool) -> Self {
+        self.native_text = enabled;
+        self
+    }
+
+    /// Shape and reflow eligible `DocumentView` prose while leaving other text as configured
+    /// by [`Self::with_native_text`]. Off by default. Requires native drawing.
+    #[cfg(feature = "native-render")]
+    #[must_use]
+    pub fn with_native_paragraphs(mut self, enabled: bool) -> Self {
+        self.native_paragraphs = enabled;
         self
     }
 
@@ -422,6 +450,8 @@ fn desktop_profile(
     scheme: Option<ColorScheme>,
     palette: &Palette,
     #[cfg(feature = "native-render")] native_rendering: bool,
+    #[cfg(feature = "native-render")] native_text: bool,
+    #[cfg(feature = "native-render")] native_paragraphs: bool,
 ) -> HostProfile {
     let mut profile = HostProfile::new(
         columns,
@@ -437,7 +467,8 @@ fn desktop_profile(
     #[cfg(feature = "native-render")]
     {
         profile.native_rendering = native_rendering;
-        profile.native_paragraphs = native_rendering;
+        profile.native_text = native_rendering && native_text;
+        profile.native_paragraphs = native_rendering && native_paragraphs;
     }
     profile
 }
@@ -451,6 +482,12 @@ pub struct OffscreenOptions {
     /// Use native drawing for eligible widgets. Enabled by default with `native-render`.
     #[cfg(feature = "native-render")]
     pub native_rendering: bool,
+    /// Opt in to proportional labels and individually shaped lines with native drawing.
+    #[cfg(feature = "native-render")]
+    pub native_text: bool,
+    /// Opt in to proportional `DocumentView` prose and reflow independently of native text.
+    #[cfg(feature = "native-render")]
+    pub native_paragraphs: bool,
     pub font: FontConfig,
     pub palette: Palette,
     pub color_scheme: Option<ColorScheme>,
@@ -469,6 +506,10 @@ impl Default for OffscreenOptions {
             scale: ScaleFactor(1.0),
             #[cfg(feature = "native-render")]
             native_rendering: true,
+            #[cfg(feature = "native-render")]
+            native_text: false,
+            #[cfg(feature = "native-render")]
+            native_paragraphs: false,
             font: FontConfig::default(),
             palette: Palette::default(),
             color_scheme: Some(ColorScheme::Dark),
@@ -615,6 +656,10 @@ where
         &options.palette,
         #[cfg(feature = "native-render")]
         options.native_rendering,
+        #[cfg(feature = "native-render")]
+        options.native_text,
+        #[cfg(feature = "native-render")]
+        options.native_paragraphs,
     );
 
     let mut hosted = HostedApp::new(app, component, props, profile, ())?;
@@ -1869,6 +1914,10 @@ impl WindowApp for DesktopApp {
             scene.palette(),
             #[cfg(feature = "native-render")]
             self.options.native_rendering,
+            #[cfg(feature = "native-render")]
+            self.options.native_text,
+            #[cfg(feature = "native-render")]
+            self.options.native_paragraphs,
         );
 
         let Some(mut mounted) = self.mount_window_app(id, profile, &bridge, window)? else {
@@ -2209,7 +2258,13 @@ mod tests {
         }
 
         fn view(&self, _ctx: &Context<Self>) -> Element {
-            Text::new("Hello desktop").into()
+            VStack::new()
+                .child(Text::new("Hello desktop"))
+                .child(
+                    DocumentView::new("This short paragraph wraps onto another line.")
+                        .scrollbar(false),
+                )
+                .into()
         }
     }
 
@@ -2342,7 +2397,7 @@ mod tests {
 
     #[cfg(feature = "native-render")]
     #[test]
-    fn standalone_label_keeps_text_and_pointer_mapping_on_the_same_layer() {
+    fn document_reflow_is_independent_of_label_shaping_and_pointer_mapping() {
         use tui_lipan::host::{HostPointer, HostPointerKind};
         use tui_lipan_desktop_render::PrimitiveInk;
         use tui_lipan_desktop_text::LogicalPx;
@@ -2358,39 +2413,47 @@ mod tests {
         let cell = fonts.metrics().cell;
         let size = PixelSize {
             width: 24 * cell.width,
-            height: cell.height,
+            height: 4 * cell.height,
         };
-        for (options, native) in [
-            (DesktopOptions::default(), true),
-            (
-                DesktopOptions::default().with_native_rendering(false),
-                false,
-            ),
+        let defaults = DesktopOptions::default();
+        let prose = defaults.clone().with_native_paragraphs(true);
+        let both = prose.clone().with_native_text(true);
+        for (options, native, reflow) in [
+            (defaults.clone(), false, false),
+            (prose, false, true),
+            (defaults.with_native_text(true), true, false),
+            (both.clone(), true, true),
+            (both.with_native_rendering(false), false, false),
         ] {
             let mut scene = FrameScene::new(Palette::default());
             let mut profile = desktop_profile(
-                [24, 1],
+                [24, 4],
                 cell,
                 options.theme,
                 scene.palette(),
                 options.native_rendering,
+                options.native_text,
+                options.native_paragraphs,
             );
             profile.clock = ClockMode::Controlled;
             let mut hosted = HostedApp::new(App::new(), HelloApp, (), profile, ()).expect("host");
             hosted.advance().expect("advance");
             let frame = hosted.frame().expect("frame").expect("present");
+            assert_eq!(!frame.surfaces[0].paragraphs.is_empty(), reflow);
             scene.update(&mut fonts, &frame, size);
             let surface = &scene.scene().expect("scene").surfaces[0];
+            let label = surface.primitives.iter().find_map(|op| match &op.ink {
+                PrimitiveInk::Text { row: 0, glyphs, .. } => Some(glyphs),
+                _ => None,
+            });
             if !native {
-                assert!(surface.primitives.is_empty());
+                assert!(label.is_none());
                 assert!(!surface.rows[0].glyphs.is_empty());
                 continue;
             }
 
             assert!(surface.rows[0].glyphs.is_empty());
-            let PrimitiveInk::Text { glyphs, .. } = &surface.primitives[0].ink else {
-                panic!("expected shaped label")
-            };
+            let glyphs = label.expect("expected shaped label");
             // Click the final 'p' in "Hello desktop" at its actual pixel position.
             let last = &glyphs.last().expect("last glyph").placed;
             assert!(last.column < 12);
@@ -2442,7 +2505,16 @@ mod tests {
         );
         let cell = fonts.metrics().cell;
         let mut scene = FrameScene::new(Palette::default());
-        let profile = desktop_profile([12, 3], cell, None, scene.palette(), true);
+        let options = DesktopOptions::default().with_native_paragraphs(true);
+        let profile = desktop_profile(
+            [12, 3],
+            cell,
+            options.theme,
+            scene.palette(),
+            options.native_rendering,
+            options.native_text,
+            options.native_paragraphs,
+        );
         let text = Rc::new(RefCell::new(String::new()));
         let mut hosted =
             HostedApp::new(App::new(), Prose(text.clone()), (), profile, ()).expect("host");

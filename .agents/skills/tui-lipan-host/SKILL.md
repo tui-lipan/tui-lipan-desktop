@@ -93,8 +93,10 @@ Public: `new_with_app_and_viewport`, `send_key`, `send_key_repeat`, `send_mouse`
   into a retained `render::Scene` using per-surface `Damage::Rows` and retains OSC 8 hyperlink runs
   per row. It converts a surface's images only when `images_changed` (or the surface is new) and
   keeps each shown image's `ImageSource`. The old `TestBackend`/`CaptureScene` path is gone.
-- With `native-render`, set `HostProfile::native_rendering` to request drawing commands for the
-  hosted app. Always consume `Surface::primitives` for embedded panes, even with that flag off.
+- With `native-render`, set `HostProfile::native_rendering` to request borders and controls.
+  Keep `native_text` (labels and individual lines) and `native_paragraphs` (document prose)
+  independent. Both default to false in desktop windows and offscreen captures.
+  Always consume `Surface::primitives` for embedded panes, even with native drawing off.
   Changed or removed commands trigger full damage for the affected surface. Remap pointers through
   the shaped text before dispatch. Embedded labels reuse their source rows, so refresh the
   lifted ink on row damage even when commands are unchanged. Resolve label protection after

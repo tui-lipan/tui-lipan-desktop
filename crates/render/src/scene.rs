@@ -158,8 +158,9 @@ pub struct Surface {
     pub shadow: Option<SurfaceShadow>,
     /// In window pixels, where [`Self::shadow`] may draw; `None` for the whole window.
     pub shadow_clip: Option<PixelRect>,
-    /// In window pixels, the box [`Self::corner_radius`] rounds and [`Self::shadow`] casts from;
-    /// `None` for the surface's own cells at its origin.
+    /// In window pixels, the box that clips the body and casts [`Self::shadow`].
+    /// Only overlay labels and accents can extend beyond it. With `None`, the surface's
+    /// cells define its corners and shadow, and only [`Self::clip`] limits the body.
     pub chrome_box: Option<PixelRect>,
     pub columns: u16,
     pub rows: Vec<Row>,

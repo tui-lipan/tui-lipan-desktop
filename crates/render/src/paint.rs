@@ -249,13 +249,9 @@ fn outside_panel(ink: &PrimitiveInk) -> bool {
 }
 
 fn body_clip(surface: &Surface, bounds: Area) -> Area {
-    if let Some(rect) = surface.chrome_box
-        && surface.primitives.iter().any(|op| outside_panel(&op.ink))
-    {
-        bounds.intersect(rect.into())
-    } else {
-        bounds
-    }
+    surface
+        .chrome_box
+        .map_or(bounds, |rect| bounds.intersect(rect.into()))
 }
 
 fn needs_layer(surface: &Surface) -> bool {
