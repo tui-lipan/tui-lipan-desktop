@@ -942,7 +942,7 @@ fn shadow_clip_keeps_shadow_inside_its_container() {
 /// A surface whose cells outgrow its visible box, as a pane does while it shrinks, casts its
 /// shadow from its chrome box, not from where its old cells reach.
 #[test]
-fn chrome_box_casts_the_shadow_instead_of_the_cells() {
+fn chrome_box_clips_the_body_and_casts_the_shadow() {
     use tui_lipan_desktop_render::{PixelPoint, SurfaceShadow};
     use tui_lipan_desktop_text::{PixelOffset, PixelRect, PixelSize};
 
@@ -1008,6 +1008,14 @@ fn chrome_box_casts_the_shadow_instead_of_the_cells() {
     assert!(
         pixel_at(&followed, 2 * cw + 4 * cw, 2 * ch - 4)[0] < base_bg.0[0],
         "the shadow falls around the box that is shown"
+    );
+
+    // A centered rail leaves half a cell outside the contour, inside the surface clip.
+    scene.surfaces[1].clip.size.width += cw / 2;
+    let wider = draw(&mut renderer(), &mut fonts, &scene);
+    assert!(
+        wider.rgba == followed.rgba,
+        "the panel background must stop at the rail even without labels or accents"
     );
 }
 
